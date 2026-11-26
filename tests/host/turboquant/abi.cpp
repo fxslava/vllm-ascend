@@ -26,9 +26,16 @@ WORD(tiles_per_page_shift, kTilingWordTilesPerPageShift);
 WORD(flags, kTilingWordFlags);
 WORD(chunks_per_group, kTilingWordChunksPerGroup);
 #undef WORD
-static_assert(sizeof(e8_decode::Launch) == 12);
+static_assert(sizeof(e8_decode::Launch) == 28);
 static_assert(offsetof(e8_decode::Launch, attention_scale) == 8);
-static_assert(sizeof(e8_decode::Buffers) == 8 * sizeof(void*));
+static_assert(offsetof(e8_decode::Launch, lanes) == 12);
+static_assert(sizeof(e8_decode::Buffers) == 10 * sizeof(void*));
+static_assert(offsetof(e8_decode::Buffers, tasks) == 8 * sizeof(void*));
+static_assert(sizeof(e8_decode::Task) == 64 && alignof(e8_decode::Task) == 32);
+static_assert(std::is_trivially_copyable_v<e8_decode::Task>);
+static_assert(std::is_standard_layout_v<e8_decode::Task>);
+constexpr e8_decode::Launch legacy_reader{6, 32, 0.0625f};
+static_assert(legacy_reader.lanes == 1 && legacy_reader.groups == 1 && legacy_reader.splits == 1);
 static_assert(e8_packet_abi::kPacketBytes == 4352);
 static_assert(e8_packet_abi::kScaleOffset == 4096);
 static_assert(e8_decode::kKeyGroupStrideBytes == 1056);
