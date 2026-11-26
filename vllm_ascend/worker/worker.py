@@ -683,6 +683,17 @@ class NPUWorker(WorkerBase):
         kv_cache_spec = self.get_kv_cache_spec()
         if not isinstance(kv_cache_spec, dict):
             return available_memory
+        swa_sink_reserve = sum(
+            spec.swa_sink_reserve_bytes(self.vllm_config.scheduler_config.max_num_seqs)
+            for spec in kv_cache_spec.values()
+            if getattr(spec, "uses_swa_sink", False)
+        )
+        if swa_sink_reserve > available_memory:
+            raise ValueError(
+                f"TurboQuant needs {swa_sink_reserve} bytes for BF16 sink/tail pages and checkpoints, "
+                f"but the available KV cache budget is {available_memory} bytes"
+            )
+        available_memory -= swa_sink_reserve
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, kv_cache_spec)
         if not kv_cache_groups:
             return available_memory

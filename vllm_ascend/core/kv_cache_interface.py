@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
+from vllm_ascend.attention.turboquant_hybrid_cache import SWA_SINK_BF16_BLOCKS, SWA_SINK_BLOCK_SIZE
 from vllm_ascend.attention.turboquant_layout import (
     E8_LABEL_ROW_BYTES,
     E8_PACK_FACTOR,
@@ -447,6 +448,10 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
     (:meth:`NPUModelRunner._carve_turboquant_planes`) rather than the dense
     K/V split or the hybrid flat buffer, which is how a TurboQuant layer stays
     out of a Gated DeltaNet model's shared layout.
+
+    Sink/tail mode charges fixed BF16 storage separately from scheduler pages.
+    For attention/Mamba models the scheduler can still require padding each
+    compressed history page to the common recurrent page size.
     """
 
     # Declared defaults of the shared layout contract, so a group merge can
@@ -456,6 +461,8 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
     num_planes: int = TURBOQUANT_PLANES
     scale_dtype: torch.dtype = TURBOQUANT_SCALE_DTYPE
     quant_mode: int = 0
+    uses_swa_sink: bool = False
+    swa_sink_checkpoint_pages: int = 0
 
     @property
     def uses_e8(self) -> bool:
@@ -472,6 +479,12 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
             raise ValueError(f"TurboQuant requires num_planes={TURBOQUANT_PLANES}, got {self.num_planes!r}")
         if self.scale_dtype is not TURBOQUANT_SCALE_DTYPE:
             raise ValueError(f"TurboQuant requires scale_dtype={TURBOQUANT_SCALE_DTYPE}, got {self.scale_dtype!r}")
+        if self.uses_swa_sink and (
+            self.block_size != SWA_SINK_BLOCK_SIZE or self.dtype != torch.bfloat16 or self.head_size_v != self.head_size
+        ):
+            raise ValueError("TurboQuant sink/tail caching requires 128-token blocks and matching BF16 K/V sizes")
+        if self.swa_sink_checkpoint_pages < 0 or (self.swa_sink_checkpoint_pages and not self.uses_swa_sink):
+            raise ValueError("TurboQuant sink checkpoints require a sink/tail cache")
         if self.uses_e8:
             e8_packed_plane_bytes(self.block_size, self.num_kv_heads, self.head_size)
             if self.head_size_v != self.head_size:
@@ -504,6 +517,13 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
         """FP32 scale values in one page, including both K and V."""
         return self.scale_plane_bytes // get_dtype_size(TURBOQUANT_SCALE_DTYPE)
 
+    def swa_sink_reserve_bytes(self, max_num_reqs: int) -> int:
+        """Worker KV budget reserved before sizing the scheduler's compressed pages."""
+        if not self.uses_swa_sink:
+            return 0
+        num_pages = SWA_SINK_BF16_BLOCKS * max_num_reqs + self.swa_sink_checkpoint_pages
+        return 2 * num_pages * self.block_size * self.num_kv_heads * self.head_size * get_dtype_size(torch.bfloat16)
+
     @property
     def real_page_size_bytes(self) -> int:
         return self.payload_bytes + self.scale_plane_bytes
@@ -523,8 +543,22 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
         )
         first = specs[0]
         assert all(
-            (spec.pack_factor, spec.num_planes, spec.scale_dtype, spec.quant_mode)
-            == (first.pack_factor, first.num_planes, first.scale_dtype, first.quant_mode)
+            (
+                spec.pack_factor,
+                spec.num_planes,
+                spec.scale_dtype,
+                spec.quant_mode,
+                spec.uses_swa_sink,
+                spec.swa_sink_checkpoint_pages,
+            )
+            == (
+                first.pack_factor,
+                first.num_planes,
+                first.scale_dtype,
+                first.quant_mode,
+                first.uses_swa_sink,
+                first.swa_sink_checkpoint_pages,
+            )
             for spec in specs
         ), "All TurboQuant layers in the same KV cache group must use the same packing."
         merged = super().merge(specs)
@@ -534,6 +568,8 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
             num_planes=first.num_planes,
             scale_dtype=first.scale_dtype,
             quant_mode=first.quant_mode,
+            uses_swa_sink=first.uses_swa_sink,
+            swa_sink_checkpoint_pages=first.swa_sink_checkpoint_pages,
         )
 
 
@@ -542,6 +578,8 @@ def turboquant_cache_spec(
     *,
     page_size_padded: int | None = None,
     quant_mode: int = 0,
+    uses_swa_sink: bool = False,
+    swa_sink_checkpoint_pages: int = 0,
 ) -> AscendTurboQuantAttentionSpec:
     """Re-describe a dense full-attention layer for the configured TurboQuant cache.
 
@@ -554,6 +592,8 @@ def turboquant_cache_spec(
     spec_fields = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
     spec_fields["quant_mode"] = quant_mode
     spec_fields["pack_factor"] = E8_PACK_FACTOR if quant_mode == TURBOQUANT_E8_QUANT_MODE else TURBOQUANT_PACK_FACTOR
+    spec_fields["uses_swa_sink"] = uses_swa_sink
+    spec_fields["swa_sink_checkpoint_pages"] = swa_sink_checkpoint_pages
     converted = AscendTurboQuantAttentionSpec(**spec_fields)
     if page_size_padded is not None:
         if page_size_padded < converted.real_page_size_bytes:
@@ -579,7 +619,10 @@ class AscendCircularBufferSpec(CircularBufferSpec):
 
 
 def register_ascend_kv_cache_specs() -> None:
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+    from vllm_ascend.core.single_type_kv_cache_manager import (
+        AscendCircularBufferManager,
+        AscendTurboQuantAttentionManager,
+    )
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
     KVCacheSpecRegistry.register(
@@ -610,10 +653,8 @@ def register_ascend_kv_cache_specs() -> None:
         uniform_type_base_spec=AscendIndexerKPoolTailSpec,
     )
 
-    # A TurboQuant page is a full-attention page with a different byte budget,
-    # so it is blocked and shared exactly like one.
     KVCacheSpecRegistry.register(
         kvcache_spec_cls=AscendTurboQuantAttentionSpec,
-        manager_class=FullAttentionManager,
+        manager_class=AscendTurboQuantAttentionManager,
         uniform_type_base_spec=FullAttentionSpec,
     )

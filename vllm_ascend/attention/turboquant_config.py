@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Final
+from typing import Any, Final
 
 import torch
 
@@ -103,6 +103,25 @@ TURBOQUANT_STAGES_ENV: Final[str] = "TURBOQUANT_KERNEL_STAGES"
 TURBOQUANT_NAMESPACE_ENV: Final[str] = "TURBOQUANT_OPS_NAMESPACE"
 
 TURBOQUANT_DEFAULT_NAMESPACE: Final[str] = "turboquant_ops"
+
+TURBOQUANT_HYBRID_CONFIG_KEY: Final[str] = "turboquant_hybrid"
+
+
+def turboquant_hybrid_enabled(vllm_config: Any) -> bool:
+    """Opt into the BF16 sink/tail cache through ``--additional-config``.
+
+    This is an engine configuration rather than a process-wide environment
+    switch, so separate engines can use different cache representations.
+    """
+    additional_config = getattr(vllm_config, "additional_config", None)
+    if additional_config is None:
+        return False
+    if not isinstance(additional_config, dict):
+        raise TypeError("additional_config must be a dictionary")
+    enabled = additional_config.get(TURBOQUANT_HYBRID_CONFIG_KEY, False)
+    if not isinstance(enabled, bool):
+        raise TypeError("additional_config.turboquant_hybrid must be a boolean")
+    return enabled
 
 
 class TurboQuantKernelStage(str, Enum):

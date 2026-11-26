@@ -286,16 +286,22 @@ class AscendKVBlockZeroer(KVBlockZeroer):
                     kv_tensors = (kv_cache[0],)
                 elif isinstance(kv_cache, torch.Tensor):
                     kv_tensors = (kv_cache,)
-                elif isinstance(spec, AscendTurboQuantAttentionSpec) and not spec.uses_e8:
-                    # NZ scales are slot-major despite their nominal planar
-                    # shape. Clear physical records belonging to this page,
-                    # using the same layout as the ingestion/decode adapter.
-                    assert len(kv_cache) == 3, "TurboQuant stores packed K, packed V and the scale plane"
-                    layer = static_forward_context[layer_name]
-                    block_views = getattr(getattr(layer, "impl", None), "get_kv_cache_block_views", None)
-                    kv_tensors = (
-                        block_views(kv_cache) if block_views is not None else (kv_cache[0], kv_cache[1], *kv_cache[2])
-                    )
+                elif isinstance(spec, AscendTurboQuantAttentionSpec):
+                    if spec.uses_swa_sink:
+                        # The last two planes use request slot IDs.
+                        kv_cache = kv_cache[:-2]
+                    if spec.uses_e8:
+                        kv_tensors = kv_cache
+                    else:
+                        # NZ scale records must be cleared using their physical page layout.
+                        assert len(kv_cache) == 3, "TurboQuant stores packed K, packed V and the scale plane"
+                        layer = static_forward_context[layer_name]
+                        block_views = getattr(getattr(layer, "impl", None), "get_kv_cache_block_views", None)
+                        kv_tensors = (
+                            block_views(kv_cache)
+                            if block_views is not None
+                            else (kv_cache[0], kv_cache[1], *kv_cache[2])
+                        )
                 else:
                     kv_tensors = kv_cache
                     if cache_dtype == "mxfp8" and len(kv_tensors) == 4:

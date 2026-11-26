@@ -8,7 +8,7 @@ Existing public imports from this entry point remain supported."""
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu
@@ -92,6 +92,10 @@ from vllm_ascend.attention.turboquant_config import (
     turboquant_quant_mode,
     turboquant_tiling_upper_bound_words,
 )
+from vllm_ascend.attention.turboquant_hybrid_attention import (
+    empty_attention,
+    merge_attention,
+)
 from vllm_ascend.attention.turboquant_ingestion import (
     TurboQuantStripPlan,
     TurboQuantStripRun,
@@ -129,6 +133,9 @@ from vllm_ascend.attention.turboquant_telemetry import (
     turboquant_profile_enabled,
 )
 from vllm_ascend.attention.utils import notify_kv_cache_written
+
+if TYPE_CHECKING:
+    from vllm_ascend.attention.turboquant_hybrid_metadata import TurboQuantHybridChunk
 
 __all__ = [
     "AscendTurboQuantBackend",
@@ -468,6 +475,138 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         """Physical page views for the runner's cache copy and zeroing paths."""
         return self.adapter.block_major_cache_views(kv_cache)
 
+    def _forward_hybrid(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendTurboQuantMetadata,
+        output: torch.Tensor,
+        chunks: tuple[TurboQuantHybridChunk, ...],
+    ) -> torch.Tensor:
+        if not chunks:
+            return output.zero_()
+        if not attn_metadata.causal or key is None or value is None or self.kv_sharing_target_layer_name is not None:
+            raise ValueError("TurboQuant hybrid requires causal attention with per-layer K/V inputs")
+        if len(kv_cache) != (4 if self._uses_e8 else 5):
+            raise ValueError("TurboQuant hybrid needs compressed K/V planes and two BF16 ring planes")
+        emulator = self.emulator
+        assert emulator is not None
+        compressed, (hot_key, hot_value) = kv_cache[:-2], kv_cache[-2:]
+        block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
+        if (
+            hot_key.shape != hot_value.shape
+            or hot_key.shape[1:] != (block_size, self.num_kv_heads, self.head_size)
+            or hot_key.dtype != torch.bfloat16
+            or hot_value.dtype != torch.bfloat16
+        ):
+            raise ValueError("TurboQuant hybrid requires aligned 128-row BF16 K/V ring planes")
+        for chunk in chunks:
+            if chunk.demotion is not None:
+                demotion = chunk.demotion
+                source_key, source_value = hot_key[demotion.source_page], hot_value[demotion.source_page]
+                # Cache ingestion and the following ring write use the same
+                # stream. The oldest full page is encoded before its slot can
+                # receive the next logical block.
+                if self._uses_e8:
+                    self.adapter.write_e8_block(
+                        source_key, source_value, *compressed, demotion.destination_page, emulator
+                    )
+                else:
+                    self.adapter.reshape_scatter_decode(
+                        source_key, source_value, *compressed, demotion.slots, emulator, validate_slots=False
+                    )
+            rows = slice(chunk.query_start, chunk.query_end)
+            write_rows = slice(chunk.write_offset, chunk.write_offset + chunk.query_end - chunk.query_start)
+            hot_key[chunk.write_page, write_rows].copy_(key[rows])
+            hot_value[chunk.write_page, write_rows].copy_(value[rows])
+
+            chunk_query = query[rows]
+            window = self._hybrid_window_attention(chunk_query, hot_key, hot_value, chunk)
+            history = self._hybrid_history_attention(chunk_query, compressed, chunk, attn_metadata, emulator)
+            context, _ = merge_attention(history, window)
+            output[rows].copy_(context)
+
+        notify_kv_cache_written()
+        output[attn_metadata.num_actual_tokens :].zero_()
+        return output
+
+    def _hybrid_window_attention(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, chunk: TurboQuantHybridChunk
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
+        length = chunk.window_length
+        num_blocks = (length + block_size - 1) // block_size
+        pages = chunk.bf16_window_block_table[0, :num_blocks]
+        key, value = (plane.index_select(0, pages).flatten(0, 1)[:length] for plane in (key, value))
+        rows = query.shape[0]
+        mask = None
+        if rows > 1:
+            positions = torch.arange(length, dtype=torch.int32, device=query.device)
+            mask = (positions[-rows:, None] < positions[None, :])[None, None]
+        return self._hybrid_fia_with_lse(query, key, value, mask)
+
+    def _hybrid_fia_with_lse(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, mask: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows = query.shape[0]
+        context, lse = self._run_dense_attention(
+            query=query.to(torch.bfloat16).unsqueeze(0).contiguous(),
+            key=key.to(torch.bfloat16).unsqueeze(0).contiguous(),
+            value=value.to(torch.bfloat16).unsqueeze(0).contiguous(),
+            input_layout="BSND",
+            actual_seq_lengths=[rows],
+            actual_seq_lengths_kv=[key.shape[0]],
+            atten_mask=mask,
+            sparse_mode=0,
+            return_lse=True,
+        )
+        return context.squeeze(0), lse.view(self.num_heads, rows).transpose(0, 1)
+
+    def _hybrid_history_attention(
+        self,
+        query: torch.Tensor,
+        compressed: tuple[torch.Tensor, ...],
+        chunk: TurboQuantHybridChunk,
+        attn_metadata: AscendTurboQuantMetadata,
+        emulator: TurboQuantEmulator,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        history_length = chunk.history_length
+        if history_length == 0:
+            return empty_attention(query)
+
+        if self._uses_e8:
+            request = chunk.e8_request
+            if request is None:
+                raise RuntimeError("TurboQuant hybrid E8 history has no packet metadata")
+            rotated = emulator.rotate(query) * emulator.inv_sqrt_len
+            buffers = attn_metadata.turboquant_hybrid_e8_reader_buffers
+            if request.reader_offsets is not None and buffers is not None:
+                context = torch.empty_like(query)
+                lse = torch.empty_like(query[..., 0], dtype=torch.float32)
+                for row in range(query.shape[0]):
+                    self._e8_fused_attention(
+                        rotated[row : row + 1], compressed, request, buffers, context[row : row + 1], lse[row : row + 1]
+                    )
+            else:
+                key, value = (self.adapter.read_e8_packets(plane, request) for plane in compressed)
+                context, lse = self._hybrid_fia_with_lse(rotated, key, value)
+            return emulator.inverse_rotate(context), lse
+
+        block_table = chunk.tq_history_block_table[:, : history_length // TURBOQUANT_KERNEL_BLOCK_SIZE]
+        fused = self.adapter.fused_decode_with_lse(
+            query, *compressed, block_table, history_length, emulator, self.num_kv_heads, self.scale
+        )
+        if fused is not None:
+            return fused
+        key, key_scales, value, value_scales = self.adapter.gather(*compressed, block_table, validate=False)
+        rotated = self.adapter.rotate(query, emulator) * emulator.inv_sqrt_len
+        dense_key = self.adapter.unpack_and_dequantize(key[0], key_scales[0], emulator)
+        dense_value = self.adapter.unpack_and_dequantize(value[0], value_scales[0], emulator)
+        context, lse = self._hybrid_fia_with_lse(rotated, dense_key, dense_value)
+        return self.adapter.inverse_rotate(context, emulator), lse
+
     def _forward_e8(
         self,
         query: torch.Tensor,
@@ -519,6 +658,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         request: turboquant_e8.E8RequestPlan,
         buffers: turboquant_e8.E8ReaderBuffers,
         output: torch.Tensor,
+        lse: torch.Tensor | None = None,
     ) -> None:
         key, value = (plane.view(-1, E8_PACKET_BYTES) for plane in kv_cache)
         tiles, heads = request.packet_ids.shape
@@ -545,6 +685,12 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                     self.scale,
                 )
                 output[0, start : start + count].copy_(buffers.output[:count])
+                if lse is not None:
+                    # The witness is captured before the reader scales or
+                    # masks scores and is overwritten by the next launch.
+                    scores = buffers.score_witness[:tiles, :count].transpose(0, 1).reshape(count, -1)
+                    scores = scores[:, : request.context_length] * self.scale
+                    lse[0, start : start + count].copy_(scores.logsumexp(dim=-1))
 
     def _e8_dense_attention(
         self,
@@ -616,7 +762,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
 
         emulator = self.emulator
         if emulator is None:
-            raise RuntimeError("TurboQuant statics were never bound; forward() must run _bind_codec_constants first.")
+            raise RuntimeError("TurboQuant constants were never bound; forward() must run _bind_codec_constants first.")
         scale_cache = self._ensure_scale_cache(kv_cache)
 
         phase = self._ingestion_phase(attn_metadata, num_actual_tokens)
@@ -713,7 +859,9 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         actual_seq_lengths_kv: Any,
         atten_mask: torch.Tensor | None,
         sparse_mode: int,
-    ) -> torch.Tensor:
+        *,
+        return_lse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self._use_fia_v2 is None:
             requested = envs.TURBOQUANT_FIA_VERSION.strip().lower()
             if requested == "v2":
@@ -725,7 +873,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
 
         if not self._use_fia_v2:
             try:
-                attn_output, _ = torch_npu.npu_fused_infer_attention_score(
+                lse_flag = {"softmax_lse_flag": True} if return_lse else {}
+                result = torch_npu.npu_fused_infer_attention_score(
                     query=query,
                     key=key,
                     value=value,
@@ -737,8 +886,9 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                     num_heads=self.num_heads,
                     scale=self.scale,
                     sparse_mode=sparse_mode,
+                    **lse_flag,
                 )
-                return attn_output
+                return result if return_lse else result[0]
             except RuntimeError as refusal:
                 logger.warning(
                     "npu_fused_infer_attention_score was refused (%s); retrying on _v2 for the rest of this run.",
@@ -746,7 +896,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 )
                 self._use_fia_v2 = True
 
-        attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+        lse_flag = {"return_softmax_lse": True} if return_lse else {}
+        result = torch_npu.npu_fused_infer_attention_score_v2(
             query,
             key,
             value,
@@ -758,8 +909,9 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             num_key_value_heads=self.num_kv_heads,
             softmax_scale=self.scale,
             sparse_mode=sparse_mode,
+            **lse_flag,
         )
-        return attn_output
+        return result if return_lse else result[0]
 
     def _forward_decode(
         self,
@@ -989,6 +1141,15 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        chunks = getattr(attn_metadata, "turboquant_hybrid_chunks", None)
+        if chunks is not None:
+            assert output is not None
+            if output_scale is not None or output_block_scale is not None:
+                raise NotImplementedError("TurboQuant hybrid does not support fused output quantization")
+            if _stream_is_capturing():
+                raise RuntimeError("TurboQuant hybrid launch planning requires eager attention")
+            self._bind_codec_constants(layer, query.device)
+            return self._forward_hybrid(query, key, value, kv_cache, attn_metadata, output, chunks)
         if self._uses_e8:
             assert output is not None
             if output_scale is not None or output_block_scale is not None:

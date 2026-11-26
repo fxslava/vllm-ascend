@@ -33,6 +33,7 @@ from vllm_ascend.attention.turboquant_layout import (
 E8_LATTICE_DIMENSIONS = 8
 E8_CODEBOOK_SIZE = 1 << 16
 _E8_GOLDEN_QUERY_CHUNK = 16
+_E8_DEVICE_QUERY_CHUNK = 128
 
 
 def e8_label_coordinates(labels: torch.Tensor) -> torch.Tensor:
@@ -122,6 +123,66 @@ def encode_e8_rotated(rotated: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     )
 
 
+def e8_encoder_codebook(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prepare search operands once per device, in ascending UINT16 label order."""
+    labels = torch.arange(E8_CODEBOOK_SIZE, dtype=torch.int32, device=device)
+    dtype = torch.float64 if device.type == "cpu" else torch.float32
+    points = e8_label_coordinates(labels).to(dtype) * 0.5
+    return points.transpose(0, 1).contiguous(), -points.square().sum(dim=-1)
+
+
+def encode_e8_rotated_device(
+    rotated: torch.Tensor, codebook: tuple[torch.Tensor, torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Search the packet codebook on the activation device, with bounded scratch space."""
+    # In D256 the unnormalized rotation has norm gain 16. Match the
+    # encoder's FP32 row scale reduction before the nearest-label search.
+    inv_sqrt_head_size = E8_HEAD_SIZE**-0.5
+    values = rotated.float().reshape(-1, E8_HEAD_SIZE) * inv_sqrt_head_size
+    groups = values.square().view(values.shape[0], 2, -1, E8_LATTICE_DIMENSIONS).unbind(2)
+    squared_sum = groups[0]
+    for group in groups[1:]:
+        squared_sum = squared_sum + group
+    squared_sum = squared_sum.flatten(1)
+    while squared_sum.shape[-1] > 1:
+        squared_sum = squared_sum[..., 0::2] + squared_sum[..., 1::2]
+    scales = (squared_sum / E8_HEAD_SIZE).sqrt()
+    scales = torch.where(scales == 0, 1.0, scales)
+    normalized = (values / scales).view(-1, E8_LATTICE_DIMENSIONS)
+    points, negative_norms = codebook
+    labels = torch.empty(normalized.shape[0], dtype=torch.int16, device=rotated.device)
+    for start in range(0, normalized.shape[0], _E8_DEVICE_QUERY_CHUNK):
+        queries = normalized[start : start + _E8_DEVICE_QUERY_CHUNK].to(points.dtype)
+        # Elide the query norm, which is constant across every candidate.
+        # argmax resolves ties in ascending UINT16 label order.
+        scores = torch.addmm(negative_norms, queries, points, alpha=2.0)
+        labels[start : start + queries.shape[0]].copy_(scores.argmax(dim=-1))
+    return labels.view(*rotated.shape[:-1], E8_LABELS_PER_ROW), scales.view(rotated.shape[:-1])
+
+
+def write_e8_block(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    destination: int,
+    emulator: TurboQuantEmulator,
+    codebook: tuple[torch.Tensor, torch.Tensor],
+) -> None:
+    """Encode and store a full aligned page without bringing device K/V to host."""
+    tiles, heads, _ = key_cache.shape[1:]
+    if key.shape != value.shape or key.shape != (tiles * E8_PACKET_ROWS, heads, E8_HEAD_SIZE):
+        raise ValueError("E8 demotion requires a complete BF16 page")
+    labels, scales = encode_e8_rotated_device(emulator.rotate(torch.stack((key, value))), codebook)
+    for cache, plane_labels, plane_scales in zip((key_cache, value_cache), labels, scales):
+        packets = cache[destination]
+        packet_labels = plane_labels.reshape(tiles, E8_PACKET_ROWS, heads, E8_LABELS_PER_ROW)
+        packet_labels = packet_labels.transpose(1, 2).contiguous().view(torch.uint8)
+        packet_scales = plane_scales.reshape(tiles, E8_PACKET_ROWS, heads).transpose(1, 2).contiguous()
+        packets[..., :E8_SCALE_OFFSET].copy_(packet_labels.flatten(-2))
+        packets[..., E8_SCALE_OFFSET:].copy_(packet_scales.view(torch.uint8))
+
+
 def write_e8_slots(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -166,31 +227,34 @@ def write_slots(
     rotate: Callable[[torch.Tensor, TurboQuantEmulator], torch.Tensor],
     layout: TurboQuantValueLayout,
     lloyd_max_folds: tuple[str, str] = ("key", "value"),
+    validate_slots: bool = True,
 ) -> None:
     codes_key, key_scales = emulator.quantize(rotate(key, emulator), lloyd_max_folds[0])
     codes_value, value_scales = emulator.quantize(rotate(value, emulator), lloyd_max_folds[1])
 
     block_size = key_cache.shape[1]
     slots = slot_mapping.to(torch.int64)
-    valid = slots >= 0
-    if not bool(valid.all()):
-        slots = slots[valid]
-        codes_key = codes_key[valid]
-        codes_value = codes_value[valid]
-        key_scales = key_scales[valid]
-        value_scales = value_scales[valid]
+    if validate_slots:
+        valid = slots >= 0
+        if not bool(valid.all()):
+            slots = slots[valid]
+            codes_key = codes_key[valid]
+            codes_value = codes_value[valid]
+            key_scales = key_scales[valid]
+            value_scales = value_scales[valid]
     if slots.numel() == 0:
         return
 
-    num_blocks = key_cache.shape[0]
-    slot_capacity = num_blocks * block_size
-    max_slot = int(slots.max())
-    if max_slot >= slot_capacity:
-        raise ValueError(
-            f"slot_mapping is out of range for the TurboQuant cache: expected slots in "
-            f"[0, {slot_capacity}) ({num_blocks} blocks activations {block_size} tokens, from key_cache.shape="
-            f"{tuple(key_cache.shape)}), but the largest non-negative slot is {max_slot}."
-        )
+    if validate_slots:
+        num_blocks = key_cache.shape[0]
+        slot_capacity = num_blocks * block_size
+        max_slot = int(slots.max())
+        if max_slot >= slot_capacity:
+            raise ValueError(
+                f"slot_mapping is out of range for the TurboQuant cache: expected slots in "
+                f"[0, {slot_capacity}) ({num_blocks} blocks activations {block_size} tokens, from key_cache.shape="
+                f"{tuple(key_cache.shape)}), but the largest non-negative slot is {max_slot}."
+            )
 
     pages = torch.div(slots, block_size, rounding_mode="floor")
     offsets = slots - pages * block_size

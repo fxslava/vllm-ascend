@@ -356,6 +356,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Host mirror of this cache group's block table, including padded rows.
     turboquant_block_table_cpu: torch.Tensor | None = None
     turboquant_num_blocks: int = 0
+    # Persistent BF16 ring slot for each request, indexed by current batch row.
+    turboquant_bf16_slots_cpu: torch.Tensor | None = None
 
     # CPU tensor of already computed tokens count per request.
     # E.g., tensor([100, 200, 50]) means req0 has 100 tokens already computed.
@@ -428,6 +430,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             block_table_tensor=self.block_table_tensor,
             turboquant_block_table_cpu=self.turboquant_block_table_cpu,
             turboquant_num_blocks=self.turboquant_num_blocks,
+            turboquant_bf16_slots_cpu=_slice_reqs(self.turboquant_bf16_slots_cpu),
             slot_mapping=self.slot_mapping,
             causal=self.causal,
             actual_seq_lengths_q=self.actual_seq_lengths_q[:num_actual_tokens],

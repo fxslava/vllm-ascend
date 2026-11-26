@@ -38,7 +38,11 @@ from vllm_ascend.attention.turboquant_config import (
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
     turboquant_decode_heads_per_task,
+    turboquant_decode_query_rot_floats,
+    turboquant_decode_workspace_floats,
+    turboquant_tiling_upper_bound_words,
 )
+from vllm_ascend.attention.turboquant_hybrid_attention import split_k_lse
 from vllm_ascend.attention.turboquant_ingestion import (
     TurboQuantStripPlan,
     _strip_run_rows,
@@ -58,6 +62,8 @@ from vllm_ascend.attention.turboquant_telemetry import (
 )
 
 _TURBOQUANT_EXTENSION_LOADED: bool | None = None
+_SPLIT_K_ONLY_CONTEXT_LIMIT = 0
+_LM4_DECODE_UNPACK = 3
 
 
 def _is_op_registered(namespace: str, op_name: str) -> bool:
@@ -127,6 +133,7 @@ class TurboQuantOpsAdapter:
         self.config: TurboQuantOpsConfig = config if config is not None else TurboQuantOpsConfig.from_env()
         self.dispatch_observer = dispatch_observer if dispatch_observer is not None else create_dispatch_observer()
         self._emulators: dict[tuple[int, str], TurboQuantEmulator] = {}
+        self._e8_encoder_codebook: tuple[torch.Tensor, torch.Tensor] | None = None
         self._missing_kernels: set[str] = set()
         if self.config.kernel_stages:
             load_turboquant_extension()
@@ -200,6 +207,10 @@ class TurboQuantOpsAdapter:
         return self.config.value_layout
 
     def block_major_cache_views(self, kv_cache: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        if len(kv_cache) in (4, 5):
+            # The BF16 ring is request-owned. Scheduler block moves use the
+            # compressed pool's index space and must not address the ring.
+            kv_cache = kv_cache[:-2]
         if len(kv_cache) == 2:
             return tuple(kv_cache)
         key_cache, value_cache, scale_cache = kv_cache
@@ -267,6 +278,21 @@ class TurboQuantOpsAdapter:
             decoded = decoded.view(-1, heads, E8_PACKET_ROWS, E8_HEAD_SIZE).transpose(1, 2)
             dense[start : start + batch_ids.size(0)].copy_(decoded)
         return dense.flatten(0, 1)[: plan.context_length]
+
+    def write_e8_block(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        destination: int,
+        emulator: TurboQuantEmulator,
+    ) -> None:
+        """Demote a complete BF16 page using the device-resident E8 reference encoder."""
+        codebook = self._e8_encoder_codebook
+        if codebook is None or codebook[0].device != key.device:
+            codebook = self._e8_encoder_codebook = turboquant_reference_cache.e8_encoder_codebook(key.device)
+        turboquant_reference_cache.write_e8_block(key, value, key_cache, value_cache, destination, emulator, codebook)
 
     def rotate(self, activations: torch.Tensor, emulator: TurboQuantEmulator) -> torch.Tensor:
         if self.has_kernel(TURBOQUANT_OP_ROTATE):
@@ -519,6 +545,8 @@ class TurboQuantOpsAdapter:
         scale_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
         emulator: TurboQuantEmulator,
+        *,
+        validate_slots: bool = True,
     ) -> None:
         if self.has_kernel(TURBOQUANT_OP_RESHAPE_SCATTER):
             self.dispatch_observer.record(
@@ -541,6 +569,7 @@ class TurboQuantOpsAdapter:
                 slot_mapping=slot_mapping,
                 pi_signs=emulator.pi_signs,
                 inv_sqrt_len=emulator.inv_sqrt_len,
+                quant_mode=self.config.quant_mode,
             )
             return
         self.dispatch_observer.record(
@@ -553,7 +582,9 @@ class TurboQuantOpsAdapter:
             scale_cache=scale_cache,
             slot_mapping=slot_mapping,
         )
-        self._reference_reshape_scatter_decode(key, value, key_cache, value_cache, scale_cache, slot_mapping, emulator)
+        self._reference_reshape_scatter_decode(
+            key, value, key_cache, value_cache, scale_cache, slot_mapping, emulator, validate_slots=validate_slots
+        )
 
     def _kernel_cache_decode(
         self,
@@ -588,6 +619,8 @@ class TurboQuantOpsAdapter:
         scale_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
         emulator: TurboQuantEmulator,
+        *,
+        validate_slots: bool = True,
     ) -> None:
         self._write_slots(
             key,
@@ -598,6 +631,7 @@ class TurboQuantOpsAdapter:
             slot_mapping,
             emulator,
             lloyd_max_folds=("key", "key"),
+            validate_slots=validate_slots,
         )
 
     def _write_slots(
@@ -610,6 +644,8 @@ class TurboQuantOpsAdapter:
         slot_mapping: torch.Tensor,
         emulator: TurboQuantEmulator,
         lloyd_max_folds: tuple[str, str] = ("key", "value"),
+        *,
+        validate_slots: bool = True,
     ) -> None:
         turboquant_reference_cache.write_slots(
             key,
@@ -622,6 +658,7 @@ class TurboQuantOpsAdapter:
             rotate=self.rotate,
             layout=self.value_layout(),
             lloyd_max_folds=lloyd_max_folds,
+            validate_slots=validate_slots,
         )
 
     def _write_strip_planes(
@@ -644,8 +681,11 @@ class TurboQuantOpsAdapter:
         value_cache: torch.Tensor,
         scale_cache: torch.Tensor,
         block_tables: torch.Tensor,
+        *,
+        validate: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        self._validate_block_tables(block_tables, int(key_cache.shape[0]))
+        if validate:
+            self._validate_block_tables(block_tables, int(key_cache.shape[0]))
         if self.has_kernel(TURBOQUANT_OP_GATHER_PAGES):
             self.dispatch_observer.record(
                 TURBOQUANT_OP_GATHER_PAGES,
@@ -790,8 +830,89 @@ class TurboQuantOpsAdapter:
             output_stage=TURBOQUANT_STAGE_UNROTATED,
             scale=scale,
             inv_sqrt_len=emulator.inv_sqrt_len,
+            decode_unpack=_LM4_DECODE_UNPACK if self.config.quant_mode == 1 else 0,
             fused_context_limit=fused_context_limit,
         )
+
+    def fused_decode_with_lse(
+        self,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        scale_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        history_length: int,
+        emulator: TurboQuantEmulator,
+        num_kv_heads: int,
+        scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Decode rows sharing a history and expose the native split-K denominator."""
+        if self.value_layout() is not TurboQuantValueLayout.NZ_TILED:
+            return None
+        if not self.has_kernel(TURBOQUANT_OP_FUSED_DECODE):
+            return None
+        namespace = getattr(torch.ops, self.config.ops_namespace)
+        build_tiling = getattr(namespace, TURBOQUANT_OP_BUILD_DECODE_TILING, None)
+        if build_tiling is None:
+            return None
+
+        query = query.contiguous()
+        tokens, heads, head_size = query.shape
+        splits = TURBOQUANT_DECODE_SPLITS
+        # A positive context would otherwise take the short-context fused
+        # path, which does not publish the split softmax records.
+        block_tables = block_table.expand(tokens, -1).contiguous()
+        host_lengths = torch.full((tokens,), history_length, dtype=torch.int32, device="cpu")
+        context_lens = torch.full((tokens,), history_length, dtype=torch.int32, device=query.device)
+        tiling = torch.empty(
+            turboquant_tiling_upper_bound_words(tokens, splits), dtype=torch.int32, device=query.device
+        )
+        workspace = torch.empty(
+            turboquant_decode_workspace_floats(tokens, heads, head_size, splits),
+            dtype=torch.float32,
+            device=query.device,
+        )
+        query_rot = torch.empty(
+            turboquant_decode_query_rot_floats(tokens, heads, head_size), dtype=torch.float32, device=query.device
+        )
+        self.dispatch_observer.record(
+            TURBOQUANT_OP_BUILD_DECODE_TILING,
+            DispatchImplementation.CUSTOM_OP,
+            context_lens=host_lengths,
+            tiling=tiling,
+        )
+        build_tiling(
+            host_lengths,
+            tiling,
+            heads,
+            num_kv_heads,
+            head_size,
+            key_cache.shape[1],
+            block_table.shape[1],
+            splits,
+            turboquant_decode_heads_per_task(heads, num_kv_heads),
+            _SPLIT_K_ONLY_CONTEXT_LIMIT,
+        )
+        output = torch.empty_like(query)
+        self.fused_decode(
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            scale_cache=scale_cache,
+            block_tables=block_tables,
+            context_lens=context_lens,
+            emulator=emulator,
+            num_heads=heads,
+            num_kv_heads=num_kv_heads,
+            scale=scale,
+            output=output,
+            tiling=tiling,
+            workspace=workspace,
+            query_rot=query_rot,
+            fused_context_limit=_SPLIT_K_ONLY_CONTEXT_LIMIT,
+            num_splits=splits,
+        )
+        return output, split_k_lse(workspace, tokens, heads, splits, head_size)
 
     def _validate_fused_decode_geometry(
         self,

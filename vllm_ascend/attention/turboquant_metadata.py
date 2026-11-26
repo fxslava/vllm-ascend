@@ -31,7 +31,8 @@ from vllm_ascend.attention.turboquant_config import (
     turboquant_decode_workspace_floats,
     turboquant_tiling_upper_bound_words,
 )
-from vllm_ascend.attention.turboquant_e8 import E8_OPS_NAMESPACE, E8BatchPlan, prepare_batch
+from vllm_ascend.attention.turboquant_e8 import E8_OPS_NAMESPACE, E8BatchPlan, E8ReaderBuffers, prepare_batch
+from vllm_ascend.attention.turboquant_hybrid_metadata import TurboQuantHybridChunk, TurboQuantHybridMetadataBuffers
 from vllm_ascend.attention.turboquant_ingestion import TurboQuantStripPlan, turboquant_plan_strip_ingestion
 from vllm_ascend.attention.turboquant_ops import (
     _is_op_registered,
@@ -57,6 +58,18 @@ class AscendTurboQuantMetadata(AscendMetadata):
     turboquant_ingestion_slot_mapping: torch.Tensor | None = None
     turboquant_strip_plan: TurboQuantStripPlan | None = None
     turboquant_e8_batch: E8BatchPlan | None = None
+    tq_history_block_table: torch.Tensor | None = None
+    tq_history_lens: torch.Tensor | None = None
+    bf16_window_block_table: torch.Tensor | None = None
+    bf16_window_lens: torch.Tensor | None = None
+    # Each 32-byte query row holds three BF16 pages, a request row, three
+    # lengths (context, history, window), and its BF16 write slot.
+    turboquant_hybrid_query_descriptors: torch.Tensor | None = None
+    # Each 32-byte demotion row starts with query index, BF16 source page,
+    # and compressed destination page. Remaining words are reserved.
+    turboquant_hybrid_demotion_descriptors: torch.Tensor | None = None
+    turboquant_hybrid_chunks: tuple[TurboQuantHybridChunk, ...] | None = None
+    turboquant_hybrid_e8_reader_buffers: E8ReaderBuffers | None = None
 
 
 @dataclass(frozen=True)
@@ -74,7 +87,9 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
 
     @classmethod
     def get_cudagraph_support(cls, vllm_config: Any, kv_cache_spec: Any) -> AttentionCGSupport:
-        if not getattr(kv_cache_spec, "uses_e8", False) and turboquant_decode_graph_supported():
+        if getattr(kv_cache_spec, "uses_swa_sink", False) or getattr(kv_cache_spec, "uses_e8", False):
+            return AttentionCGSupport.NEVER
+        if turboquant_decode_graph_supported():
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
         return AttentionCGSupport.NEVER
 
@@ -101,10 +116,25 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         self._ops_namespace = ops_config.ops_namespace
         self._prefill_kernel_enabled = ops_config.enables(TurboQuantKernelStage.RESHAPE_AND_CACHE)
         self._uses_e8 = getattr(kv_cache_spec, "uses_e8", ops_config.uses_e8)
+        self._uses_swa_sink = getattr(kv_cache_spec, "uses_swa_sink", False)
+        self._e8_reader_enabled = self._uses_e8 and ops_config.enables(TurboQuantKernelStage.DECODE)
+        if self._uses_swa_sink:
+            if kv_cache_spec.block_size != TURBOQUANT_KERNEL_BLOCK_SIZE:
+                raise ValueError(f"TurboQuant hybrid attention requires block size {TURBOQUANT_KERNEL_BLOCK_SIZE}")
+            self._hybrid_metadata = TurboQuantHybridMetadataBuffers(
+                max_num_reqs=self._max_num_reqs,
+                max_num_tokens=(
+                    vllm_config.scheduler_config.max_num_batched_tokens
+                    + getattr(vllm_config.parallel_config, "tensor_parallel_size", 1)
+                    - 1
+                ),
+                max_model_len=vllm_config.model_config.max_model_len,
+                device=device,
+            )
+            return
         if self._uses_e8:
             self._block_size = kv_cache_spec.block_size
             self._e8_device = device
-            self._e8_reader_enabled = ops_config.enables(TurboQuantKernelStage.DECODE)
             return
 
         self._context_lens = torch.zeros(self._max_num_reqs, dtype=torch.int32, device=device)
@@ -136,7 +166,8 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         self._context_lens_upload_events: list[Any | None] = [None] * self._staging_slots
 
     def build(self, common_prefix_len: int, common_attn_metadata: Any, fast_build: bool = False) -> AscendMetadata:
-        if self._uses_e8:
+        uses_swa_sink = getattr(self, "_uses_swa_sink", False)
+        if self._uses_e8 or uses_swa_sink:
             host_lengths = common_attn_metadata._seq_lens_cpu
             if host_lengths is None:
                 host_lengths = common_attn_metadata.seq_lens_cpu
@@ -145,8 +176,23 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 or host_lengths.device.type != "cpu"
                 or getattr(self.speculative_config, "parallel_drafting", False)
             ):
-                raise RuntimeError("TurboQuant E8 requires authoritative CPU sequence lengths")
+                mode = "hybrid attention" if uses_swa_sink else "E8"
+                raise RuntimeError(f"TurboQuant {mode} requires authoritative CPU sequence lengths")
         return super().build(common_prefix_len, common_attn_metadata, fast_build)
+
+    def build_for_cudagraph_capture(self, common_attn_metadata: Any) -> AscendMetadata:
+        if getattr(self, "_uses_swa_sink", False):
+            raise RuntimeError("TurboQuant hybrid attention requires eager execution")
+        return super().build_for_cudagraph_capture(common_attn_metadata)
+
+    def build_for_graph_capture(
+        self,
+        common_attn_metadata: Any,
+        attn_state: AscendAttentionState = AscendAttentionState.DecodeOnly,
+    ) -> AscendMetadata:
+        if getattr(self, "_uses_swa_sink", False):
+            raise RuntimeError("TurboQuant hybrid attention requires eager execution")
+        return super().build_for_graph_capture(common_attn_metadata, attn_state)
 
     def _build_backend_metadata(
         self,
@@ -158,6 +204,30 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         num_decodes: int,
         num_prefills: int,
     ) -> dict[str, Any]:
+        if getattr(self, "_uses_swa_sink", False):
+            self._reject_multi_token_steps(common_attn_metadata, seq_lens.numel())
+            padded_tokens = int(
+                getattr(common_attn_metadata, "num_input_tokens", 0) or common_attn_metadata.num_actual_tokens
+            )
+            dummy = getattr(common_attn_metadata, "offload_dummy", False)
+            use_e8_reader = (
+                self._e8_reader_enabled
+                and not dummy
+                and load_turboquant_extension()
+                and _is_op_registered(E8_OPS_NAMESPACE, "reader")
+            )
+            return self._hybrid_metadata.build(
+                block_table=common_attn_metadata.turboquant_block_table_cpu,
+                request_slots=common_attn_metadata.turboquant_bf16_slots_cpu,
+                seq_lens=seq_lens,
+                query_lens=query_lens,
+                num_tokens=0 if dummy else int(common_attn_metadata.num_actual_tokens),
+                num_padded_tokens=padded_tokens,
+                num_blocks=common_attn_metadata.turboquant_num_blocks,
+                num_kv_heads=self._num_kv_heads,
+                uses_e8=self._uses_e8,
+                use_e8_reader=use_e8_reader,
+            )
         if getattr(self, "_uses_e8", False):
             return {"turboquant_e8_batch": self._build_e8_batch(common_attn_metadata, seq_lens, query_lens)}
         if getattr(common_attn_metadata, "offload_dummy", False):

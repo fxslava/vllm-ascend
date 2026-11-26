@@ -132,7 +132,13 @@ from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBui
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
-from vllm_ascend.attention.turboquant_config import turboquant_quant_mode
+from vllm_ascend.attention.turboquant_config import turboquant_hybrid_enabled, turboquant_quant_mode
+from vllm_ascend.attention.turboquant_hybrid_cache import (
+    SWA_SINK_BF16_BLOCKS,
+    SWA_SINK_BLOCK_SIZE,
+    TurboQuantSwaSinkSlots,
+    swa_sink_bf16_plane_views,
+)
 from vllm_ascend.attention.turboquant_layout import (
     turboquant_carve_planes,
     turboquant_enabled,
@@ -1002,8 +1008,37 @@ class NPUModelRunner(GPUModelRunner):
                 kv_cache_block_copies=[],
             )
         sampling_metadata = super()._update_states(scheduler_output)
+        if getattr(self, "_turboquant_swa_sink_slots", None) is not None:
+            self._update_turboquant_swa_sink_slots(scheduler_output)
         self._track_tmp_encoder_cache_refs(scheduler_output)
         return sampling_metadata
+
+    def _update_turboquant_swa_sink_slots(self, scheduler_output: "SchedulerOutput") -> None:
+        slots = self._turboquant_swa_sink_slots
+        admitted_ids = {req.req_id for req in scheduler_output.scheduled_new_reqs}
+        admitted_ids.update(scheduler_output.scheduled_cached_reqs.resumed_req_ids)
+        slots.release(scheduler_output.finished_req_ids)
+        slots.release(scheduler_output.preempted_req_ids or ())
+        slots.release(admitted_ids)
+        for request_id in scheduler_output.num_scheduled_tokens:
+            slots.acquire(request_id)
+            if request_id not in admitted_ids:
+                continue
+            request = self.requests[request_id]
+            if request.num_computed_tokens == 0:
+                slots.invalidate_checkpoints(request.block_ids)
+            elif request.num_computed_tokens == SWA_SINK_BLOCK_SIZE:
+                slots.restore_checkpoints(request_id, request.block_ids)
+            else:
+                raise RuntimeError("TurboQuant cannot resume a prefix without its exact BF16 sink and tail")
+
+    def _publish_turboquant_swa_sink_checkpoints(self, scheduler_output: "SchedulerOutput") -> None:
+        slots = self._turboquant_swa_sink_slots
+        for request_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+            request = self.requests[request_id]
+            start = request.num_computed_tokens
+            if start < SWA_SINK_BLOCK_SIZE <= start + num_tokens:
+                slots.publish_checkpoints(request_id, request.block_ids)
 
     def _update_states_after_model_execute(
         self, output_token_ids: torch.Tensor, scheduler_output: "SchedulerOutput"
@@ -2606,6 +2641,9 @@ class NPUModelRunner(GPUModelRunner):
             hidden_states = self._model_forward(
                 num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
             )
+            slots = getattr(self, "_turboquant_swa_sink_slots", None)
+            if slots is not None and slots.has_checkpoints:
+                self._publish_turboquant_swa_sink_checkpoints(scheduler_output)
             self._cpp_execution_time_ms = _finish_profiling_chunk_timing(
                 profiling_chunk_config,
                 execution_start_time,
@@ -3733,10 +3771,15 @@ class NPUModelRunner(GPUModelRunner):
         ) -> None:
             attn_group = self.attn_groups[kv_cache_gid][attn_gid]
             builder = attn_group.get_metadata_builder(ubid or 0)
-            if isinstance(attn_group.kv_cache_spec, AscendTurboQuantAttentionSpec) and attn_group.kv_cache_spec.uses_e8:
+            spec = attn_group.kv_cache_spec
+            if isinstance(spec, AscendTurboQuantAttentionSpec) and (spec.uses_e8 or spec.uses_swa_sink):
                 block_table = self.input_batch.block_table[kv_cache_gid]
                 common_attn_metadata.turboquant_block_table_cpu = block_table.get_cpu_tensor()
                 common_attn_metadata.turboquant_num_blocks = self.kv_cache_config.num_blocks
+                if spec.uses_swa_sink:
+                    slots = self._turboquant_swa_sink_slots
+                    req_ids = () if offload_dummy else self.input_batch.req_ids[:num_reqs]
+                    common_attn_metadata.turboquant_bf16_slots_cpu = slots.for_batch(req_ids, num_reqs_padded)
             is_gdn_noop = skip_gdn_state_update and isinstance(
                 builder,
                 GDNAttentionMetadataBuilder,
@@ -4741,7 +4784,8 @@ class NPUModelRunner(GPUModelRunner):
         their own allocator, the TurboQuant layers keep their own three planes,
         and nothing has to interleave a packed plane with a recurrent state.
         A dense (non-hybrid) model is not padded and keeps the full capacity
-        gain. Making the hybrid page smaller as well means deriving
+        gain. Sink/tail mode also pads to a larger recurrent page when needed
+        to keep 128-token attention blocks. Making the hybrid page smaller means deriving
         ``attn_block_size`` / ``mamba_page_size_padded`` from the packed page in
         ``patch/platform/patch_mamba_config.py``, which changes the scheduler's
         block size for the whole model and is deliberately not done here.
@@ -4754,10 +4798,22 @@ class NPUModelRunner(GPUModelRunner):
             return spec
 
         dense_page_size_bytes = spec.page_size_bytes
+        uses_swa_sink = turboquant_hybrid_enabled(self.vllm_config)
+        checkpoint_pages = (
+            self.scheduler_config.max_num_seqs if uses_swa_sink and self.cache_config.enable_prefix_caching else 0
+        )
+        page_size_padded = dense_page_size_bytes if self.model_config.is_hybrid else None
+        if uses_swa_sink and page_size_padded is not None:
+            # The uniform-page planner can increase the block size to match
+            # a larger recurrent page. Match its byte budget up front so the
+            # 128-token sink/tail geometry survives that grouping step.
+            page_size_padded = max(page_size_padded, self.cache_config.mamba_page_size_padded or 0)
         converted = turboquant_cache_spec(
             spec,
-            page_size_padded=dense_page_size_bytes if self.model_config.is_hybrid else None,
+            page_size_padded=page_size_padded,
             quant_mode=turboquant_quant_mode(),
+            uses_swa_sink=uses_swa_sink,
+            swa_sink_checkpoint_pages=checkpoint_pages,
         )
         logger.debug(
             "[vllm-ascend/turboquant] %s: page %d B -> %d B (%d B payload + %d B scale plane%s)",
@@ -4779,10 +4835,17 @@ class NPUModelRunner(GPUModelRunner):
         no other cache can be mistaken for one.
         """
         scale_planes = getattr(self, "_turboquant_scale_planes", None)
-        if not scale_planes:
+        swa_sink_plane_ptrs = getattr(self, "_turboquant_swa_sink_plane_ptrs", ())
+        if not scale_planes and not swa_sink_plane_ptrs:
             return self.kv_caches
+        scale_planes = scale_planes or {}
         normalized: list[Any] = []
         for entry in self.kv_caches:
+            if swa_sink_plane_ptrs and isinstance(entry, (tuple, list)) and entry and (
+                isinstance(entry[0], torch.Tensor) and entry[0].data_ptr() in swa_sink_plane_ptrs
+            ):
+                # Only the compressed planes use scheduler block IDs.
+                entry = entry[:-2]
             if isinstance(entry, (tuple, list)) and any(
                 isinstance(tensor, torch.Tensor) and tensor.data_ptr() in scale_planes for tensor in entry
             ):
@@ -4804,7 +4867,7 @@ class NPUModelRunner(GPUModelRunner):
         buffer: torch.Tensor,
         num_blocks: int,
     ) -> tuple[torch.Tensor, ...]:
-        """Carve packed K/V and scales out of one layer's page budget.
+        """Carve packed K/V, scales and any BF16 reserve from the layer budget.
 
         The packed keys, the packed values and the fp32 scales come out of the
         allocation the cache manager already sized for this layer, so the scale
@@ -4814,14 +4877,22 @@ class NPUModelRunner(GPUModelRunner):
         hybrid flat buffer (one Gated DeltaNet page cannot host a packed plane
         plus a scale plane) without changing how Mamba layers are allocated.
         """
+        uses_swa_sink = getattr(spec, "uses_swa_sink", False)
+        packed_buffer = buffer[: num_blocks * spec.page_size_bytes] if uses_swa_sink else buffer
         try:
-            return turboquant_carve_planes(
-                buffer,
+            packed = turboquant_carve_planes(
+                packed_buffer,
                 num_blocks,
                 spec.block_size,
                 spec.num_kv_heads,
                 spec.head_size,
                 uses_e8=getattr(spec, "uses_e8", False),
+            )
+            if not uses_swa_sink:
+                return packed
+            num_pages = SWA_SINK_BF16_BLOCKS * self.max_num_reqs + spec.swa_sink_checkpoint_pages
+            return packed + swa_sink_bf16_plane_views(
+                buffer[packed_buffer.numel() :], num_pages, spec.num_kv_heads, spec.head_size
             )
         except ValueError as error:
             raise ValueError(f"{layer_name}: {error}") from error
@@ -5385,13 +5456,15 @@ class NPUModelRunner(GPUModelRunner):
                             kv_cache_config.num_blocks
                             * layer_kv_cache_spec[layer_name_inner].page_size_bytes
                         )
+                        inner_spec = layer_kv_cache_spec[layer_name_inner]
+                        if getattr(inner_spec, "uses_swa_sink", False):
+                            layer_size += inner_spec.swa_sink_reserve_bytes(self.max_num_reqs)
                         if self.vllm_config.kv_transfer_config is None:
                             tensor = torch.zeros(layer_size, dtype=torch.int8, device=self.device)
                         else:
                             cache_size_aligned = layer_size + alignment
                             tensor = torch.zeros(cache_size_aligned, dtype=torch.int8, device=self.device)
                             tensor = self._align_memory(tensor, alignment)[: layer_size]
-                        inner_spec = layer_kv_cache_spec[layer_name_inner]
                         if isinstance(inner_spec, AscendTurboQuantAttentionSpec):
                             # These planes must stay in this layer's private
                             # allocation: a plane-major carve changes physical
@@ -5469,11 +5542,14 @@ class NPUModelRunner(GPUModelRunner):
                         # stay inside the allocation the cache manager sized,
                         # so they are no longer a side tensor the block
                         # accounting cannot see.
+                        layer_size = kv_cache_config.num_blocks * current_kv_cache_spec.page_size_bytes
+                        if getattr(current_kv_cache_spec, "uses_swa_sink", False):
+                            layer_size += current_kv_cache_spec.swa_sink_reserve_bytes(self.max_num_reqs)
                         planes = self._carve_turboquant_planes(
                             layer_name,
                             current_kv_cache_spec,
                             self._allocate_int8_cache_tensor(
-                                kv_cache_config.num_blocks * current_kv_cache_spec.page_size_bytes,
+                                layer_size,
                                 alignment,
                             ),
                             kv_cache_config.num_blocks,
@@ -5629,6 +5705,9 @@ class NPUModelRunner(GPUModelRunner):
         """
         kv_caches: dict[str, torch.Tensor] = {}
         layer_kv_cache_spec = self._get_layer_kv_cache_specs(kv_cache_config)
+        if any(getattr(spec, "uses_swa_sink", False) for spec in layer_kv_cache_spec.values()):
+            self._turboquant_swa_sink_slots = TurboQuantSwaSinkSlots(self.max_num_reqs)
+            self._turboquant_swa_sink_plane_ptrs: set[int] = set()
         uses_padded_page_layout = requires_padded_page_layout(layer_kv_cache_spec.values())
         layer_tuple_strides = {}
         if is_deepseek_v41_cache(layer_kv_cache_spec):
@@ -5671,16 +5750,18 @@ class NPUModelRunner(GPUModelRunner):
                     # backend's physical packet and kernel-block layout.
                     raw_planes = kv_cache_raw_tensors[layer_name]
                     plane_count = 2 if current_kv_cache_spec.uses_e8 else 3
-                    if not isinstance(raw_planes, tuple) or len(raw_planes) != plane_count:
-                        expected = "two" if current_kv_cache_spec.uses_e8 else "three"
+                    uses_swa_sink = getattr(current_kv_cache_spec, "uses_swa_sink", False)
+                    expected = plane_count + (2 if uses_swa_sink else 0)
+                    if not isinstance(raw_planes, tuple) or len(raw_planes) != expected:
+                        plane_label = {2: "two", 3: "three"}.get(expected, str(expected))
                         raise ValueError(
-                            f"{layer_name}: TurboQuant expects {expected} raw planes, got "
+                            f"{layer_name}: TurboQuant expects {plane_label} raw planes, got "
                             f"{type(raw_planes).__name__} of length "
                             f"{len(raw_planes) if isinstance(raw_planes, (tuple, list)) else 1}"
                         )
                     try:
                         views = turboquant_plane_views(
-                            raw_planes,
+                            raw_planes[:plane_count],
                             kernel_block_size,
                             current_kv_cache_spec.num_kv_heads,
                             current_kv_cache_spec.head_size,
@@ -5688,7 +5769,19 @@ class NPUModelRunner(GPUModelRunner):
                         )
                     except ValueError as error:
                         raise ValueError(f"{layer_name}: {error}") from error
-                    kv_caches[layer_name] = views
+                    if uses_swa_sink:
+                        if kernel_block_size != SWA_SINK_BLOCK_SIZE:
+                            raise ValueError("TurboQuant sink/tail attention requires 128-token kernel blocks")
+                        exact_page_count = SWA_SINK_BF16_BLOCKS * self.max_num_reqs
+                        exact = (raw_planes[-2][:exact_page_count], raw_planes[-1][:exact_page_count])
+                        checkpoints = (raw_planes[-2][exact_page_count:], raw_planes[-1][exact_page_count:])
+                        kv_caches[layer_name] = views + exact
+                        self._turboquant_swa_sink_plane_ptrs.add(views[0].data_ptr())
+                        self._turboquant_swa_sink_slots.register_checkpoints(
+                            group.kv_cache_group_id, exact, checkpoints
+                        )
+                    else:
+                        kv_caches[layer_name] = views
                     if current_kv_cache_spec.uses_e8:
                         continue
                     # The nominal scale shape is not the NZ storage layout.

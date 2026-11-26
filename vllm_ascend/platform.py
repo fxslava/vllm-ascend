@@ -125,6 +125,16 @@ def _round_block_size_for_turboquant_decode(vllm_config: VllmConfig) -> None:
     if model_config is None or getattr(model_config, "use_mla", False):
         return
     cache_config = vllm_config.cache_config
+    from vllm_ascend.attention.turboquant_config import TURBOQUANT_KERNEL_BLOCK_SIZE, turboquant_hybrid_enabled
+
+    if turboquant_hybrid_enabled(vllm_config):
+        # Upstream's post-load alignment sizes attention pages to cover a
+        # recurrent state. These pools are allocated separately here: retain
+        # its recurrent byte budget, but keep the hybrid attention token ABI.
+        cache_config.block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
+        if cache_config.mamba_cache_mode == "align":
+            cache_config.mamba_block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
+        return
     block_size = cache_config.block_size
     if block_size is None or (block_size >= 64 and not block_size & (block_size - 1)):
         return
@@ -1296,10 +1306,33 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
         turboquant_enabled,
     )
 
+    from vllm_ascend.attention.turboquant_config import (
+        TURBOQUANT_E8_QUANT_MODE,
+        TURBOQUANT_KERNEL_BLOCK_SIZE,
+        turboquant_hybrid_enabled,
+        turboquant_quant_mode,
+    )
+
+    hybrid = turboquant_hybrid_enabled(vllm_config)
     if not turboquant_enabled():
+        if hybrid:
+            raise ValueError("additional_config.turboquant_hybrid requires TurboQuant attention to be enabled")
         return
 
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_E8_QUANT_MODE, turboquant_quant_mode
+    if hybrid:
+        if getattr(vllm_config, "use_v2_model_runner", False):
+            raise ValueError("TurboQuant BF16 sink/tail requires the v1 model runner")
+        if getattr(vllm_config, "speculative_config", None) is not None:
+            raise ValueError("TurboQuant BF16 sink/tail does not support speculative decoding or MTP")
+        configured_block_size = vllm_config.cache_config.block_size
+        if configured_block_size is not None and configured_block_size != TURBOQUANT_KERNEL_BLOCK_SIZE:
+            raise ValueError(f"TurboQuant BF16 sink/tail requires block_size={TURBOQUANT_KERNEL_BLOCK_SIZE}")
+        parallel = vllm_config.parallel_config
+        if (
+            getattr(parallel, "decode_context_parallel_size", 1) != 1
+            or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+        ):
+            raise ValueError("TurboQuant BF16 sink/tail requires an unsharded context")
 
     uses_e8 = turboquant_quant_mode() == TURBOQUANT_E8_QUANT_MODE
     if uses_e8 and getattr(vllm_config, "use_v2_model_runner", False):
@@ -1363,8 +1396,9 @@ def _apply_turboquant_graph_mode(vllm_config: VllmConfig) -> None:
         return
 
     from vllm_ascend.attention.turboquant_v1 import turboquant_decode_graph_supported
+    from vllm_ascend.attention.turboquant_config import turboquant_hybrid_enabled
 
-    if turboquant_decode_graph_supported():
+    if turboquant_decode_graph_supported() and not turboquant_hybrid_enabled(vllm_config):
         if compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
             # FULL also captures prefill/mixed attention, whose host-side work
             # is intentionally kept outside the graph in the hybrid mode.

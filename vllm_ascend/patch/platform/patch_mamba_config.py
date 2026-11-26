@@ -74,12 +74,16 @@ def verify_and_update_config(cls, vllm_config) -> None:
 
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
+    from vllm_ascend.attention.turboquant_config import TURBOQUANT_KERNEL_BLOCK_SIZE, turboquant_hybrid_enabled
     from vllm_ascend.utils import turboquant_enabled
 
     # Read once: the kpool block-size alignment below and the cache-mode
     # decisions at the end of this function both key on it, and cache_dtype
     # does not change in between.
     turboquant_active = turboquant_enabled(vllm_config)
+    hybrid_turboquant = turboquant_active and turboquant_hybrid_enabled(vllm_config)
+    if hybrid_turboquant:
+        cache_config.block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
     index_kpool = _get_sparse_index_kpool(model_config)
     if index_kpool is not None:
         parallel_config = vllm_config.parallel_config
@@ -218,7 +222,7 @@ def verify_and_update_config(cls, vllm_config) -> None:
                 "mamba_cache_mode only support 'align' when kv_transfer enabled now!"
             )
 
-    if turboquant_active and cache_config.mamba_cache_mode == "align":
+    if turboquant_active and not hybrid_turboquant and cache_config.mamba_cache_mode == "align":
         if using_kv_store_with_hybrid and not is_extract_hidden_states:
             raise ValueError(
                 "The TurboQuant KV cache cannot share a KVCacheTensor with the Mamba "
