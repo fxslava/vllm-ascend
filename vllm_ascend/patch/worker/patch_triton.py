@@ -1,42 +1,28 @@
+import sys
+
 import vllm.model_executor.layers.mamba.ops.causal_conv1d as _cc1d
 import vllm.third_party.flash_linear_attention.ops as fla_ops
 import vllm.third_party.flash_linear_attention.ops.fused_recurrent as fla_fused_recurrent
 import vllm.third_party.flash_linear_attention.ops.layernorm_guard as fla_layernorm_guard
-from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON, triton
 from vllm.utils.math_utils import next_power_of_2
 
 from vllm_ascend.ops.causal_conv1d import (
     causal_conv1d_fn as _npu_causal_conv1d_fn_impl,
 )
-from vllm_ascend.ops.causal_conv1d import causal_conv1d_update as _npu_causal_conv1d_update_impl
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.layernorm_guard import LayerNormFn
+from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_npu
 
 triton.next_power_of_2 = next_power_of_2
-
-
-def _npu_causal_conv1d_update(*args, **kwargs):
-    for key in (
-        "null_block_id",
-        "block_idx_first_scheduled_token",
-        "block_idx_last_scheduled_token",
-        "initial_state_idx",
-        "num_computed_tokens",
-        "block_size_to_align",
-        "validate_data",
-        "max_query_len",
-        "out",
-        "metadata",
-    ):
-        kwargs.pop(key, None)
-    return _npu_causal_conv1d_update_impl(*args, **kwargs)
 
 
 # npu_kda_causal_conv1d_bind: CUDA causal_conv1d kernels use tl.extra.cuda.gdc_wait
 # which Ascend Triton does not provide. Swap the NPU update kernel and a PyTorch
 # prefill fn. Models that live in vllm-ascend import the Ascend entry points
 # directly and do not rely on this rebind.
+# Remove the update rebind when upstream provides a backend-neutral kernel
+# without CUDA launch intrinsics; keep its public calling convention in sync.
 _CC1D_FN_DROP = (
     "null_block_id",
     "block_idx_first_scheduled_token",
@@ -54,7 +40,21 @@ def _npu_causal_conv1d_fn(*args, metadata=None, **kwargs):
     return _npu_causal_conv1d_fn_impl(*args, **kwargs)
 
 
-_cc1d.causal_conv1d_update = _npu_causal_conv1d_update
+def _bind_causal_conv1d_update(causal_conv_module, loaded_modules):
+    previous = causal_conv_module.causal_conv1d_update
+    causal_conv_module.causal_conv1d_update = causal_conv1d_update_npu
+    # Model registration can import Qwen/KDA before worker patches. Replace
+    # their already-bound from-imports as well as future module lookups.
+    for name, module in tuple(loaded_modules.items()):
+        if (
+            name.startswith(("vllm.model_executor.layers.mamba.", "vllm.models."))
+            and module is not None
+            and vars(module).get("causal_conv1d_update") is previous
+        ):
+            module.causal_conv1d_update = causal_conv1d_update_npu
+
+
+_bind_causal_conv1d_update(_cc1d, sys.modules)
 _cc1d.causal_conv1d_fn = _npu_causal_conv1d_fn
 
 fla_layernorm_guard.LayerNormFn = LayerNormFn
@@ -317,21 +317,3 @@ try:
     _mhc_mod.MHCFusedPostPreOp.forward_native = _mhc_fused_post_pre_npu
 except ImportError:
     pass
-
-# npu_kda_causal_conv1d_triton: the PyTorch fallback calls .item() per
-# request, which aborts ACL graph capture. The upstream NPU Triton kernel has
-# no host sync and accepts the spec-decode kwargs the fallback had to drop.
-try:
-    from vllm_ascend.ops.triton.mamba.causal_conv1d import (  # type: ignore[attr-defined]
-        causal_conv1d_update_npu as _cc1d_update_npu,
-    )
-
-    _cc1d.causal_conv1d_update = _cc1d_update_npu
-    logger.debug("Bound the NPU Triton causal_conv1d_update for the KDA layers.")
-except Exception as _cc1d_err:
-    logger.warning(
-        "NPU Triton causal_conv1d_update is unavailable (%s); falling back to the"
-        " PyTorch implementation, which syncs per request and therefore stalls ACL"
-        " graph capture at decode-FULL.",
-        _cc1d_err,
-    )

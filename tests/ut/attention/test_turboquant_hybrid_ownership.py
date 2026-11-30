@@ -269,10 +269,11 @@ def test_e8_platform_and_runner_allocate_private_packet_planes(hybrid_pool, monk
 def test_e8_platform_requires_v1_prepared_packet_cache(monkeypatch):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "2")
-    namespace = {"torch": torch}
+    namespace = {"torch": torch, "logger": logging.getLogger(__name__)}
     _load_functions("vllm_ascend/platform.py", ("_validate_turboquant_config",), namespace)
     validate = namespace["_validate_turboquant_config"]
     config = SimpleNamespace(
+        additional_config={"turboquant_hybrid": True},
         use_v2_model_runner=False,
         model_config=SimpleNamespace(get_head_size=lambda: 256, dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -281,9 +282,10 @@ def test_e8_platform_requires_v1_prepared_packet_cache(monkeypatch):
     )
     validate(config)
     config.use_v2_model_runner = True
-    with pytest.raises(ValueError, match="E8 requires the v1 model runner for prepared packet caches"):
+    with pytest.raises(ValueError, match="requires the v1 model runner"):
         validate(config)
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "1")
+    config.additional_config = {}
     validate(config)
 
 

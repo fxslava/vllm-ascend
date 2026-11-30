@@ -12,7 +12,132 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.attention.turboquant_config import turboquant_hybrid_enabled
+from vllm_ascend import envs
+from vllm_ascend.attention.turboquant_config import (
+    TurboQuantOpsConfig,
+    turboquant_hybrid_enabled,
+    turboquant_quant_mode,
+)
+
+
+@pytest.fixture
+def clean_mode_env(monkeypatch):
+    monkeypatch.delenv("TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+
+
+@pytest.mark.usefixtures("clean_mode_env")
+@pytest.mark.parametrize("name", ["TURBOQUANT_QUANT_MODE", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"])
+@pytest.mark.parametrize(
+    "value,expected", [("0", 0), ("uniform", 0), ("1", 1), ("INT4", 1), (" lm4 ", 1), ("2", 2), ("e8", 2)]
+)
+def test_quant_mode_aliases(monkeypatch, name, value, expected):
+    monkeypatch.setenv(name, value)
+    assert turboquant_quant_mode() == expected
+    assert TurboQuantOpsConfig.from_env().quant_mode == expected
+
+
+@pytest.mark.usefixtures("clean_mode_env")
+def test_quant_mode_default_and_conflicts(monkeypatch):
+    assert turboquant_quant_mode() == 0
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "1")
+    assert turboquant_quant_mode() == 1
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
+    with pytest.raises(ValueError, match="conflicts.*unset the legacy"):
+        turboquant_quant_mode()
+
+
+@pytest.mark.usefixtures("clean_mode_env")
+@pytest.mark.parametrize("value", ["", "INT8", "3", "-1", "false"])
+def test_quant_mode_typos_fail_instead_of_using_int4(monkeypatch, value):
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", value)
+    with pytest.raises(ValueError, match="TURBOQUANT_QUANT_MODE must be"):
+        TurboQuantOpsConfig.from_env()
+
+
+@pytest.mark.usefixtures("clean_mode_env")
+def test_plugin_registration_recognizes_only_known_legacy_mode(monkeypatch):
+    registry = {}
+    envs.register_turboquant_envs(registry)
+    envs.register_turboquant_envs(registry)
+    assert set(registry) == {"VLLM_ASCEND_TURBOQUANT_QUANT_MODE"}
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
+    assert registry["VLLM_ASCEND_TURBOQUANT_QUANT_MODE"]() == 2
+    # Core's VLLM_* scan will recognize the alias while retaining typo checks.
+    assert "VLLM_ASCEND_TURBOQUANT_QUANT_MOD" not in registry
+    assert not "TURBOQUANT_QUANT_MODE".startswith("VLLM_")
+
+
+def test_platform_entrypoint_registers_alias_before_validation(monkeypatch):
+    core_envs = ModuleType("vllm.envs")
+    core_envs.environment_variables = {}
+    monkeypatch.setitem(sys.modules, "vllm.envs", core_envs)
+    monkeypatch.setattr(sys.modules["vllm"], "envs", core_envs, raising=False)
+    register = _platform_function("register", filename="vllm_ascend/__init__.py")
+    assert register() == "vllm_ascend.platform.NPUPlatform"
+    assert "VLLM_ASCEND_TURBOQUANT_QUANT_MODE" in core_envs.environment_variables
+
+
+@pytest.mark.usefixtures("clean_mode_env")
+@pytest.mark.parametrize("mode", ["LM4", "E8"])
+def test_mode_selection_cannot_silently_leave_backend_disabled(monkeypatch, mode):
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "0")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", mode)
+    config = _engine_config()
+    config.additional_config = {}
+    with pytest.raises(ValueError, match="also export ENABLE_TURBOQUANT=1"):
+        _platform_function("_validate_turboquant_config")(config)
+
+
+@pytest.mark.usefixtures("clean_mode_env")
+@pytest.mark.parametrize("mode,hybrid", [("LM4", False), ("LM4", True), ("E8", True)])
+def test_startup_logs_codebook_and_sink_tail_activation(monkeypatch, caplog, mode, hybrid):
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", mode)
+    config = _engine_config()
+    config.additional_config["turboquant_hybrid"] = hybrid
+    config.model_config.is_hybrid = True
+    with caplog.at_level(logging.INFO):
+        _platform_function("_validate_turboquant_config")(config)
+    assert mode in caplog.text
+    assert ("BF16 sink-tail SWA backend active" in caplog.text) == hybrid
+    assert ("two E8 packet planes" in caplog.text) == (mode == "E8")
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+
+
+@pytest.mark.usefixtures("clean_mode_env")
+def test_e8_live_serving_requires_bf16_history_ingress(monkeypatch):
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    config = _engine_config()
+    config.additional_config = {}
+    with pytest.raises(ValueError, match="device ingress is gated.*additional-config"):
+        _platform_function("_validate_turboquant_config")(config)
+
+
+@pytest.mark.usefixtures("clean_mode_env")
+@pytest.mark.parametrize(
+    "field,value,match",
+    [
+        ("dtype", torch.float16, "BF16 model"),
+        ("head_size", 128, "D=256"),
+        ("use_v2_model_runner", True, "v1 model runner"),
+        ("speculative_config", SimpleNamespace(method="mtp"), "speculative decoding or MTP"),
+        ("cache_dtype", "fp8", "kv-cache-dtype auto"),
+    ],
+)
+def test_e8_rejects_incompatible_serving_flags(monkeypatch, field, value, match):
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    config = _engine_config()
+    if field == "head_size":
+        config.model_config.get_head_size = lambda: value
+    else:
+        target = config.model_config if field == "dtype" else config.cache_config if field == "cache_dtype" else config
+        setattr(target, field, value)
+    with pytest.raises(ValueError, match=match):
+        _platform_function("_validate_turboquant_config")(config)
 
 
 @pytest.mark.parametrize("additional_config", [None, {}, {"turboquant_hybrid": False}])
@@ -112,6 +237,38 @@ class _GraphMode(Enum):
 
     def has_full_cudagraphs(self):
         return self not in (self.NONE, self.PIECEWISE)
+
+
+def test_lm4_full_and_piecewise_preserves_async_block_1024(monkeypatch):
+    from vllm_ascend.attention import turboquant_ops
+
+    config_module = sys.modules.get("vllm.config", ModuleType("vllm.config"))
+    monkeypatch.setitem(sys.modules, "vllm.config", config_module)
+    compilation_mode = SimpleNamespace(NONE=0, VLLM_COMPILE=1)
+    monkeypatch.setattr(config_module, "CompilationMode", compilation_mode, raising=False)
+    compilation_module = ModuleType("vllm.config.compilation")
+    compilation_module.CUDAGraphMode = _GraphMode
+    monkeypatch.setitem(sys.modules, "vllm.config.compilation", compilation_module)
+    monkeypatch.setattr(turboquant_ops, "load_turboquant_extension", lambda: True)
+    monkeypatch.setattr(turboquant_ops, "_is_op_registered", lambda namespace, name: True)
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "reshape_and_cache,scatter,decode")
+    config = _engine_config()
+    config.additional_config = {}
+    config.cache_config.block_size = 1024
+    config.model_config.enforce_eager = False
+    config.scheduler_config = SimpleNamespace(async_scheduling=True)
+    config.compilation_config = SimpleNamespace(
+        cudagraph_mode=_GraphMode.FULL_AND_PIECEWISE, mode=compilation_mode.VLLM_COMPILE
+    )
+    assert turboquant_ops.turboquant_decode_graph_supported()
+    _platform_function("_apply_turboquant_graph_mode")(config)
+    assert config.compilation_config.cudagraph_mode is _GraphMode.FULL_AND_PIECEWISE
+    assert config.scheduler_config.async_scheduling
+    assert config.cache_config.block_size == 1024
+    assert not config.model_config.enforce_eager
 
 
 @pytest.mark.parametrize("compiled", [False, True])

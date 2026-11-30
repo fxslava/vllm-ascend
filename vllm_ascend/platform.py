@@ -1310,18 +1310,22 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
         TURBOQUANT_E8_QUANT_MODE,
         TURBOQUANT_KERNEL_BLOCK_SIZE,
         turboquant_hybrid_enabled,
+        turboquant_mode_name,
         turboquant_quant_mode,
     )
 
     hybrid = turboquant_hybrid_enabled(vllm_config)
+    mode = turboquant_quant_mode()
     if not turboquant_enabled():
         if hybrid:
             raise ValueError("additional_config.turboquant_hybrid requires TurboQuant attention to be enabled")
+        if mode != 0:
+            raise ValueError("TURBOQUANT_QUANT_MODE selects a TurboQuant codebook; also export ENABLE_TURBOQUANT=1")
         return
 
     if hybrid:
         if getattr(vllm_config, "use_v2_model_runner", False):
-            raise ValueError("TurboQuant BF16 sink/tail requires the v1 model runner")
+            raise ValueError("TurboQuant BF16 sink/tail requires the v1 model runner; unset VLLM_USE_V2_MODEL_RUNNER")
         if getattr(vllm_config, "speculative_config", None) is not None:
             raise ValueError("TurboQuant BF16 sink/tail does not support speculative decoding or MTP")
         configured_block_size = vllm_config.cache_config.block_size
@@ -1334,12 +1338,28 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
         ):
             raise ValueError("TurboQuant BF16 sink/tail requires an unsharded context")
 
-    uses_e8 = turboquant_quant_mode() == TURBOQUANT_E8_QUANT_MODE
+    uses_e8 = mode == TURBOQUANT_E8_QUANT_MODE
     if uses_e8 and getattr(vllm_config, "use_v2_model_runner", False):
-        raise ValueError("TurboQuant E8 requires the v1 model runner for prepared packet caches")
+        raise ValueError("TurboQuant E8 requires the v1 model runner; set VLLM_USE_V2_MODEL_RUNNER=0")
+    if uses_e8 and not hybrid:
+        raise ValueError(
+            "TurboQuant E8 device ingress is gated. For live serving, pass "
+            "--additional-config '{\"turboquant_hybrid\": true}' --enforce-eager --block-size 128 "
+            "to encode completed BF16 history blocks; use TURBOQUANT_QUANT_MODE=LM4 for standalone INT4."
+        )
+
+    cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "auto")
+    if cache_dtype != "auto":
+        raise ValueError(
+            f"TurboQuant selects its own {turboquant_mode_name(mode)} cache representation; "
+            "pass --kv-cache-dtype auto and select the codebook with TURBOQUANT_QUANT_MODE. "
+            f"Got --kv-cache-dtype {cache_dtype}."
+        )
 
     model_config = vllm_config.model_config
     head_size = model_config.get_head_size()
+    if hybrid and model_config.dtype != torch.bfloat16:
+        raise ValueError("TurboQuant BF16 sink/tail requires a BF16 model; pass --dtype bfloat16")
     if uses_e8 and (head_size != E8_HEAD_SIZE or model_config.dtype != torch.bfloat16):
         raise ValueError(f"TurboQuant E8 requires D={E8_HEAD_SIZE} and a BF16 model")
     if uses_e8 and vllm_config.parallel_config.decode_context_parallel_size != 1:
@@ -1372,12 +1392,22 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
             "three-plane one."
         )
 
+    logger.info("TurboQuant backend selected: %s; kv-cache-dtype=auto", turboquant_mode_name(mode))
+    if hybrid:
+        logger.info(
+            "TurboQuant BF16 sink-tail SWA backend active: 128-token sink + two 128-token tail blocks; "
+            "%s compressed history; eager attention, v1 runner, speculative decoding/MTP disabled",
+            turboquant_mode_name(mode),
+        )
+        if uses_e8:
+            logger.info("TurboQuant E8 history ingress uses the device-resident PyTorch codebook search")
     if getattr(model_config, "is_hybrid", False):
         logger.info(
             "TurboQuant on a hybrid model: full-attention layers are allocated as their own "
-            "three planes (packed K, packed V, fp32 scales) and are kept out of the Mamba "
+            "%s and are kept out of the Mamba "
             "pages. Pages stay padded to the hybrid common page size. Private layer buffers "
-            "require a reduced block-pool capacity to stay within the KV memory budget."
+            "require a reduced block-pool capacity to stay within the KV memory budget.",
+            "two E8 packet planes" if uses_e8 else "three planes (packed K, packed V, fp32 scales)",
         )
 
 

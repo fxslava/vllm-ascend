@@ -291,7 +291,7 @@
       }
     },
     "decode/native/turboquant_fused_decode.cpp": {
-      "sha256": "7024e81fa1fca81330dc4e425145efdd2e76b90fe5a83be35fc9683ef8f60e0e",
+      "sha256": "21fd9d4e77d35e0771d9ea8cf147cb440a1212c57e971ce33c9ebb7f3fe2a26e",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_kernel/turboquant_fused_decode.cpp",
         "sha256": "7ba242608ba757924cd88cf4afa3ebcb154a6b220819d6a363ce6385a96988ee"

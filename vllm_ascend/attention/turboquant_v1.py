@@ -89,6 +89,7 @@ from vllm_ascend.attention.turboquant_config import (
     turboquant_decode_query_rot_floats,
     turboquant_decode_tiling_words,
     turboquant_decode_workspace_floats,
+    turboquant_mode_name,
     turboquant_quant_mode,
     turboquant_tiling_upper_bound_words,
 )
@@ -362,7 +363,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         staged = ", ".join(sorted(stage.value for stage in self.adapter.config.kernel_stages))
         logger.info_once(
             "TurboQuant backend active: %s KV cache, kernel stages=%s, ops namespace=%s",
-            "E8 packets" if self._uses_e8 else "packed INT4",
+            turboquant_mode_name(self.adapter.config.quant_mode),
             staged or "none (all golden)",
             turboquant_e8.E8_OPS_NAMESPACE if self._uses_e8 else self.adapter.config.ops_namespace,
         )

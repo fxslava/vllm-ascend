@@ -86,7 +86,7 @@ TURBOQUANT_LM_EPS: Final[float] = 1e-20
 
 TURBOQUANT_LM_REDUCTION_LANES: Final[int] = 64
 
-TURBOQUANT_QUANT_MODE: Final[int] = int(envs.VLLM_ASCEND_TURBOQUANT_QUANT_MODE)
+TURBOQUANT_QUANT_MODE: Final[int] = envs.TURBOQUANT_QUANT_MODE
 
 TURBOQUANT_DECODE_UNPACK: Final[int] = 3 if TURBOQUANT_QUANT_MODE == 1 else 0
 
@@ -192,10 +192,12 @@ class TurboQuantOpsConfig:
 
 
 def turboquant_quant_mode() -> int:
-    mode = envs.VLLM_ASCEND_TURBOQUANT_QUANT_MODE
-    if mode not in (0, 1, TURBOQUANT_E8_QUANT_MODE):
-        raise ValueError("VLLM_ASCEND_TURBOQUANT_QUANT_MODE must be 0 (uniform), 1 (Lloyd-Max), or 2 (E8)")
-    return mode
+    return envs.TURBOQUANT_QUANT_MODE
+
+
+def turboquant_mode_name(mode: int) -> str:
+    """Name the actual cache codebook in startup diagnostics."""
+    return {0: "INT4 (uniform)", 1: "INT4 (LM4/Lloyd-Max)", TURBOQUANT_E8_QUANT_MODE: "E8 packets"}[mode]
 
 
 TURBOQUANT_STAGE_ROTATED_BASIS: Final[int] = 0

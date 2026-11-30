@@ -35,6 +35,26 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
     return value == "1"
 
 
+def _turboquant_quant_mode() -> int:
+    """Resolve the serving spelling and its legacy alias without hiding conflicts."""
+    modes = {"0": 0, "UNIFORM": 0, "1": 1, "INT4": 1, "LM4": 1, "2": 2, "E8": 2}
+    selected = None
+    for name in ("TURBOQUANT_QUANT_MODE", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"):
+        raw = os.getenv(name)
+        if raw is None:
+            continue
+        mode = modes.get(raw.strip().upper())
+        if mode is None:
+            raise ValueError(f"{name} must be 0/UNIFORM, 1/INT4/LM4, or 2/E8, got {raw!r}")
+        if selected is not None and mode != selected:
+            raise ValueError(
+                "TURBOQUANT_QUANT_MODE conflicts with VLLM_ASCEND_TURBOQUANT_QUANT_MODE; "
+                "unset the legacy variable and select one codebook"
+            )
+        selected = mode
+    return 0 if selected is None else selected
+
+
 env_variables: dict[str, Callable[[], Any]] = {
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
@@ -118,7 +138,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # produces plausible-looking wrong numbers. 2: E8 with 64-row packets
     # containing UINT16 labels and embedded FP32 scales. E8 device writes
     # require a verified encoder; E8 readers accept host-packed packets.
-    "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": lambda: int(os.getenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "0")),
+    # TURBOQUANT_QUANT_MODE avoids core vLLM's VLLM_* environment namespace.
+    # Valid values (case insensitive): 0/UNIFORM (default), 1/INT4/LM4, 2/E8.
+    # Not sensitive. Keep the legacy alias for existing launchers; conflicting
+    # settings are errors. Use --kv-cache-dtype auto and ENABLE_TURBOQUANT=1;
+    # live E8 serving also requires additional_config.turboquant_hybrid=true.
+    "TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
+    "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
     # Log each TurboQuant dispatch with tensor shape, stride, dtype, device and
     # contiguity. 0 (default): off. 1: on; diagnostic only, not for serving.
     "VLLM_ASCEND_TURBOQUANT_TRACE": lambda: _strict_binary_env("VLLM_ASCEND_TURBOQUANT_TRACE"),
@@ -140,6 +166,16 @@ env_variables: dict[str, Callable[[], Any]] = {
 }
 
 # end-env-vars-definition
+
+
+def register_turboquant_envs(environment_variables: dict[str, Callable[[], Any]]) -> None:
+    """Let core vLLM recognize the legacy mode alias when the plugin loads.
+
+    Register only our known alias, preserving unknown-variable diagnostics for
+    misspelled options. New launchers should use TURBOQUANT_QUANT_MODE instead.
+    """
+    name = "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"
+    environment_variables.setdefault(name, env_variables[name])
 
 
 def __getattr__(name: str):

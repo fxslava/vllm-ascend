@@ -892,7 +892,7 @@ static_assert(!ascend_micro::fused_decode_opt::valid_launch(1, 1, 16, 1, 256, 12
 #pragma clang diagnostic ignored "-Wunused-parameter"
 #endif
 #define ASCEND_TQ_DECLARE_MM_FUSED_DECODE_OPT(NAME, MODE, TYPE, UNPACK)                                              \
-    extern "C" __global__ __aicore__ void NAME(                                                                      \
+    extern "C" __schedmode__(1) __global__ __aicore__ void NAME(                                                                      \
         GM_ADDR queryRot, GM_ADDR keyCache, GM_ADDR valueCache, GM_ADDR scaleCache, GM_ADDR blockTables,             \
         GM_ADDR contextLens, GM_ADDR modeTables, GM_ADDR workspace, GM_ADDR output, GM_ADDR tiling,                  \
         uint32_t numTokens,                                                                                          \
@@ -904,7 +904,7 @@ static_assert(!ascend_micro::fused_decode_opt::valid_launch(1, 1, 16, 1, 256, 12
     }
 
 #define ASCEND_TQ_DECLARE_MM_FUSED_DECODE_OPT_RAW_QUERY(NAME, MODE, TYPE, UNPACK)                                    \
-    extern "C" __global__ __aicore__ void NAME(                                                                      \
+    extern "C" __schedmode__(1) __global__ __aicore__ void NAME(                                                                      \
         GM_ADDR query, GM_ADDR piSigns, GM_ADDR rotTables, GM_ADDR h16, GM_ADDR gate, GM_ADDR queryRot,              \
         GM_ADDR keyCache, GM_ADDR valueCache, GM_ADDR scaleCache, GM_ADDR blockTables, GM_ADDR contextLens,          \
         GM_ADDR modeTables, GM_ADDR workspace, GM_ADDR output, GM_ADDR tiling,                                       \

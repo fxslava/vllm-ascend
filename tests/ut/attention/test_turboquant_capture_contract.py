@@ -33,6 +33,7 @@ from vllm_ascend.attention.turboquant_config import (
     TURBOQUANT_STAGE_UNROTATED,
     TURBOQUANT_STAGING_SLOTS,
     TurboQuantKernelStage,
+    TurboQuantOpsConfig,
     TurboQuantValueLayout,
     turboquant_decode_tiling_words,
     turboquant_tiling_upper_bound_words,
@@ -556,7 +557,7 @@ def test_the_tiling_fill_is_skipped_when_the_operator_is_absent(monkeypatch: pyt
 def test_a_non_power_of_two_block_size_is_refused_before_the_fill(monkeypatch: pytest.MonkeyPatch) -> None:
     """896 = 7x128: the value the hybrid Mamba/kpool page alignment used to hand over.
 
-    The binding TORCH_CHECKs the same predicate one call deeper, but from inside
+    The binding checks the same predicate one call deeper, but from inside
     serving and naming the check rather than the cause. The builder refuses
     first, naming the KV cache spec's block size, and the entry must not be
     called: a refused fill leaves the tiling buffer as it was.
@@ -1628,7 +1629,9 @@ def test_c5_the_staging_ring_has_a_device_slot_per_host_slot() -> None:
     )
 
 
-@pytest.mark.parametrize("stages", ["none", "decode", "scatter", "decode,scatter", "all"])
+@pytest.mark.parametrize(
+    "stages", ["none", "decode", "scatter", "decode,scatter", "reshape_and_cache,scatter,decode", "all"]
+)
 @pytest.mark.parametrize("missing", [None, "scatter", "decode", "tiling"])
 def test_full_decode_capture_requires_enabled_and_registered_kernels(monkeypatch, stages, missing):
     from vllm.v1.attention.backend import AttentionCGSupport
@@ -1651,7 +1654,7 @@ def test_full_decode_capture_requires_enabled_and_registered_kernels(monkeypatch
         return name != operators.get(missing)
 
     monkeypatch.setattr(turboquant_ops, "_is_op_registered", registered)
-    supported = stages in ("decode,scatter", "all") and missing is None
+    supported = stages in ("decode,scatter", "reshape_and_cache,scatter,decode", "all") and missing is None
     assert tq.turboquant_decode_graph_supported() is supported
     expected = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE if supported else AttentionCGSupport.NEVER
     assert tq.AscendTurboQuantBackend.get_builder_cls().get_cudagraph_support(None, None) == expected
@@ -1693,35 +1696,56 @@ def test_decode_metadata_rejects_incomplete_slot_extents(slots, live):
         )
 
 
-def test_capture_ingress_and_decode_reuse_prepared_padded_buffers(monkeypatch, emulator):
+@pytest.mark.parametrize("block_size,num_heads,num_kv_heads", [(128, NUM_HEADS, NUM_KV_HEADS), (1024, 24, 4)])
+def test_capture_ingress_and_decode_reuse_prepared_padded_buffers(
+    monkeypatch, emulator, block_size, num_heads, num_kv_heads
+):
+    """Direct native-page launch contract; allocator expansion is checked above."""
     from vllm.v1.attention.backend import AttentionType
 
     from vllm_ascend.attention import turboquant_v1 as tq
 
-    scatter, decode, tiling = OpRecorder(), OpRecorder(), OpRecorder()
+    scatter, decode, tiling, prefill = OpRecorder(), OpRecorder(), OpRecorder(), OpRecorder()
     register_ops(
         monkeypatch,
         **{
             tq.TURBOQUANT_OP_RESHAPE_SCATTER: scatter,
             tq.TURBOQUANT_OP_FUSED_DECODE: decode,
             tq.TURBOQUANT_OP_BUILD_DECODE_TILING: tiling,
+            tq.TURBOQUANT_OP_RESHAPE_AND_CACHE: prefill,
         },
     )
     monkeypatch.setattr(tq, "_stream_is_capturing", lambda: False)
-    adapter = make_adapter(TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)
+    adapter = TurboQuantOpsAdapter(
+        TurboQuantOpsConfig(
+            kernel_stages=frozenset(
+                (TurboQuantKernelStage.RESHAPE_AND_CACHE, TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)
+            ),
+            quant_mode=1,
+        )
+    )
     impl = _impl(adapter, emulator, _layer(emulator))
+    impl.num_heads = num_heads
+    impl.num_kv_heads = num_kv_heads
+    impl.key_cache, impl.value_cache, impl.scale_cache = make_cache(
+        NUM_BLOCKS, block_size, num_kv_heads, HEAD_SIZE, decode=True
+    )
     impl.attn_type = AttentionType.DECODER
     impl.kv_sharing_target_layer_name = None
-    builder = _builder()
-    query = torch.zeros(BATCH, NUM_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
-    key = torch.zeros(BATCH, NUM_KV_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
+    builder = make_metadata_builder(BATCH, num_heads, num_kv_heads, HEAD_SIZE, block_size, MAX_BLOCKS)
+    query = torch.zeros(BATCH, num_heads, HEAD_SIZE, dtype=torch.bfloat16)
+    key = torch.zeros(BATCH, num_kv_heads, HEAD_SIZE, dtype=torch.bfloat16)
     value = torch.zeros_like(key)
     output = torch.zeros_like(query)
     caches = (impl.key_cache, impl.value_cache, impl.scale_cache)
     source_slots = torch.zeros(BATCH, dtype=torch.int64)
-    block_table = torch.zeros(BATCH, MAX_BLOCKS, dtype=torch.int32)
+    block_table = torch.tensor([[0, 2], [1, 3]], dtype=torch.int32)
     profiles = []
-    for live, lengths, slots in ((BATCH, [64, 128], [63, 127]), (1, [65, 0], [64, 7]), (BATCH, [66, 129], [65, 128])):
+    for live, lengths, slots in (
+        (BATCH, [16, 16], [15, block_size + 15]),
+        (1, [17, 0], [16, 7]),
+        (BATCH, [block_size + 1, 18], [2 * block_size, block_size + 17]),
+    ):
         source_slots.copy_(torch.tensor(slots))
         metadata = _metadata()
         metadata.attn_state = tq.AscendAttentionState.DecodeOnly
@@ -1742,6 +1766,7 @@ def test_capture_ingress_and_decode_reuse_prepared_padded_buffers(monkeypatch, e
         metadata.__dict__.update(extra)
         metadata.block_tables = block_table
         assert len(tiling.calls) == len(profiles) + 1
+        assert tiling.calls[-1][0][5] == block_size
         assert metadata.turboquant_slot_mapping.tolist() == slots[:live] + [-1] * (BATCH - live)
         # Poison all host mirrors, including the one the old ingress phase
         # selector read. Neither launch may rebuild metadata during capture.
@@ -1758,6 +1783,9 @@ def test_capture_ingress_and_decode_reuse_prepared_padded_buffers(monkeypatch, e
         assert not set(watcher.names) - _ALLOWED
         assert len(tiling.calls) == len(profiles) + 1
         assert scatter.calls[-1][0][0].shape[0] == BATCH
+        assert not prefill.calls
+        assert decode.calls[-1][0][_ARG["heads_per_task"]] == num_heads // num_kv_heads
+        assert decode.calls[-1][0][_ARG["decode_unpack"]] == 3
         profiles.append((_launch_profile(decode), _arg_shape(scatter.calls[-1][0][5])))
     assert profiles[0] == profiles[1] == profiles[2]
 
