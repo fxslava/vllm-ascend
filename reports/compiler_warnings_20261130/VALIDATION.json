@@ -1,0 +1,140 @@
+{
+  "date": "2026-11-30",
+  "image": {
+    "tag": "quay.io/ascend/vllm-ascend:v0.30.0-a5",
+    "id": "sha256:4f78ac408902e0f63baf2294da86bfde62211788492cffb8f54026d9238214bc",
+    "sdk": "/usr/local/Ascend/cann-9.2.1",
+    "architecture": "dav-3510",
+    "execution_path": "Windows -> WSL Ubuntu-22.04 -> Docker"
+  },
+  "configuration": {
+    "build_type": "Release",
+    "optimization": "default -O3 for ASC; configured defaults for binding CXX",
+    "compiler_cache": false,
+    "core_build": "/home/dmin/work/tq-warnings-20261130/final-core",
+    "plugin_build": "/home/dmin/work/tq-warnings-20261130/final-plugin"
+  },
+  "compiler_result": {
+    "errors": 0,
+    "warnings": 0,
+    "scope": "TurboQuant sources in complete clean core kernel/host/NPU-runner/benchmark builds and vllm_ascend_turboquant, vllm_ascend_turboquant_e8, vllm_ascend_C",
+    "outside_turboquant_warnings": {
+      "core": {
+        "count": 0,
+        "source_paths": {}
+      },
+      "plugin": {
+        "count": 146,
+        "source_paths": {
+          "/mnt/c/vllm-ascend/csrc/torch_binding_meta.cpp": 5,
+          "/mnt/c/vllm-ascend/csrc/aclnn_torch_adapter/op_api_common.h": 126,
+          "/mnt/c/vllm-ascend/csrc/moe/moe_gating_top_k/moe_gating_top_k_torch_adpt.h": 1,
+          "/mnt/c/vllm-ascend/csrc/torch_binding.cpp": 14
+        }
+      }
+    }
+  },
+  "fixes": [
+    "Define CMAKE_INCLUDE_SYSTEM_FLAG_ASC=-isystem after enabling the ASC language in the plugin.",
+    "Apply SYSTEM PRIVATE CANN include roots to both plugin ASC targets and the binding module; include canonical and x86_64-linux paths.",
+    "Apply -Wall -Wextra -Werror to native and E8 device and host compiler legs, grouping host options to prevent CMake deduplication.",
+    "Apply strict warning options only to TurboQuant binding/tiling CXX translation units within vllm_ascend_C; classify external torch_npu headers as SYSTEM.",
+    "Add the x86_64-linux/include alias to the existing core CANN SYSTEM list and enable device Werror in its shared kernel helper. NpuTargets already delegates to this helper.",
+    "Correct CMake cache types STRING/PATH to remove local configuration author warnings.",
+    "Repair pre-existing six-file SSOT/plugin drift, update the E8 reader host wrapper and internal launch ABI contract, retain the public reader limit in its local binding, and refresh both source inventories.",
+    "Remove existing comments from changed core shared sources and host adapters. No genuine initialization/parameter/conversion warning remained in owned sources after SDK isolation."
+  ],
+  "warning_suppressions": "No new warning suppression. Existing narrow host-stub pragmas remain for BiSheng-injected cce_launch_config.block, dynamicShmemSz and stream parameters; ordinary owned headers fail the regression controls on both compiler legs.",
+  "parity": {
+    "shared_cpp_files": 36,
+    "shared_layout_sidecars": 1,
+    "sync": "PASS",
+    "changed_cpp_comments": 0,
+    "packet_bytes": 4352,
+    "internal_key_stride_bytes": 1056,
+    "reader_layout_sidecar_unchanged": true
+  },
+  "tests": {
+    "host_cpp_and_build_sync_pytest": {
+      "passed": 21
+    },
+    "core_ctest": {
+      "passed": 11,
+      "goldens": "freshly generated complete fixtures"
+    },
+    "guarded_pytest": {
+      "passed": 684,
+      "skipped": 4,
+      "environment": "Windows PyTorch 2.14.0+cpu, guarded device-free runner"
+    },
+    "warning_boundary_regressions": {
+      "core_passed": 12,
+      "plugin_passed": 16,
+      "negative_controls": "Unused parameters in temporary owned headers must produce compiler errors; SDK includes must compile without warnings."
+    },
+    "strict_host_device_syntax_checks": 30,
+    "core_npu_runner_translation_units": 12,
+    "binding_tiling_translation_units": 4,
+    "binding_meta_fake_fullgraph": "PASS",
+    "physical_npu_execution": false,
+    "camodel_execution": false
+  },
+  "analyzer": {
+    "new_diagnostics": 0,
+    "cases": 11,
+    "baseline_core_commit": "ebb45f6",
+    "comparison": "Starting SSOT sources versus final integrated sources, which are byte-identical to final SSOT. Raw diagnostics remain visible; source line locations alone are normalized.",
+    "summary_file": "ANALYZER_SUMMARY.json"
+  },
+  "lint": {
+    "changed_python_ruff": "PASS",
+    "changed_abi_clang_format": "PASS",
+    "git_diff_check": "PASS",
+    "format_sh_ci": "FAILED on existing repository-wide lint issues; executed in isolated git snapshot to preserve working files. Includes legacy formatting, spelling/identifier, forbidden-import and long-function violations. Full log retained in external evidence.",
+    "external_log": "C:\\tmp\\tq-warnings-20261130\\format-ci.log"
+  },
+  "initial_commits": {
+    "plugin": "ec6771ff0",
+    "core": "ebb45f6"
+  },
+  "verified_code_commits": {
+    "core": "8df6eb828e90661d96e1cc0138ff28899c567d30",
+    "plugin": "bd6bcb5102468e4bbbdef32b84648f8a42dd312d"
+  },
+  "modified_file_sha256": {
+    "core": {
+      "cmake/AscendKernelHelpers.cmake": "9f3d76e1ee7dc2d56cf99dc18441507e97cbb694ee37c4776686b252318ee406",
+      "cmake/CannToolchain.cmake": "2fb752cce7b706b5d1f3177d5d46fe92e8e13b10c4aaed8f9abffb4554ae58c6",
+      "src/host/asc_e8_component.cpp": "17ba0b783df3ccb7f58f684abb499459fccf8e28373b843af8e40c5cedc174ba",
+      "src/host/asc_e8_reader.cpp": "62145a7e5314f67b14371b71776d04329eb9fbbf3385d968e6c0beb16f02bcce",
+      "src/turboquant/SOURCE_SYNC.json": "59c8407723169a53363209658fb1a9a0d7176e49a55a46ecd2b1c6e92a24883e",
+      "src/turboquant/common/turboquant_splitk_contract.hpp": "eebc6969bdefcdeda15fde8e21554b6b62c18d4bd0d6a77f9a8eff89ad4797e9",
+      "src/turboquant/common/turboquant_tiling.h": "219974586deb078fc4101784580986a32c101493b52f46d9c7657ed30352d201",
+      "src/turboquant/decode/e8/e8_fused_decode.cpp": "94e612178005658dd8705b57db0d59ed8c334c2afb88e6acb3c28aa1045a748a",
+      "tests/cpu/test_warning_policy.py": "88f9ab713c5ffed6abbbe74f715fe56c8dd74adcabb7036aa03a7ea5536f07a1"
+    },
+    "plugin": {
+      "CMakeLists.txt": "82e16b8fa31caca4ac269a9c65b59604c8652e65f461eb125f102cf418336a68",
+      "csrc/attention/turboquant/SOURCE_SYNC.json": "59c8407723169a53363209658fb1a9a0d7176e49a55a46ecd2b1c6e92a24883e",
+      "csrc/attention/turboquant/bindings/asc_e8_component.cpp": "7307100d1606b192dd524ff3678c328d7f08e0932c867924f97de8b8d9225f0f",
+      "csrc/attention/turboquant/bindings/asc_e8_reader.cpp": "4cbaf8b25499dc251389c5c515e796e9a904cc86f24d8b837b8846e0c9d0d16a",
+      "csrc/attention/turboquant/bindings/torch_decode.cpp": "8c16112b434a1f702c218a25f15e463c196e89add29dd8f1a1ff343ba7ed1e77",
+      "csrc/attention/turboquant/common/e8_decode.hpp": "5083ae0fb9c89bf4a650e640ac10f1a1b0cf102eaef06540e7183b09d4f02aac",
+      "csrc/attention/turboquant/common/turboquant_gemm_reduce.hpp": "f917ff34f677ee813e28d8965a101c6e2a1c1934e42380ce249dae8cde7110c9",
+      "csrc/attention/turboquant/common/turboquant_splitk_contract.hpp": "eebc6969bdefcdeda15fde8e21554b6b62c18d4bd0d6a77f9a8eff89ad4797e9",
+      "csrc/attention/turboquant/common/turboquant_tiling.cpp": "88124df0b584dd8f2bba65744bbc1b5c4fe2f96907d821afeb13fb871df762c3",
+      "csrc/attention/turboquant/common/turboquant_tiling.h": "219974586deb078fc4101784580986a32c101493b52f46d9c7657ed30352d201",
+      "csrc/attention/turboquant/decode/e8/e8_fused_decode.cpp": "94e612178005658dd8705b57db0d59ed8c334c2afb88e6acb3c28aa1045a748a",
+      "tests/host/turboquant/abi.cpp": "67f8f5414cc05c9c5cd6c8d8ea247734c4be202a829f70d61af7d32d11ca3d95",
+      "tests/host/turboquant/test_warning_policy.py": "88f9ab713c5ffed6abbbe74f715fe56c8dd74adcabb7036aa03a7ea5536f07a1"
+    }
+  },
+  "reproduction_scripts": {
+    "final-core.sh": "#!/bin/bash\nset -eo pipefail\nunset ASCEND_TOOLKIT_LATEST_HOME TOOLCHAIN_HOME CMAKE_PREFIX_PATH SOC_VERSION\nsource /usr/local/Ascend/cann-9.2.1/set_env.sh\nexport TORCH_DEVICE_BACKEND_AUTOLOAD=0\ncore=/mnt/c/Ascend/turboquant-core\nplugin=/mnt/c/vllm-ascend\ncmake -S \"$core\" -B /build/final-core -DTQ_BUILD_KERNELS=ON -DTQ_BUILD_E8_KERNELS=ON -DRUN_MODE=npu -DSOC_VERSION=dav-3510 -DASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.1 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON > /mnt/c/tmp/tq-warnings-20261130/final-core-config.log 2>&1\ncmake --build /build/final-core --target tq_npu_kernels tq_host_tests tq_npu_tests tq_npu_benchmarks -j4 > /mnt/c/tmp/tq-warnings-20261130/final-core-build.log 2>&1\n",
+    "final-plugin.sh": "#!/bin/bash\nset -eo pipefail\nunset ASCEND_TOOLKIT_LATEST_HOME TOOLCHAIN_HOME CMAKE_PREFIX_PATH SOC_VERSION\nsource /usr/local/Ascend/cann-9.2.1/set_env.sh\nexport TORCH_DEVICE_BACKEND_AUTOLOAD=0\ncmake -S /mnt/c/vllm-ascend -B /build/final-plugin -DSOC_VERSION=dav-3510 -DASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.1 -DPYTHON_EXECUTABLE=$(command -v python3) -DPYTHON_INCLUDE_PATH=$(python3 -c 'import sysconfig; print(sysconfig.get_path(\"include\"))') -DTORCH_NPU_PATH=$(python3 -c 'import importlib.util; print(next(iter(importlib.util.find_spec(\"torch_npu\").submodule_search_locations)))') -DCMAKE_PREFIX_PATH=$(python3 -m pybind11 --cmakedir) -DCMAKE_EXPORT_COMPILE_COMMANDS=ON > /mnt/c/tmp/tq-warnings-20261130/final-plugin-config.log 2>&1\ncmake --build /build/final-plugin --target vllm_ascend_turboquant vllm_ascend_turboquant_e8 vllm_ascend_C -j4 > /mnt/c/tmp/tq-warnings-20261130/final-plugin-build.log 2>&1\n",
+    "ctest.sh": "#!/bin/bash\nset -eo pipefail\nunset ASCEND_TOOLKIT_LATEST_HOME TOOLCHAIN_HOME CMAKE_PREFIX_PATH SOC_VERSION\nsource /usr/local/Ascend/cann-9.2.1/set_env.sh\nexport TORCH_DEVICE_BACKEND_AUTOLOAD=0\ncmake -S /mnt/c/Ascend/turboquant-core -B /build/host -DTQ_BUILD_KERNELS=OFF -DTQ_BUILD_E8_KERNELS=OFF > /mnt/c/tmp/tq-warnings-20261130/host-config.log 2>&1\ncmake --build /build/host --target tq_host_tests tq_generate_goldens -j4 > /mnt/c/tmp/tq-warnings-20261130/host-build.log 2>&1\nctest --test-dir /build/host -L host --output-on-failure > /mnt/c/tmp/tq-warnings-20261130/ctest.log 2>&1\n",
+    "warning-policy.sh": "#!/bin/bash\nset -eo pipefail\nunset ASCEND_TOOLKIT_LATEST_HOME TOOLCHAIN_HOME CMAKE_PREFIX_PATH SOC_VERSION\nsource /usr/local/Ascend/cann-9.2.1/set_env.sh\nexport TORCH_DEVICE_BACKEND_AUTOLOAD=0\npython3 -m pytest --noconftest --rootdir=/mnt/c/Ascend/turboquant-core /mnt/c/Ascend/turboquant-core/tests/cpu/test_warning_policy.py -q > /mnt/c/tmp/tq-warnings-20261130/warning-policy-core.log 2>&1\npython3 -m pytest --noconftest --rootdir=/mnt/c/vllm-ascend /mnt/c/vllm-ascend/tests/host/turboquant/test_warning_policy.py -q > /mnt/c/tmp/tq-warnings-20261130/warning-policy-plugin.log 2>&1\n",
+    "final-syntax.sh": "#!/bin/bash\nset -eo pipefail\nunset ASCEND_TOOLKIT_LATEST_HOME TOOLCHAIN_HOME CMAKE_PREFIX_PATH SOC_VERSION\nsource /usr/local/Ascend/cann-9.2.1/set_env.sh\nexport TORCH_DEVICE_BACKEND_AUTOLOAD=0\npython3 /mnt/c/vllm-ascend/tests/host/turboquant/check_kernels.py --sdk /usr/local/Ascend/cann-9.2.1 --out /mnt/c/tmp/tq-warnings-20261130/final-syntax-plugin > /mnt/c/tmp/tq-warnings-20261130/final-syntax-plugin.log 2>&1\npython3 /mnt/c/vllm-ascend/tests/host/turboquant/check_kernels.py --sdk /usr/local/Ascend/cann-9.2.1 --core /mnt/c/Ascend/turboquant-core --out /mnt/c/tmp/tq-warnings-20261130/final-syntax-core > /mnt/c/tmp/tq-warnings-20261130/final-syntax-core.log 2>&1\npython3 /mnt/c/vllm-ascend/tests/host/turboquant/check_kernels.py --sdk /usr/local/Ascend/cann-9.2.1 --core /mnt/c/Ascend/turboquant-core --strip --out /mnt/c/tmp/tq-warnings-20261130/final-syntax-strip > /mnt/c/tmp/tq-warnings-20261130/final-syntax-strip.log 2>&1\n"
+  },
+  "external_evidence": "C:\\tmp\\tq-warnings-20261130"
+}

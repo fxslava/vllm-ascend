@@ -1,0 +1,320 @@
+{
+  "decode": {
+    "new": 0,
+    "before": {
+      "fatal": 2896,
+      "warning": 123,
+      "info": 0,
+      "total": 3019,
+      "by_code": {
+        "AKA1004": 2841,
+        "AKA1009": 54,
+        "AKA2010": 3,
+        "AKA3001": 5,
+        "AKA3002": 35,
+        "AKA3010": 24,
+        "AKA3504": 55,
+        "AKA9001": 2
+      }
+    },
+    "after": {
+      "fatal": 2896,
+      "warning": 123,
+      "info": 0,
+      "total": 3019,
+      "by_code": {
+        "AKA1004": 2841,
+        "AKA1009": 54,
+        "AKA2010": 3,
+        "AKA3001": 5,
+        "AKA3002": 35,
+        "AKA3010": 24,
+        "AKA3504": 55,
+        "AKA9001": 2
+      }
+    },
+    "new_diagnostics": []
+  },
+  "vector": {
+    "new": 0,
+    "before": {
+      "fatal": 1359,
+      "warning": 54,
+      "info": 0,
+      "total": 1413,
+      "by_code": {
+        "AKA1004": 1335,
+        "AKA1009": 16,
+        "AKA2010": 2,
+        "AKA3001": 2,
+        "AKA3002": 26,
+        "AKA3010": 6,
+        "AKA3504": 24,
+        "AKA9001": 2
+      }
+    },
+    "after": {
+      "fatal": 1359,
+      "warning": 54,
+      "info": 0,
+      "total": 1413,
+      "by_code": {
+        "AKA1004": 1335,
+        "AKA1009": 16,
+        "AKA2010": 2,
+        "AKA3001": 2,
+        "AKA3002": 26,
+        "AKA3010": 6,
+        "AKA3504": 24,
+        "AKA9001": 2
+      }
+    },
+    "new_diagnostics": []
+  },
+  "softmax": {
+    "new": 0,
+    "before": {
+      "fatal": 85,
+      "warning": 3,
+      "info": 0,
+      "total": 88,
+      "by_code": {
+        "AKA1004": 85,
+        "AKA1009": 3
+      }
+    },
+    "after": {
+      "fatal": 85,
+      "warning": 3,
+      "info": 0,
+      "total": 88,
+      "by_code": {
+        "AKA1004": 85,
+        "AKA1009": 3
+      }
+    },
+    "new_diagnostics": []
+  },
+  "reshape": {
+    "new": 0,
+    "before": {
+      "fatal": 33,
+      "warning": 20,
+      "info": 2,
+      "total": 55,
+      "by_code": {
+        "AKA1004": 31,
+        "AKA2005": 2,
+        "AKA3002": 11,
+        "AKA3010": 10,
+        "AKA3012": 1
+      }
+    },
+    "after": {
+      "fatal": 33,
+      "warning": 20,
+      "info": 2,
+      "total": 55,
+      "by_code": {
+        "AKA1004": 31,
+        "AKA2005": 2,
+        "AKA3002": 11,
+        "AKA3010": 10,
+        "AKA3012": 1
+      }
+    },
+    "new_diagnostics": []
+  },
+  "reshape_wide": {
+    "new": 0,
+    "before": {
+      "fatal": 33,
+      "warning": 20,
+      "info": 1,
+      "total": 54,
+      "by_code": {
+        "AKA1004": 31,
+        "AKA2005": 2,
+        "AKA3002": 10,
+        "AKA3010": 10,
+        "AKA3012": 1
+      }
+    },
+    "after": {
+      "fatal": 33,
+      "warning": 20,
+      "info": 1,
+      "total": 54,
+      "by_code": {
+        "AKA1004": 31,
+        "AKA2005": 2,
+        "AKA3002": 10,
+        "AKA3010": 10,
+        "AKA3012": 1
+      }
+    },
+    "new_diagnostics": []
+  },
+  "scatter": {
+    "new": 0,
+    "before": {
+      "fatal": 173,
+      "warning": 6,
+      "info": 0,
+      "total": 179,
+      "by_code": {
+        "AKA1004": 168,
+        "AKA2005": 5,
+        "AKA3002": 6
+      }
+    },
+    "after": {
+      "fatal": 173,
+      "warning": 6,
+      "info": 0,
+      "total": 179,
+      "by_code": {
+        "AKA1004": 168,
+        "AKA2005": 5,
+        "AKA3002": 6
+      }
+    },
+    "new_diagnostics": []
+  },
+  "e8_reader": {
+    "new": 0,
+    "before": {
+      "fatal": 39,
+      "warning": 11,
+      "info": 3,
+      "total": 53,
+      "by_code": {
+        "AKA1004": 39,
+        "AKA1009": 3,
+        "AKA2010": 1,
+        "AKA3002": 6,
+        "AKA3009": 2,
+        "AKA9001": 2
+      }
+    },
+    "after": {
+      "fatal": 39,
+      "warning": 11,
+      "info": 3,
+      "total": 53,
+      "by_code": {
+        "AKA1004": 39,
+        "AKA1009": 3,
+        "AKA2010": 1,
+        "AKA3002": 6,
+        "AKA3009": 2,
+        "AKA9001": 2
+      }
+    },
+    "new_diagnostics": []
+  },
+  "e8_component": {
+    "new": 0,
+    "before": {
+      "fatal": 0,
+      "warning": 0,
+      "info": 0,
+      "total": 0,
+      "by_code": {}
+    },
+    "after": {
+      "fatal": 0,
+      "warning": 0,
+      "info": 0,
+      "total": 0,
+      "by_code": {}
+    },
+    "new_diagnostics": []
+  },
+  "reshape_nz": {
+    "new": 0,
+    "before": {
+      "fatal": 33,
+      "warning": 20,
+      "info": 4,
+      "total": 57,
+      "by_code": {
+        "AKA1004": 31,
+        "AKA2005": 2,
+        "AKA3002": 11,
+        "AKA3010": 10,
+        "AKA3012": 3
+      }
+    },
+    "after": {
+      "fatal": 33,
+      "warning": 20,
+      "info": 4,
+      "total": 57,
+      "by_code": {
+        "AKA1004": 31,
+        "AKA2005": 2,
+        "AKA3002": 11,
+        "AKA3010": 10,
+        "AKA3012": 3
+      }
+    },
+    "new_diagnostics": []
+  },
+  "reshape_wide_nz": {
+    "new": 0,
+    "before": {
+      "fatal": 33,
+      "warning": 20,
+      "info": 3,
+      "total": 56,
+      "by_code": {
+        "AKA1004": 31,
+        "AKA2005": 2,
+        "AKA3002": 10,
+        "AKA3010": 10,
+        "AKA3012": 3
+      }
+    },
+    "after": {
+      "fatal": 33,
+      "warning": 20,
+      "info": 3,
+      "total": 56,
+      "by_code": {
+        "AKA1004": 31,
+        "AKA2005": 2,
+        "AKA3002": 10,
+        "AKA3010": 10,
+        "AKA3012": 3
+      }
+    },
+    "new_diagnostics": []
+  },
+  "scatter_nz": {
+    "new": 0,
+    "before": {
+      "fatal": 68,
+      "warning": 2,
+      "info": 0,
+      "total": 70,
+      "by_code": {
+        "AKA1004": 66,
+        "AKA2005": 2,
+        "AKA3002": 2
+      }
+    },
+    "after": {
+      "fatal": 68,
+      "warning": 2,
+      "info": 0,
+      "total": 70,
+      "by_code": {
+        "AKA1004": 66,
+        "AKA2005": 2,
+        "AKA3002": 2
+      }
+    },
+    "new_diagnostics": []
+  }
+}
