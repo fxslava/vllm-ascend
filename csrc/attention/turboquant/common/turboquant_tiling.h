@@ -3,12 +3,38 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "turboquant_splitk_contract.hpp"
 
 namespace ascend_micro::fused_decode {
 
 constexpr std::uint32_t kDecodeTileRows = 64;
 constexpr std::uint32_t kDecodeTileRowsShift = 6;
 static_assert(kDecodeTileRows == (1u << kDecodeTileRowsShift));
+
+#if !defined(__CCE_AICORE__)
+
+
+
+struct DecodePageSlice {
+    std::uint64_t first_page, pages, first_tile, tiles;
+    std::uint32_t tail_rows;
+};
+constexpr DecodePageSlice decode_page_slice(std::uint64_t length, std::uint32_t block,
+                                            std::uint32_t splits, std::uint32_t split)
+{
+    if (!block || block % kDecodeTileRows || (block & (block - 1)) ||
+        !splits || split >= splits) return {};
+    const auto pages = length / block + (length % block != 0);
+    const auto range = turboquant_splitk::Partition(pages, splits, split);
+    const auto end_page = range.begin + range.count;
+    const auto begin = range.begin == pages ? length : range.begin * block;
+    const auto end = end_page == pages ? length : end_page * block;
+    const auto rows = end - begin;
+    return {range.begin, range.count, range.begin * (block / kDecodeTileRows),
+        rows / kDecodeTileRows + (rows % kDecodeTileRows != 0),
+        static_cast<std::uint32_t>(rows % kDecodeTileRows)};
+}
+#endif
 
 struct alignas(64) TurboQuantDecodeTilingData {
     std::uint32_t num_tiles;

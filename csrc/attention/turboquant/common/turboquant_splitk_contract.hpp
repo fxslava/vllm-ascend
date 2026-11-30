@@ -67,16 +67,18 @@ constexpr std::uint32_t kMetricLanes = kMetricBlocks * 8;
 
 constexpr std::uint32_t kNoPartition = 0xFFFFFFFFu;
 
-struct PageRange { std::uint32_t begin, count; };
+struct PageRange { std::uint64_t begin, count; };
 #if defined(__CCE_AICORE__)
 __aicore__
 #endif
-constexpr PageRange Partition(std::uint32_t pages, std::uint32_t splits,
+constexpr PageRange Partition(std::uint64_t pages, std::uint32_t splits,
                               std::uint32_t split)
 {
-    const std::uint32_t width = (pages + splits - 1u) / splits;
-    const std::uint32_t begin = split * width;
-    const std::uint32_t remaining = begin < pages ? pages - begin : 0u;
+    if (!splits || split >= splits) return {pages, 0};
+    const auto width = pages / splits + (pages % splits != 0);
+
+    const auto begin = width && split <= pages / width ? split * width : pages;
+    const auto remaining = pages - begin;
     return {begin, remaining < width ? remaining : width};
 }
 

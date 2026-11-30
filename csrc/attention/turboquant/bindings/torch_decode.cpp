@@ -416,7 +416,8 @@ static void validate_reader(const at::Tensor& query, const at::Tensor& key_packe
                             const at::Tensor& output, const at::Tensor& key_witness,
                             const at::Tensor& value_witness, const at::Tensor& score_witness,
                             std::int64_t tiles, std::int64_t last_rows, double scale) {
-    TORCH_CHECK(tiles >= 4 && tiles <= e8_decode::kMaxTiles && tiles % 2 == 0,
+    constexpr std::int64_t kReaderMaxTiles = 256;
+    TORCH_CHECK(tiles >= 4 && tiles <= kReaderMaxTiles && tiles % 2 == 0,
                 "E8 reader requires an even tile count in [4, 256]");
     TORCH_CHECK(last_rows > 0 && last_rows <= e8_decode::kRows && std::isfinite(static_cast<float>(scale)),
                 "invalid E8 live rows or attention scale");

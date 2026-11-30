@@ -34,11 +34,11 @@ endif()
 message(STATUS "Detected SOC version: ${SOC_VERSION}")
 
 if (NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE "Release" CACHE STRINGS "Build type Release/Debug (default Release)" FORCE)
+  set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type Release/Debug (default Release)" FORCE)
 endif()
 
 if (CMAKE_INSTALL_PREFIX STREQUAL /usr/local)
-  set(CMAKE_INSTALL_PREFIX "${CMAKE_CURRENT_LIST_DIR}/out" CACHE STRINGS "path to install()")
+  set(CMAKE_INSTALL_PREFIX "${CMAKE_CURRENT_LIST_DIR}/out" CACHE PATH "path to install()")
 endif()
 
 set(ASCEND_CANN_PACKAGE_PATH ${ASCEND_HOME_PATH})
@@ -66,6 +66,7 @@ if(VLLM_ASCEND_SOC_FAMILY MATCHES "^ascend950")
     set(CMAKE_ASC_ARCHITECTURES "dav-3510" CACHE STRING "ASC --npu-arch target" FORCE)
     include(${ASCENDC_CMAKE_DIR}/asc-config.cmake)
     enable_language(ASC)
+    set(CMAKE_INCLUDE_SYSTEM_FLAG_ASC "-isystem ")
     message(STATUS "ASC language toolchain enabled: --npu-arch=${CMAKE_ASC_ARCHITECTURES}")
 
     set(VLLM_ASCEND_BUILD_TURBOQUANT ON)
@@ -77,7 +78,8 @@ if(VLLM_ASCEND_SOC_FAMILY MATCHES "^ascend950")
     ascendc_compile_definitions(vllm_ascend_turboquant PRIVATE
         ASCEND_MICRO_CANN_LAUNCH ASCEND_TQ_FUSED_DECODE_GEMM_REDUCE=1 TURBOQUANT_INGRESS_NZ=1)
     ascendc_compile_options(vllm_ascend_turboquant PRIVATE
-        -forward-options-to-host-compiler
+        -Wall -Wextra -Werror
+        -forward-options-to-host-compiler "SHELL:-Wall -Wextra -Werror"
         -DASCEND_MICRO_CANN_LAUNCH
         -DASCEND_TQ_FUSED_DECODE_GEMM_REDUCE=1
         -DTURBOQUANT_INGRESS_NZ=1)
@@ -90,8 +92,19 @@ if(VLLM_ASCEND_SOC_FAMILY MATCHES "^ascend950")
         ASCEND_MICRO_CANN_LAUNCH ENABLE_CV_COMM_VIA_SSBUF=1)
     ascendc_compile_options(vllm_ascend_turboquant_e8 PRIVATE
         -std=c++17 -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off
-        -forward-options-to-host-compiler -DASCEND_MICRO_CANN_LAUNCH
+        -forward-options-to-host-compiler "SHELL:-Wall -Wextra -Werror -fno-fast-math -ffp-contract=off"
+        -DASCEND_MICRO_CANN_LAUNCH
         -DENABLE_CV_COMM_VIA_SSBUF=1)
+    set(VLLM_ASCEND_TURBOQUANT_CANN_SYSTEM_DIRS
+        "${ASCEND_HOME_PATH}/include" "${ASCEND_HOME_PATH}/x86_64-linux/include")
+    foreach(path IN ITEMS asc asc/include asc/include/basic_api asc/include/simt_api
+            asc/impl/basic_api asc/impl/simt_api tikcpp/tikcfw tikcpp/tikcfw/interface tikcpp/tikcfw/impl)
+        list(APPEND VLLM_ASCEND_TURBOQUANT_CANN_SYSTEM_DIRS
+            "${ASCEND_HOME_PATH}/x86_64-linux/${path}" "${ASCEND_HOME_PATH}/${path}")
+    endforeach()
+    foreach(target IN ITEMS vllm_ascend_turboquant vllm_ascend_turboquant_e8)
+        target_include_directories(${target} SYSTEM PRIVATE ${VLLM_ASCEND_TURBOQUANT_CANN_SYSTEM_DIRS})
+    endforeach()
 endif()
 
 file(GLOB KERNEL_FILES
@@ -152,6 +165,16 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
+if(VLLM_ASCEND_BUILD_TURBOQUANT)
+    target_include_directories(vllm_ascend_C SYSTEM PRIVATE
+        ${VLLM_ASCEND_TURBOQUANT_CANN_SYSTEM_DIRS} ${TORCH_NPU_PATH}/include)
+    set_source_files_properties(
+        ${VLLM_ASCEND_TURBOQUANT_SOURCE_DIR}/bindings/torch_bindings.cpp
+        ${VLLM_ASCEND_TURBOQUANT_SOURCE_DIR}/bindings/torch_ingress.cpp
+        ${VLLM_ASCEND_TURBOQUANT_SOURCE_DIR}/bindings/torch_decode.cpp
+        ${VLLM_ASCEND_TURBOQUANT_SOURCE_DIR}/common/turboquant_tiling.cpp
+        PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
+endif()
 if(VLLM_ASCEND_SOC_FAMILY MATCHES "^ascend910_93")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)

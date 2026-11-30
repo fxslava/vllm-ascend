@@ -82,8 +82,6 @@ DecodeTilingStatus build_decode_tiling(const DecodeTilingRequest &r,
         const std::uint32_t context = static_cast<std::uint32_t>(raw);
         const bool fused =
             r.splits <= 1 || raw <= static_cast<std::int32_t>(r.fused_context_limit);
-        const std::uint32_t seq_blocks = CeilDiv(context, r.block_size);
-        const std::uint32_t blocks_per_split = fused ? seq_blocks : CeilDiv(seq_blocks, r.splits);
         for (std::uint32_t split = 0; split < r.splits; ++split) {
             auto *d =
                 reinterpret_cast<TurboQuantDecodeTilingData *>(words) + token * r.splits + split;
@@ -111,10 +109,10 @@ DecodeTilingStatus build_decode_tiling(const DecodeTilingRequest &r,
                 continue;
             }
             if (fused && split) continue;
-            const std::uint32_t block_start = split * blocks_per_split;
-            if (block_start >= seq_blocks) continue;
-            std::uint32_t block_end = block_start + blocks_per_split;
-            if (block_end > seq_blocks) block_end = seq_blocks;
+            const auto slice = decode_page_slice(context, r.block_size, fused ? 1 : r.splits, split);
+            if (!slice.tiles) continue;
+            const auto block_start = static_cast<std::uint32_t>(slice.first_page);
+            const auto block_end = static_cast<std::uint32_t>(slice.first_page + slice.pages);
             if (block_end > r.max_blocks) return DecodeTilingStatus::kBadGeometry;
             if (block_table) {
                 const std::int32_t *row =
@@ -122,13 +120,8 @@ DecodeTilingStatus build_decode_tiling(const DecodeTilingRequest &r,
                 for (std::uint32_t b = block_start; b < block_end; ++b)
                     if (row[b] < 0) return DecodeTilingStatus::kUnmappedPage;
             }
-            const std::uint32_t rows_start = block_start * r.block_size;
-            std::uint32_t rows_end = block_end * r.block_size;
-            if (rows_end > context) rows_end = context;
-            if (rows_end <= rows_start) continue;
-            const std::uint32_t live = rows_end - rows_start;
-            d->num_tiles = CeilDiv(live, kDecodeTileRows);
-            d->tail_rows = live % kDecodeTileRows;
+            d->num_tiles = static_cast<std::uint32_t>(slice.tiles);
+            d->tail_rows = slice.tail_rows;
             d->regular_tiles = d->num_tiles - (d->tail_rows ? 1u : 0u);
             d->block_start_idx = block_start;
             d->blocks_in_split = block_end - block_start;

@@ -119,7 +119,7 @@ static_assert(kReduceTaskCount(5, 0, 4) == 4 && kReduceTaskCount(5, 1, 4) == 1);
 
 static_assert(kReducePrologue(0) == 0 && kReducePrologue(1) == 1 && kReducePrologue(9) == 2);
 
-ASCEND_MICRO_REDUCE_FN std::uint64_t kPartialRowOffset(std::uint32_t token, std::uint32_t head,
+ASCEND_MICRO_REDUCE_FN std::uint64_t kPartialRowOffset(std::uint64_t token, std::uint32_t head,
                                           std::uint32_t split, std::uint32_t numHeads,
                                           std::uint32_t numSplits)
 {

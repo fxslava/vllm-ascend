@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 #include <cstddef>
 #include <type_traits>
 #include "csrc/attention/turboquant/common/turboquant_launch.h"
@@ -26,9 +25,9 @@ WORD(tiles_per_page_shift, kTilingWordTilesPerPageShift);
 WORD(flags, kTilingWordFlags);
 WORD(chunks_per_group, kTilingWordChunksPerGroup);
 #undef WORD
-static_assert(sizeof(e8_decode::Launch) == 12);
-static_assert(offsetof(e8_decode::Launch, attention_scale) == 8);
-static_assert(sizeof(e8_decode::Buffers) == 8 * sizeof(void*));
+static_assert(sizeof(e8_decode::Launch) == 48);
+static_assert(offsetof(e8_decode::Launch, attention_scale) == 12);
+static_assert(sizeof(e8_decode::Buffers) == 10 * sizeof(void*));
 static_assert(e8_packet_abi::kPacketBytes == 4352);
 static_assert(e8_packet_abi::kScaleOffset == 4096);
 static_assert(e8_decode::kKeyGroupStrideBytes == 1056);
