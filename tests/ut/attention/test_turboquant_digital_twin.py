@@ -106,9 +106,9 @@ def test_hybrid_prefill_decode_and_attention_reference(device, monkeypatch, code
         )
         assert launches[f"fia_{fia_version}"] > 0
         if codec == 1:
-            assert (
-                launches["npu_turboquant_fused_decode"] == launches["npu_turboquant_build_decode_tiling"] == pages - 3
-            )
+            # Whole 128-row chunks select S1 and use FIA for history LSE;
+            # the final single-row chunk alone selects native split-K.
+            assert launches["npu_turboquant_fused_decode"] == launches["npu_turboquant_build_decode_tiling"] == 1
             assert launches["npu_turboquant_reshape_scatter_aiv"] == pages - 3
         else:
             assert launches["reader"] == 2

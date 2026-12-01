@@ -61,8 +61,11 @@ def _fia(query, key, value, mask, scale):
     return output.transpose(1, 2).to(query.dtype), lse
 
 
-def _build_tiling(lengths, tiling, heads, kv_heads, head_size, block_size, max_blocks, splits, heads_per_task, limit):
+def _build_tiling(
+    lengths, tiling, heads, kv_heads, head_size, block_size, max_blocks, splits, heads_per_task, limit, capacity
+):
     assert lengths.device.type == "cpu"
+    assert capacity == 32
     assert splits > 1 and limit == 0
     tiling[:2].copy_(torch.tensor([splits, limit], dtype=tiling.dtype))
 
@@ -203,6 +206,7 @@ def turboquant_digital_twin() -> Iterator[Counter[str]]:
         )
         stack.enter_context(patch.object(turboquant_codec, "TURBOQUANT_QUANT_MODE", turboquant_quant_mode()))
         stack.enter_context(patch.object(turboquant_ops, "_TURBOQUANT_EXTENSION_LOADED", True))
+        stack.enter_context(patch.object(turboquant_ops, "turboquant_aic_capacity", lambda device, namespace: 32))
         libraries = [torch.library.Library(ns, "FRAGMENT") for ns in (lm4_ns, e8_ns, fia_ns)]
         for library in libraries:
             stack.callback(library._destroy)
@@ -210,7 +214,8 @@ def turboquant_digital_twin() -> Iterator[Counter[str]]:
         register(
             lm4,
             "npu_turboquant_build_decode_tiling(Tensor lengths, Tensor! tiling, int heads, int kv_heads, "
-            "int head_size, int block_size, int max_blocks, int splits, int heads_per_task, int limit) -> ()",
+            "int head_size, int block_size, int max_blocks, int splits, int heads_per_task, int limit, "
+            "int capacity) -> ()",
             _build_tiling,
         )
         register(

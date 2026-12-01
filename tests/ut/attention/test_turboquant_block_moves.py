@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import TurboQuantValueLayout
+from vllm_ascend.attention.turboquant_config import TurboQuantValueLayout, turboquant_decode_plan
 from vllm_ascend.attention.turboquant_layout import turboquant_scale_block_views
 from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
 from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
@@ -84,6 +84,7 @@ def test_nz_scale_views_refuse_records_without_the_required_padding():
 
 def _slot_validation_inputs():
     builder = object.__new__(AscendTurboQuantMetadataBuilder)
+    builder._decode_plans = tuple(turboquant_decode_plan(tokens, NUM_KV_HEADS, 32) for tokens in range(4))
     builder._block_size = BLOCK_SIZE
     metadata = SimpleNamespace(
         num_reqs=2,

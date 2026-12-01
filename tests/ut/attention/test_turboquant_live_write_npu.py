@@ -274,14 +274,19 @@ class TestCacheWriters:
         assert float(cosine) > 0.98
 
 
-def _build_decode_tiling(contexts, block_size, max_pages, splits, fused_context_limit=FUSED_CONTEXT_LIMIT):
+def _build_decode_tiling(
+    contexts, block_size, max_pages, splits, fused_context_limit=FUSED_CONTEXT_LIMIT, *, aic_core_count=None
+):
     backend = _backend()
+    if aic_core_count is None:
+        from vllm_ascend.attention.turboquant_ops import turboquant_aic_capacity
+
+        aic_core_count = turboquant_aic_capacity(DEVICE, NAMESPACE)
     batch = len(contexts)
     heads_per_task = backend.turboquant_decode_heads_per_task(NUM_HEADS, NUM_KV_HEADS)
-    chunks_per_group = -(-GROUP_HEADS // heads_per_task)
     # Match decode_launch_split in common/turboquant_tiling.h: descriptors
     # cover every (token, split), followed by one dispatch record per block.
-    grid = min(backend.TURBOQUANT_DECODE_MAX_GRID, batch * NUM_KV_HEADS * splits * chunks_per_group)
+    grid = min(aic_core_count, batch * NUM_KV_HEADS * splits)
     tiling_words = backend.turboquant_decode_tiling_words(batch, splits, grid)
     buffers = (
         torch.zeros(tiling_words, dtype=torch.int32),
@@ -305,6 +310,7 @@ def _build_decode_tiling(contexts, block_size, max_pages, splits, fused_context_
         splits,
         heads_per_task,
         fused_context_limit,
+        aic_core_count,
     )
     descriptor = buffers[0][: backend.TURBOQUANT_DECODE_TILING_WORDS]
     assert int(descriptor[0]) > 0 and int(descriptor[10]) & 1, "builder left a dead decode descriptor"

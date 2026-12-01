@@ -32,9 +32,17 @@ def write_traps(path: Path) -> None:
         "#include <acl/acl.h>",
         "#include <torch_npu/csrc/core/npu/NPUStream.h>",
         *(f'#include "csrc/attention/turboquant/common/{header}"' for header in headers),
-        'void* c10_npu::HostSyntaxStream::stream() const { throw std::runtime_error("NPU trap"); }',
-        'c10_npu::HostSyntaxStream c10_npu::getCurrentNPUStream() { throw std::runtime_error("NPU trap"); }',
+        "void* c10_npu::HostSyntaxStream::stream() const { return reinterpret_cast<void*>(1); }",
+        "c10_npu::HostSyntaxStream c10_npu::getCurrentNPUStream(std::int8_t) { return {}; }",
         'int aclGetDeviceCapability(int, int, std::int64_t*) { throw std::runtime_error("NPU trap"); }',
+        "aclError aclrtGetDeviceInfo(std::uint32_t, aclrtDevAttr kind, std::int64_t* value) "
+        "{ *value = kind == ACL_DEV_ATTR_AICORE_CORE_NUM ? 32 : 64; return ACL_SUCCESS; }",
+        "aclError aclrtGetDeviceResLimit(std::int32_t, aclrtDevResLimitType kind, std::uint32_t* value) "
+        "{ *value = kind == ACL_RT_DEV_RES_CUBE_CORE ? 32 : 64; return ACL_SUCCESS; }",
+        "aclError aclrtGetResInCurrentThread(aclrtDevResLimitType kind, std::uint32_t* value) "
+        "{ *value = kind == ACL_RT_DEV_RES_CUBE_CORE ? 30 : 60; return ACL_SUCCESS; }",
+        "aclError aclrtGetStreamResLimit(aclrtStream, aclrtDevResLimitType kind, std::uint32_t* value) "
+        "{ *value = kind == ACL_RT_DEV_RES_CUBE_CORE ? 28 : 56; return ACL_SUCCESS; }",
     ]
     for header in headers:
         declarations = (TQ / "common" / header).read_text()
@@ -45,6 +53,49 @@ def write_traps(path: Path) -> None:
                 symbol = f"void {symbol}"
             stubs.append(f'{symbol}({params}) {{ throw std::runtime_error("NPU trap"); }}')
     path.write_text("\n".join(stubs) + "\n")
+
+
+def check_capacity_dispatch(torch) -> None:
+    native = torch.ops.turboquant_ops
+    assert native.npu_turboquant_aic_capacity(0) == 28
+    assert native.npu_turboquant_aic_capacity(0) == 28
+    try:
+        native.npu_turboquant_aic_capacity(-1)
+    except RuntimeError as error:
+        assert "invalid device index" in str(error)
+    else:
+        raise AssertionError("negative device index reached the runtime query")
+    for capacity in (28, 32, 36):
+        for batch in (1, 4):
+            for kv_heads in (4, 8):
+                for block_size in (128, 1024):
+                    splits = max(1, capacity // (batch * kv_heads))
+                    grid = min(capacity, batch * kv_heads * splits)
+                    words = batch * splits * 16 + grid * 8
+                    lengths = torch.full((batch,), 16, dtype=torch.int32)
+                    lengths[-1] = 0
+                    tiling = torch.full((words + 8,), -1515870811, dtype=torch.int32)
+                    native.npu_turboquant_build_decode_tiling(
+                        lengths, tiling[:words], kv_heads * 6, kv_heads, 256, block_size, 1, splits, 6, 4096, capacity
+                    )
+                    assert (tiling[words:] == -1515870811).all()
+                    descriptors = tiling[: batch * splits * 16].view(batch, splits, 16)
+                    assert (descriptors[:, :, 7] == splits).all()
+                    assert ((descriptors[:, :, 10] & 4) == 4).all()
+                    assert ((descriptors[-1, :, 10] & 1) == 0).all()
+                    dispatch = tiling[batch * splits * 16 : words].view(grid, 8)
+                    starts = (dispatch[:, 0] * kv_heads + dispatch[:, 1]) * splits + dispatch[:, 2]
+                    tasks = batch * kv_heads * splits
+                    expected = torch.arange(grid) * (tasks // grid) + torch.arange(grid).clamp(max=tasks % grid)
+                    assert torch.equal(starts, expected)
+    try:
+        native.npu_turboquant_build_decode_tiling(
+            torch.tensor([16], dtype=torch.int32), torch.zeros(512, dtype=torch.int32), 24, 4, 256, 1024, 1, 7, 6
+        )
+    except RuntimeError as error:
+        assert "explicit aic_core_count" in str(error)
+    else:
+        raise AssertionError("CPU tiling silently assumed a device capacity")
 
 
 def check_packet_dispatch(torch) -> None:
@@ -133,6 +184,9 @@ def run() -> None:
     for source in [*sources, HERE / "abi.cpp"]:
         subprocess.run([*flags, "-fsyntax-only", str(source)], check=True)
     with tempfile.TemporaryDirectory(prefix="tq-host-bindings-") as directory:
+        capacity_test = Path(directory) / "capacity"
+        subprocess.run([*flags, str(HERE / "capacity.cpp"), "-o", str(capacity_test)], check=True)
+        subprocess.run([str(capacity_test)], check=True)
         traps = Path(directory) / "traps.cpp"
         write_traps(traps)
         library = Path(directory) / "bindings.so"
@@ -156,6 +210,7 @@ def run() -> None:
             check=True,
         )
         torch.ops.load_library(str(library))
+        check_capacity_dispatch(torch)
         check_packet_dispatch(torch)
     assert not any(name == "torch_npu" or name.startswith("torch_npu.") for name in sys.modules)
     print(
@@ -164,6 +219,7 @@ def run() -> None:
                 "torch": torch.__version__,
                 "syntax_translation_units": len(sources) + 1,
                 "packet_meta_fake_fullgraph": "PASS",
+                "capacity_quotas_and_tiling": "PASS",
                 "device_launches": 0,
             }
         )

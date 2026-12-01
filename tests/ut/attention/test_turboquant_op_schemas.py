@@ -25,6 +25,7 @@ import torch
 
 from vllm_ascend.attention import turboquant_v1
 from vllm_ascend.attention.turboquant_config import (
+    TURBOQUANT_OP_AIC_CAPACITY,
     TURBOQUANT_OP_BUILD_DECODE_TILING,
     TURBOQUANT_OP_FUSED_DECODE,
     TURBOQUANT_OP_RESHAPE_AND_CACHE,
@@ -91,7 +92,14 @@ def _impl_keys() -> dict[str, set[str]]:
 
 
 def test_the_bindings_declare_exactly_the_ops_python_calls() -> None:
-    assert set(_schemas()) == set(BINDING_OPS)
+    assert set(_schemas()) == set(BINDING_OPS) | {TURBOQUANT_OP_AIC_CAPACITY}
+
+
+def test_capacity_query_is_a_host_integer_operator():
+    schema = _schemas()[TURBOQUANT_OP_AIC_CAPACITY]
+    assert [(arg.name, str(arg.type)) for arg in schema.arguments] == [("device_index", "int")]
+    assert [str(result.type) for result in schema.returns] == ["int"]
+    assert re.search(r'ops\.impl\("npu_turboquant_aic_capacity",\s*&', _source())
 
 
 @pytest.mark.parametrize("op_name", sorted(BINDING_OPS))
@@ -158,8 +166,7 @@ def test_the_tiling_builder_is_called_with_the_schema_in_order() -> None:
 def test_decode_threshold_defaults_match_production(op_name):
     from vllm_ascend.attention.turboquant_config import TURBOQUANT_FUSED_CONTEXT_LIMIT
 
-    threshold = _schemas()[op_name].arguments[-1]
-    assert threshold.name == "fused_context_limit"
+    threshold = next(arg for arg in _schemas()[op_name].arguments if arg.name == "fused_context_limit")
     assert threshold.default_value == TURBOQUANT_FUSED_CONTEXT_LIMIT == 4096
 
 

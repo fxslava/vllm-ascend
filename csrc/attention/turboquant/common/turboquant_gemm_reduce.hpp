@@ -249,7 +249,7 @@ constexpr std::uint32_t kGemmReducerUbBytes = kBatchSlots * kGemmPanelUbBytes +
 static_assert(kGemmReducerUbBytes == 27264, "the batched reducer's UB claim, pinned");
 
 constexpr std::uint32_t kUbWindowBytes = 192 * 1024;
-constexpr std::uint32_t kOperatorUbEndBytes = 142336;
+constexpr std::uint32_t kOperatorUbEndBytes = 146432;
 constexpr std::uint32_t kOperatorBasisUbBytes = 46432;
 constexpr std::uint32_t kVectorReducerUbBytes = 3360;
 constexpr std::uint32_t kUbReadPadBytes = 256;
@@ -258,7 +258,7 @@ constexpr std::uint32_t kOperatorUbClaimBytes =
 static_assert(kOperatorUbClaimBytes <= kUbWindowBytes, "the operator's own UB assert, restated");
 
 constexpr std::uint32_t kOperatorUbHeadroomBytes = kUbWindowBytes - kOperatorUbClaimBytes;
-static_assert(kOperatorUbHeadroomBytes == 4224, "headroom, pinned so a change is visible");
+static_assert(kOperatorUbHeadroomBytes == 128, "headroom, pinned so a change is visible");
 
 constexpr std::uint32_t kGemmReducerNetUbBytes =
     kGemmReducerUbBytes - kVectorReducerUbBytes;
@@ -267,7 +267,7 @@ constexpr std::uint32_t kGemmReducerUbDeficitBytes =
 static_assert(kGemmReducerNetUbBytes > kOperatorUbHeadroomBytes,
               "the deficit is what the overlay below exists for; if this ever fails the "
               "reducer fits the leftover headroom and the overlay can be dropped");
-static_assert(kGemmReducerUbDeficitBytes == 19680, "the deficit, pinned");
+static_assert(kGemmReducerUbDeficitBytes == 23776, "the deficit, pinned");
 
 constexpr std::uint32_t kGemmSharedPoolBytes = 16384 + 8192 + 8192;
 static_assert(kGemmSharedPoolBytes == 32768, "the transient pool, pinned");

@@ -387,7 +387,7 @@ public:
             const auto keyScale = reduce[kReduceKeyScale];
             const auto valueScale = reduce[kReduceValueScale];
             ascend_micro::vector_cube_tile_scales(keyScale, valueScale,
-                scaleTileBuf_[slot].template Get<float>(),
+                ScaleTile(slot),
                 scaleIndexBuf_.Get<int32_t>().ReinterpretCast<uint32_t>(), scoreScale_, invGain_);
             RunTileSoftmax(Scores(WINDOW), valid, heads.mine, keyScale, valueScale, contextBase, logicalPage);
         }
@@ -406,7 +406,7 @@ public:
     {
         static_assert(WINDOW < 2);
         const auto keyScale = PairKeyScale<WINDOW>();
-        const auto scaleTile = scaleTileBuf_[WINDOW].template Get<float>();
+        const auto scaleTile = ScaleTile(WINDOW);
         const auto offsets = scaleIndexBuf_.Get<int32_t>().ReinterpretCast<uint32_t>();
         AscendC::Gather(keyScale, scaleTile, offsets, 0, kCubeTileRows);
         AscendC::Muls(keyScale, keyScale, scoreScale_, kCubeTileRows);
@@ -422,8 +422,8 @@ public:
         const auto firstValueScale = reduce[kReducePairFirstValueScale];
         const auto secondValueScale = reduce[kReducePairSecondValueScale];
         const auto valueOffsets = scaleIndexBuf_.Get<int32_t>().ReinterpretCast<uint32_t>()[kCubeTileRows];
-        AscendC::Gather(firstValueScale, scaleTileBuf_[0].template Get<float>(), valueOffsets, 0, kCubeTileRows);
-        AscendC::Gather(secondValueScale, scaleTileBuf_[1].template Get<float>(), valueOffsets, 0, kCubeTileRows);
+        AscendC::Gather(firstValueScale, ScaleTile(0), valueOffsets, 0, kCubeTileRows);
+        AscendC::Gather(secondValueScale, ScaleTile(1), valueOffsets, 0, kCubeTileRows);
         AscendC::Muls(firstValueScale, firstValueScale, invGain_, kCubeTileRows);
         AscendC::Muls(secondValueScale, secondValueScale, invGain_, kCubeTileRows);
 
@@ -677,6 +677,9 @@ private:
                       "carved from; a larger arena moves the UB map and must go to "
                       "turboquant_fused_decode_opt.hpp first");
 
+        static_assert(ascend_micro::fused_decode_opt::kUbSizes[9] >= ascend_micro::fused_decode_opt::kMaxScaleTileBytes);
+        static_assert(ascend_micro::fused_decode_opt::kUbSizes[11] >= ascend_micro::fused_decode_opt::kMaxScaleTileBytes);
+        static_assert(ascend_micro::fused_decode_opt::kUbSizes[17] >= ascend_micro::fused_decode_opt::kMaxScaleTileBytes);
         const auto *sizes = ascend_micro::fused_decode_opt::kUbSizes;
         for (uint32_t window = 0; window < kScoreWindows; ++window) pipe->InitBuffer(scoreBuf_[window], sizes[window]);
         pipe->InitBuffer(contextBuf_, sizes[2]);
@@ -727,6 +730,14 @@ private:
         return stateBuf_.Get<float>()[field * kStateField];
     }
 
+    __aicore__ inline AscendC::LocalTensor<float> ScaleTile(const uint32_t slot)
+    {
+        if (slot == kIngestSlots - 1 && scaleSlot_ > kFp32PerBlock) {
+            return queryWorkBuf_.Get<float>();
+        }
+        return scaleTileBuf_[slot].template Get<float>();
+    }
+
     __aicore__ inline void BuildScaleIndex(const uint32_t kvHead)
     {
         const int32_t                       slotBytes  = static_cast<int32_t>(scaleSlot_ * sizeof(float));
@@ -757,7 +768,7 @@ private:
             AscendC::DataCopy(kvBuf_[slot].template Get<int8_t>(), cacheGm[tile], tilePlaneBytes_);
         }
         if constexpr (SCALES) {
-            AscendC::DataCopy(scaleTileBuf_[slot].template Get<float>(), scaleCacheGm_[row * scaleSlot_],
+            AscendC::DataCopy(ScaleTile(slot), scaleCacheGm_[row * scaleSlot_],
                               kCubeTileRows * scaleSlot_);
         }
     }

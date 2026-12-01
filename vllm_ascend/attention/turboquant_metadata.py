@@ -17,19 +17,21 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.turboquant_config import (
-    TURBOQUANT_DECODE_MAX_SPLITS,
-    TURBOQUANT_DECODE_SPLITS,
     TURBOQUANT_FIA_DUMMY_KV_LEN,
+    TURBOQUANT_FUSED_CONTEXT_LIMIT,
     TURBOQUANT_KERNEL_BLOCK_SIZE,
     TURBOQUANT_OP_BUILD_DECODE_TILING,
+    TURBOQUANT_OP_FUSED_DECODE,
     TURBOQUANT_OP_RESHAPE_AND_CACHE,
     TURBOQUANT_STAGING_SLOTS,
+    TurboQuantDecodePlan,
     TurboQuantKernelStage,
     TurboQuantOpsConfig,
+    turboquant_decode_buffer_bounds,
     turboquant_decode_heads_per_task,
+    turboquant_decode_plan,
     turboquant_decode_query_rot_floats,
     turboquant_decode_workspace_floats,
-    turboquant_tiling_upper_bound_words,
 )
 from vllm_ascend.attention.turboquant_e8 import E8_OPS_NAMESPACE, E8BatchPlan, E8ReaderBuffers, prepare_batch
 from vllm_ascend.attention.turboquant_hybrid_metadata import TurboQuantHybridChunk, TurboQuantHybridMetadataBuffers
@@ -38,6 +40,7 @@ from vllm_ascend.attention.turboquant_ops import (
     _is_op_registered,
     _stream_is_capturing,
     load_turboquant_extension,
+    turboquant_aic_capacity,
     turboquant_decode_graph_supported,
 )
 from vllm_ascend.attention.turboquant_telemetry import (
@@ -54,6 +57,7 @@ class AscendTurboQuantMetadata(AscendMetadata):
     turboquant_workspace: torch.Tensor = None
     turboquant_query_rot: torch.Tensor = None
     turboquant_num_tokens: int = 0
+    turboquant_decode_plan: TurboQuantDecodePlan | None = None
     turboquant_slot_mapping: torch.Tensor | None = None
     turboquant_ingestion_slot_mapping: torch.Tensor | None = None
     turboquant_strip_plan: TurboQuantStripPlan | None = None
@@ -110,7 +114,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
 
         self._block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
         self._num_heads = int(vllm_config.model_config.get_num_attention_heads(vllm_config.parallel_config))
-        self._num_splits = TURBOQUANT_DECODE_SPLITS
         self._heads_per_task = turboquant_decode_heads_per_task(self._num_heads, self._num_kv_heads)
         ops_config = TurboQuantOpsConfig.from_env()
         self._ops_namespace = ops_config.ops_namespace
@@ -137,20 +140,45 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             self._e8_device = device
             return
 
+        if ops_config.enables(TurboQuantKernelStage.DECODE):
+            load_turboquant_extension()
+        self._native_decode_enabled = ops_config.enables(TurboQuantKernelStage.DECODE) and _is_op_registered(
+            self._ops_namespace, TURBOQUANT_OP_FUSED_DECODE
+        )
+        self._aic_core_count = (
+            turboquant_aic_capacity(device, self._ops_namespace) if self._native_decode_enabled else 0
+        )
+        if self._native_decode_enabled:
+            self._decode_plans = tuple(
+                turboquant_decode_plan(tokens, self._num_kv_heads, self._aic_core_count)
+                for tokens in range(self._max_num_reqs + 1)
+            )
+            tiling_words, workspace_floats, query_rot_floats = turboquant_decode_buffer_bounds(
+                self._max_num_reqs, self._num_heads, self._num_kv_heads, self._head_size, self._aic_core_count
+            )
+        else:
+            self._decode_plans = tuple(
+                TurboQuantDecodePlan(tokens, 0, 1, 0) for tokens in range(self._max_num_reqs + 1)
+            )
+            tiling_words = 0
+            workspace_floats = turboquant_decode_workspace_floats(
+                self._max_num_reqs, self._num_heads, self._head_size, 1
+            )
+            query_rot_floats = turboquant_decode_query_rot_floats(self._max_num_reqs, self._num_heads, self._head_size)
         self._context_lens = torch.zeros(self._max_num_reqs, dtype=torch.int32, device=device)
         self._decode_slot_mapping = torch.full((self._max_num_reqs,), -1, dtype=torch.int32, device=device)
         self._tiling = torch.zeros(
-            turboquant_tiling_upper_bound_words(self._max_num_reqs, TURBOQUANT_DECODE_MAX_SPLITS),
+            tiling_words,
             dtype=torch.int32,
             device=device,
         )
         self._workspace = torch.zeros(
-            turboquant_decode_workspace_floats(self._max_num_reqs, self._num_heads, self._head_size, self._num_splits),
+            workspace_floats,
             dtype=torch.float32,
             device=device,
         )
         self._query_rot = torch.zeros(
-            turboquant_decode_query_rot_floats(self._max_num_reqs, self._num_heads, self._head_size),
+            query_rot_floats,
             dtype=torch.float32,
             device=device,
         )
@@ -277,6 +305,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             "turboquant_workspace": self._workspace,
             "turboquant_query_rot": self._query_rot,
             "turboquant_num_tokens": tokens,
+            "turboquant_decode_plan": self._decode_plans[tokens],
             "turboquant_slot_mapping": slot_mapping,
             "turboquant_ingestion_slot_mapping": ingestion_slot_mapping,
             "turboquant_strip_plan": strip_plan,
@@ -459,6 +488,8 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         return ring[index]
 
     def _refresh_tiling(self, host_context_lens: torch.Tensor, tokens: int) -> None:
+        if not self._native_decode_enabled:
+            return
         namespace = getattr(torch.ops, self._ops_namespace, None)
         build_tiling = getattr(namespace, TURBOQUANT_OP_BUILD_DECODE_TILING, None) if namespace else None
         if build_tiling is None:
@@ -485,6 +516,8 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             self._head_size,
             self._block_size,
             self.max_num_blocks_per_req,
-            self._num_splits,
+            self._decode_plans[tokens].num_splits,
             self._heads_per_task,
+            TURBOQUANT_FUSED_CONTEXT_LIMIT,
+            self._aic_core_count,
         )

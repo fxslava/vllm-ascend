@@ -22,6 +22,7 @@ from vllm_ascend.attention.turboquant_config import (
     TURBOQUANT_FUSED_CONTEXT_LIMIT,
     TURBOQUANT_KERNEL_DTYPE,
     TURBOQUANT_KERNEL_OPS,
+    TURBOQUANT_OP_AIC_CAPACITY,
     TURBOQUANT_OP_BUILD_DECODE_TILING,
     TURBOQUANT_OP_FUSED_DECODE,
     TURBOQUANT_OP_GATHER_PAGES,
@@ -38,9 +39,10 @@ from vllm_ascend.attention.turboquant_config import (
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
     turboquant_decode_heads_per_task,
+    turboquant_decode_plan,
     turboquant_decode_query_rot_floats,
+    turboquant_decode_tiling_words,
     turboquant_decode_workspace_floats,
-    turboquant_tiling_upper_bound_words,
 )
 from vllm_ascend.attention.turboquant_hybrid_attention import split_k_lse
 from vllm_ascend.attention.turboquant_ingestion import (
@@ -119,8 +121,27 @@ def turboquant_decode_graph_supported() -> bool:
             TURBOQUANT_OP_RESHAPE_SCATTER,
             TURBOQUANT_OP_FUSED_DECODE,
             TURBOQUANT_OP_BUILD_DECODE_TILING,
+            TURBOQUANT_OP_AIC_CAPACITY,
         )
     )
+
+
+def turboquant_aic_capacity(device: torch.device, namespace: str) -> int:
+    """Resolve available Cube cores once, before allocating capture buffers."""
+    if _stream_is_capturing():
+        raise RuntimeError("TurboQuant AIC capacity must be initialized before graph capture")
+    load_turboquant_extension()
+    operators = getattr(torch.ops, namespace, None)
+    query = getattr(operators, TURBOQUANT_OP_AIC_CAPACITY, None) if operators is not None else None
+    if query is None:
+        raise RuntimeError(
+            f"TurboQuant requires a rebuilt extension providing torch.ops.{namespace}.npu_turboquant_aic_capacity"
+        )
+    device_index = device.index if device.index is not None else torch.npu.current_device()
+    capacity = int(query(device_index))
+    if capacity <= 0:
+        raise RuntimeError(f"TurboQuant requires positive available AIC capacity, got {capacity}")
+    return capacity
 
 
 class TurboQuantOpsAdapter:
@@ -134,6 +155,7 @@ class TurboQuantOpsAdapter:
         self.dispatch_observer = dispatch_observer if dispatch_observer is not None else create_dispatch_observer()
         self._emulators: dict[tuple[int, str], TurboQuantEmulator] = {}
         self._e8_encoder_codebook: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._aic_capacity: int | None = None
         self._missing_kernels: set[str] = set()
         if self.config.kernel_stages:
             load_turboquant_extension()
@@ -773,7 +795,11 @@ class TurboQuantOpsAdapter:
         fused_context_limit: int = TURBOQUANT_FUSED_CONTEXT_LIMIT,
         num_splits: int | None = None,
     ) -> torch.Tensor | None:
-        """Launch decode; split/threshold overrides must match the tiling builder."""
+        """Launch decode; split/threshold overrides must match the tiling builder.
+
+        Serving passes the metadata's capacity plan. The implicit split count
+        remains available to explicit diagnostic callers.
+        """
         if not self.has_kernel(TURBOQUANT_OP_FUSED_DECODE):
             self.dispatch_observer.record(
                 TURBOQUANT_OP_FUSED_DECODE,
@@ -858,14 +884,20 @@ class TurboQuantOpsAdapter:
 
         query = query.contiguous()
         tokens, heads, head_size = query.shape
-        splits = TURBOQUANT_DECODE_SPLITS
+        if self._aic_capacity is None:
+            self._aic_capacity = turboquant_aic_capacity(query.device, self.config.ops_namespace)
+        plan = turboquant_decode_plan(tokens, num_kv_heads, self._aic_capacity)
+        splits = plan.num_splits
+        if splits == 1:
+            # Native single-split decode writes output directly, without LSE records.
+            return None
         # A positive context would otherwise take the short-context fused
         # path, which does not publish the split softmax records.
         block_tables = block_table.expand(tokens, -1).contiguous()
         host_lengths = torch.full((tokens,), history_length, dtype=torch.int32, device="cpu")
         context_lens = torch.full((tokens,), history_length, dtype=torch.int32, device=query.device)
         tiling = torch.empty(
-            turboquant_tiling_upper_bound_words(tokens, splits), dtype=torch.int32, device=query.device
+            turboquant_decode_tiling_words(tokens, splits, plan.grid), dtype=torch.int32, device=query.device
         )
         workspace = torch.empty(
             turboquant_decode_workspace_floats(tokens, heads, head_size, splits),
@@ -892,6 +924,7 @@ class TurboQuantOpsAdapter:
             splits,
             turboquant_decode_heads_per_task(heads, num_kv_heads),
             _SPLIT_K_ONLY_CONTEXT_LIMIT,
+            self._aic_capacity,
         )
         output = torch.empty_like(query)
         self.fused_decode(

@@ -128,6 +128,7 @@ public:
 
         groupHeads_ = tilingGm_.GetValue(fd::kTilingWordGroupHeads);
         chunksPerGroup_ = tilingGm_.GetValue(fd::kTilingWordChunksPerGroup);
+        balancedDispatch_ = (tilingGm_.GetValue(fd::kTilingWordFlags) & fd::kDecodeBalancedDispatch) != 0;
         headsPerTask_ = headsPerTask < 1 ? 1 : headsPerTask;
         if (headsPerTask_ > groupHeads_) {
             headsPerTask_ = groupHeads_;
@@ -171,6 +172,20 @@ public:
     __aicore__ inline void Process(const uint32_t tasksPerBlock)
     {
         const uint32_t tasks = numTokens_ * numKvHeads_ * numSplits_ * chunksPerGroup_;
+        if (balancedDispatch_) {
+            const auto range = fd::decode_balanced_range(tasks,
+                static_cast<uint32_t>(AscendC::GetBlockNum()), MixBlockIdx());
+            TaskCursor cursor = taskStart_;
+            for (uint32_t iteration = 0; iteration < tasksPerBlock; ++iteration) {
+                if (iteration < range.count) {
+                    ComputeTask(cursor.token, cursor.kvHead, cursor.split, cursor.chunk);
+                    AdvanceTask(cursor);
+                } else {
+                    DrainFusedDecodeTask();
+                }
+            }
+            return;
+        }
         const uint32_t start = MixBlockIdx() * tasksPerBlock;
         uint32_t end = start + tasksPerBlock;
         if (end > tasks) {
@@ -806,6 +821,7 @@ private:
     uint32_t blockSizeShift_ = 0;
     uint32_t maxBlocksPerSeq_ = 0;
     uint32_t numSplits_ = 1;
+    bool balancedDispatch_ = false;
     uint32_t fusedContextLimit_ = 0;
     Basis basis_;
 };
@@ -817,14 +833,22 @@ private:
 
 static_assert(ascend_micro::fused_decode_opt::kTransientPoolBytes == ascend_micro::gemm_reduce::kGemmSharedPoolBytes);
 static_assert(ascend_micro::gemm_reduce::kGemmReducerUbBytes <= ascend_micro::fused_decode_opt::kTransientPoolBytes);
-static_assert(ascend_micro::fused_decode_opt::valid_launch(1, 1, 16, 1, 256, 128, 8, ascend_micro::gemm_reduce::kMaxSplits, 16, 8, 16));
-static_assert(!ascend_micro::fused_decode_opt::valid_launch(1, 1, 16, 1, 256, 128, 8, ascend_micro::gemm_reduce::kMaxSplits + 1, 16, 9, 16));
+static_assert(ascend_micro::fused_decode_opt::valid_launch(1, 1, 16, 1, 256, 128, 8, ascend_micro::fused_decode_opt::kMaxSplits, 16, 64, 16));
+static_assert(!ascend_micro::fused_decode_opt::valid_launch(1, 1, 16, 1, 256, 128, 8, ascend_micro::fused_decode_opt::kMaxSplits + 1, 16, 65, 16));
 
 #define ASCEND_TQ_FUSED_DECODE_REDUCE_PHASE(TYPE)                                                                    \
     do {                                                                                                             \
-        ascend_micro::gemm_reduce::TurboQuantBatchedGemmReducer<TYPE> reducer(&pipe);                                 \
-        reducer.Init(workspace, output, numHeads, headSize, numSplits, op.ReduceGemmSharedPool());                    \
-        op.ReduceGemm(reducer, reduceTasksPerBlock);                                                                  \
+        if (numSplits <= ascend_micro::gemm_reduce::kMaxSplits) {                                                       \
+            ascend_micro::gemm_reduce::TurboQuantBatchedGemmReducer<TYPE> reducer(&pipe);                              \
+            reducer.Init(workspace, output, numHeads, headSize, numSplits, op.ReduceGemmSharedPool());                 \
+            op.ReduceGemm(reducer, reduceTasksPerBlock);                                                               \
+        } else {                                                                                                     \
+            if ASCEND_IS_AIV {                                                                                        \
+                TurboQuantPartialReducer<TYPE> reducer(&pipe);                                                        \
+                reducer.Init(workspace, output, numHeads, headSize, numSplits);                                        \
+                op.Reduce(reducer, reduceTasksPerBlock);                                                              \
+            }                                                                                                        \
+        }                                                                                                            \
     } while (0)
 #else
 #define ASCEND_TQ_FUSED_DECODE_REDUCE_PHASE(TYPE)                                                                    \
@@ -932,6 +956,7 @@ ASCEND_TQ_DECLARE_MM_FUSED_DECODE_OPT_RAW_QUERY(turboquant_mm_fused_decode_opt_r
 #include "../../common/turboquant_launch.h"
 
 #include <stdexcept>
+#include "../../common/turboquant_capacity.h"
 
 #if defined(TURBOQUANT_LEGACY_CANN_LAUNCH)
 #include "kernel_operator.h"
@@ -958,6 +983,20 @@ extern "C" __global__ __aicore__ void turboquant_mm_fused_decode_opt_raw_query_k
 
 namespace vllm_ascend {
 
+static void ValidateDecodeCapacity(const uint32_t grid, void *stream, const uint32_t budget = 0)
+{
+    int32_t device = -1;
+    if (aclrtGetDevice(&device) != ACL_SUCCESS || device < 0) {
+        throw std::invalid_argument("decode requires a current NPU device");
+    }
+    const uint32_t runtime = ascend_micro::fused_decode::decode_hardware_capacity(
+        static_cast<uint32_t>(device), stream);
+    const uint32_t capacity = budget == 0 ? runtime : budget;
+    if (capacity > runtime || grid > capacity) {
+        throw std::invalid_argument("decode grid exceeds the available MIX core capacity");
+    }
+}
+
 __attribute__((unused)) static inline uint8_t *AsGmAddr(void *pointer)
 {
     return static_cast<uint8_t *>(pointer);
@@ -973,6 +1012,7 @@ void turboquant_mm_fused_decode_opt_impl(int32_t mode, AscendType type, void *st
                                          uint32_t reduceTasksPerBlock, uint32_t fusedContextLimit, float scale,
                                          float invSqrtLen, uint32_t numBlocks, uint32_t decodeUnpack)
 {
+    ValidateDecodeCapacity(blockDim, stream);
     if (!tiling) throw std::invalid_argument("fused decode launch without host tiling descriptors");
 
     if (!numBlocks) throw std::invalid_argument("fused decode launch without a cache page count");
@@ -1017,6 +1057,7 @@ void turboquant_mm_fused_decode_opt_raw_query_impl(
     uint32_t prologueCubeChunkVectors, uint32_t outputStage, uint32_t fusedContextLimit, float scale,
     float invSqrtLen, uint32_t numBlocks, uint32_t decodeUnpack)
 {
+    ValidateDecodeCapacity(blockDim, stream);
     if (!tiling) throw std::invalid_argument("fused decode launch without host tiling descriptors");
 
     if (!numBlocks) throw std::invalid_argument("fused decode launch without a cache page count");
@@ -1065,6 +1106,7 @@ extern "C" void launch_fused_decode_opt_raw_query(void* stream,
     const ascend_micro::fused_decode_opt::RawQueryBuffers* b)
 {
     if (!c || !b) throw std::invalid_argument("null fused decode raw-query launch descriptor");
+    if (c->aic_core_count != 0) vllm_ascend::ValidateDecodeCapacity(c->grid, stream, c->aic_core_count);
     vllm_ascend::turboquant_mm_fused_decode_opt_raw_query_impl(4,
         ascend_micro::fused_decode_opt::ascend_type_of(c->element_type),
         stream, c->grid, b->raw_query, b->pi_signs, b->rot_tables, b->h16, b->gate,
@@ -1082,6 +1124,7 @@ extern "C" void launch_fused_decode_opt(void* stream,
     const ascend_micro::fused_decode_opt::Buffers* b)
 {
     if (!c || !b) throw std::invalid_argument("null fused decode launch descriptor");
+    if (c->aic_core_count != 0) vllm_ascend::ValidateDecodeCapacity(c->grid, stream, c->aic_core_count);
     vllm_ascend::turboquant_mm_fused_decode_opt_impl(4,
         ascend_micro::fused_decode_opt::ascend_type_of(c->element_type),
         stream, c->grid, b->query, b->key, b->value, b->scales, b->block_table,

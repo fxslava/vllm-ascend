@@ -30,11 +30,13 @@ from vllm_ascend.attention.turboquant_config import (
     TURBOQUANT_DECODE_SPLITS,
     TURBOQUANT_DECODE_UNPACK,
     TURBOQUANT_FUSED_CONTEXT_LIMIT,
+    TURBOQUANT_OP_AIC_CAPACITY,
     TURBOQUANT_STAGE_UNROTATED,
     TURBOQUANT_STAGING_SLOTS,
     TurboQuantKernelStage,
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
+    turboquant_decode_plan,
     turboquant_decode_tiling_words,
     turboquant_tiling_upper_bound_words,
 )
@@ -146,6 +148,9 @@ def _metadata(tokens: int = BATCH) -> Any:
         "block_tables": torch.zeros(tokens, MAX_BLOCKS, dtype=torch.int32),
         "turboquant_context_lens": seq_lens_cpu.clone(),
         "turboquant_num_tokens": tokens,
+        "turboquant_decode_plan": turboquant_decode_plan(
+            tokens, NUM_KV_HEADS, tokens * NUM_KV_HEADS * TURBOQUANT_DECODE_SPLITS
+        ),
         "slot_mapping": torch.arange(tokens, dtype=torch.int32),
     }
     fields.update(_tier1(tokens))
@@ -420,6 +425,7 @@ MAX_NUM_REQS = 8
 def test_hybrid_tiling_uses_kernel_pages_instead_of_allocator_pages(
     monkeypatch: pytest.MonkeyPatch, allocator_block_size: int
 ) -> None:
+    from vllm_ascend.attention import turboquant_metadata
     from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
     from vllm_ascend.attention.turboquant_config import TURBOQUANT_OP_BUILD_DECODE_TILING
     from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
@@ -430,6 +436,9 @@ def test_hybrid_tiling_uses_kernel_pages_instead_of_allocator_pages(
         self.max_num_blocks_per_req = 32
 
     monkeypatch.setattr(AscendAttentionMetadataBuilder, "__init__", init_base)
+    monkeypatch.setattr(turboquant_metadata, "turboquant_aic_capacity", lambda device, namespace: 32)
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "decode")
+    monkeypatch.setattr(turboquant_metadata, "_is_op_registered", lambda namespace, name: True)
     spec = types.SimpleNamespace(block_size=allocator_block_size, num_kv_heads=4, head_size=HEAD_SIZE)
     config = types.SimpleNamespace(
         scheduler_config=types.SimpleNamespace(max_num_seqs=1),
@@ -528,7 +537,7 @@ def test_the_tiling_fill_is_one_call_for_every_layer(monkeypatch: pytest.MonkeyP
 
     assert len(entry.calls) == 1
     args = entry.args
-    assert len(args) == 9
+    assert len(args) == 11
     assert args[0].data_ptr() == host.data_ptr()
     assert args[0].numel() == 4, "the host view is the step's extent"
     assert args[1] is builder._tiling
@@ -538,8 +547,10 @@ def test_the_tiling_fill_is_one_call_for_every_layer(monkeypatch: pytest.MonkeyP
         HEAD_SIZE,
         BLOCK_SIZE,
         MAX_BLOCKS,
-        TURBOQUANT_DECODE_SPLITS,
+        builder._decode_plans[4].num_splits,
         NUM_HEADS // NUM_KV_HEADS,
+        TURBOQUANT_FUSED_CONTEXT_LIMIT,
+        32,
     )
 
 
@@ -597,6 +608,7 @@ def test_the_builder_publishes_every_field_the_launch_reads() -> None:
         "turboquant_workspace",
         "turboquant_query_rot",
         "turboquant_num_tokens",
+        "turboquant_decode_plan",
         "turboquant_slot_mapping",
         "turboquant_ingestion_slot_mapping",
         "turboquant_strip_plan",
@@ -656,6 +668,7 @@ def test_c1_the_launch_extent_is_the_one_the_host_filled(
     impl = _impl(adapter, emulator, _layer(emulator))
     metadata = _metadata(5)
     metadata.turboquant_num_tokens = 2
+    metadata.turboquant_decode_plan = _metadata(2).turboquant_decode_plan
 
     impl._forward_decode(
         torch.zeros(5, NUM_HEADS, HEAD_SIZE, dtype=torch.bfloat16),
@@ -1632,7 +1645,7 @@ def test_c5_the_staging_ring_has_a_device_slot_per_host_slot() -> None:
 @pytest.mark.parametrize(
     "stages", ["none", "decode", "scatter", "decode,scatter", "reshape_and_cache,scatter,decode", "all"]
 )
-@pytest.mark.parametrize("missing", [None, "scatter", "decode", "tiling"])
+@pytest.mark.parametrize("missing", [None, "scatter", "decode", "tiling", "capacity"])
 def test_full_decode_capture_requires_enabled_and_registered_kernels(monkeypatch, stages, missing):
     from vllm.v1.attention.backend import AttentionCGSupport
 
@@ -1643,6 +1656,7 @@ def test_full_decode_capture_requires_enabled_and_registered_kernels(monkeypatch
         "scatter": tq.TURBOQUANT_OP_RESHAPE_SCATTER,
         "decode": tq.TURBOQUANT_OP_FUSED_DECODE,
         "tiling": tq.TURBOQUANT_OP_BUILD_DECODE_TILING,
+        "capacity": TURBOQUANT_OP_AIC_CAPACITY,
     }
     monkeypatch.setenv(tq.TURBOQUANT_STAGES_ENV, stages)
     monkeypatch.setenv(tq.TURBOQUANT_NAMESPACE_ENV, "capture_test_ops")

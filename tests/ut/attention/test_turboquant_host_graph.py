@@ -24,6 +24,7 @@ from vllm_ascend.attention.turboquant_config import (
 )
 from vllm_ascend.attention.turboquant_config import (
     TURBOQUANT_NAMESPACE_ENV,
+    TURBOQUANT_OP_AIC_CAPACITY,
     TURBOQUANT_OP_BUILD_DECODE_TILING,
     TURBOQUANT_OP_FUSED_DECODE,
     TURBOQUANT_OP_RESHAPE_AND_CACHE,
@@ -95,6 +96,8 @@ def kernels(monkeypatch):
 
     lib = torch.library.Library(namespace, "FRAGMENT")
     for name, schema in schemas.items():
+        if name == TURBOQUANT_OP_AIC_CAPACITY:
+            continue
         lib.define(schema)
         lib.impl(name, run(name), "CPU")
         lib.impl(name, lambda *args: None, "Meta")

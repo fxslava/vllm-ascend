@@ -42,14 +42,14 @@ def test_launch_repoisons_scratch_and_shares_builder_threshold(monkeypatch, thre
     calls = []
 
     def build_tiling(contexts, tiling, *geometry):
-        calls.append(geometry[-1])
+        calls.append(geometry[-2])
         tiling[0], tiling[10] = 1, 1
 
     monkeypatch.setattr(
         torch, "ops", SimpleNamespace(turboquant_ops=SimpleNamespace(npu_turboquant_build_decode_tiling=build_tiling))
     )
     contexts = (136, 383)
-    buffers = live._build_decode_tiling(contexts, 128, 4, 3, threshold)
+    buffers = live._build_decode_tiling(contexts, 128, 4, 3, threshold, aic_core_count=32)
     query = torch.ones(len(contexts), live.NUM_HEADS, live.HEAD_SIZE, dtype=torch.bfloat16)
 
     def decode(**kwargs):
@@ -92,12 +92,14 @@ def test_live_tiling_and_adapter_launch_use_the_same_split_geometry(monkeypatch,
         num_splits,
         heads_per_task,
         fused_context_limit,
+        aic_core_count,
     ):
         assert context_lens.tolist() == list(contexts)
         assert num_splits == splits
         assert (num_heads, num_kv_heads, head_size) == (live.NUM_HEADS, live.NUM_KV_HEADS, live.HEAD_SIZE)
         assert (block_size, max_blocks, heads_per_task) == (128, 1, live.GROUP_HEADS)
         assert fused_context_limit == live.FUSED_CONTEXT_LIMIT
+        assert aic_core_count == 32
         assert tiling.numel() == expected_words
         tiling[0], tiling[10] = 1, 1
         calls.append("build")
@@ -116,7 +118,7 @@ def test_live_tiling_and_adapter_launch_use_the_same_split_geometry(monkeypatch,
 
     register_ops(monkeypatch, **{live.BUILD_TILING_OP: build_tiling, live.FUSED_DECODE_OP: fused_decode})
     live._require_ops(live.BUILD_TILING_OP, live.FUSED_DECODE_OP)
-    buffers = live._build_decode_tiling(contexts, 128, 1, splits)
+    buffers = live._build_decode_tiling(contexts, 128, 1, splits, aic_core_count=32)
     adapter = live._adapter(backend.TurboQuantKernelStage.DECODE)
     emulator = backend.TurboQuantEmulator(head_size=live.HEAD_SIZE, device=live.DEVICE)
     cache = live._caches(128, num_blocks=1)

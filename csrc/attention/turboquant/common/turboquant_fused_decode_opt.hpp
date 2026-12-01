@@ -8,7 +8,10 @@
 
 namespace ascend_micro::fused_decode_opt {
 constexpr std::uint32_t kHeadSize = 256;
+constexpr std::uint32_t kMaxKvHeads = 8;
+constexpr std::uint32_t kMaxSplits = ascend_micro::fused_decode::kDecodeMaxSplits;
 constexpr std::uint32_t kTileRows = vllm_ascend::turboquant::kCubeTileRows;
+constexpr std::uint32_t kMaxScaleTileBytes = kTileRows * kMaxKvHeads * 2 * sizeof(float);
 constexpr std::uint32_t kSlots = vllm_ascend::turboquant::kCubePipelineSlots;
 constexpr std::uint32_t kWindows = vllm_ascend::turboquant::kCubeScoreWindows;
 constexpr std::uint32_t kTaskJoinFlag = 10;
@@ -20,7 +23,7 @@ static_assert(kTaskJoinFlag < vllm_ascend::turboquant::kOptFlagReservedFirst);
 
 constexpr std::uint32_t kUbSizes[] = {
     2048, 2048, 8192, 8192, 32, 8192, 32, 8192, 32,
-    2048, 32, 2048, 32, 2048, 32, 16384, 8192, 8192, 8192,
+    4096, 32, 4096, 32, 2048, 32, 16384, 8192, 8192, 8192,
     2048, 512, 3072, 2048, 512, 1024, 4096, 512,
     (256 * 32 + 3 * 256 + 64 + 8 + 8 * 256) * 4};
 constexpr std::uint32_t ub_end()
@@ -49,7 +52,7 @@ constexpr std::uint32_t kReducerUbBytes = (2 * 256 + 16) * 4 + 5 * 8 * 4 +
 static_assert(kUbEnd + kBasisUbBytes + kReducerUbBytes + 256 <= 192 * 1024,
     "reserve a final full-register read pad even with raw basis and reduction");
 
-static_assert(kUbEnd == 142336 && kBasisUbBytes == 46432 && kReducerUbBytes == 3360,
+static_assert(kUbEnd == 146432 && kBasisUbBytes == 46432 && kReducerUbBytes == 3360,
     "turboquant_gemm_reduce.hpp restates these; update kOperatorUbEndBytes, "
     "kOperatorBasisUbBytes and kVectorReducerUbBytes there to match");
 static_assert(16 * 256 + 16 * 64 + 2 * kSlots * 64 * 256 <= 512 * 1024);
@@ -60,9 +63,9 @@ constexpr bool valid_launch(std::uint32_t grid, std::uint32_t tokens,
     std::uint32_t heads_per_task, std::uint32_t tasks_per_block,
     std::uint32_t reduce_tasks_per_block)
 {
-    if (!grid || grid > 32 || !tokens || !kv_heads || kv_heads > 4 || !heads ||
+    if (!grid || !tokens || !kv_heads || kv_heads > kMaxKvHeads || !heads ||
         heads % kv_heads || dim != kHeadSize || !block_size || block_size % kTileRows ||
-        !max_blocks || !splits || splits > 8 || !heads_per_task || heads_per_task > 16 ||
+        !max_blocks || !splits || splits > kMaxSplits || !heads_per_task || heads_per_task > 16 ||
         !tasks_per_block || !reduce_tasks_per_block) return false;
 
     if (block_size & (block_size - 1)) return false;
@@ -94,6 +97,7 @@ struct Launch {
     std::uint32_t num_blocks = 0;
 
     std::uint32_t probe_page = UINT32_MAX, probe_tile = 0;
+    std::uint32_t aic_core_count = 0;
 };
 
 inline vllm_ascend::AscendType ascend_type_of([[maybe_unused]] std::uint32_t element_type)

@@ -15,6 +15,7 @@
 
 #include "../common/e8_component.hpp"
 #include "../common/e8_decode.hpp"
+#include "../common/turboquant_capacity.h"
 #include "../common/turboquant_launch.h"
 #include "../common/turboquant_tiling.h"
 
@@ -22,9 +23,8 @@ namespace vllm_ascend::turboquant_bindings {
 namespace {
 namespace tiling = ::ascend_micro::fused_decode;
 
-constexpr std::int64_t kDecodeMaxKvHeads = 4;
-constexpr std::int64_t kDecodeMaxGrid = 32;
-constexpr std::int64_t kDecodeMaxSplits = 8;
+constexpr std::int64_t kDecodeMaxKvHeads = 8;
+constexpr std::int64_t kDecodeMaxSplits = 64;
 constexpr std::int64_t kDecodeMaxHeadsPerTask = 16;
 
 constexpr std::int64_t kCodecEarlyStages = 3;
@@ -35,6 +35,13 @@ inline ::ascend_micro::fused_decode::DecodeTilingRequest decode_request(
     const std::int64_t num_tokens, const std::int64_t num_heads, const std::int64_t num_kv_heads,
     const std::int64_t head_size, const std::int64_t block_size, const std::int64_t max_blocks,
     const std::int64_t num_splits, const std::int64_t heads_per_task) {
+    TORCH_CHECK(num_tokens >= 0 && num_tokens <= UINT32_MAX && num_heads > 0 &&
+                    num_heads <= UINT32_MAX && num_kv_heads > 0 && num_kv_heads <= kDecodeMaxKvHeads &&
+                    head_size > 0 && head_size <= UINT32_MAX && block_size > 0 &&
+                    block_size <= UINT32_MAX && max_blocks > 0 && max_blocks <= UINT32_MAX &&
+                    num_splits > 0 && num_splits <= kDecodeMaxSplits && heads_per_task > 0 &&
+                    heads_per_task <= kDecodeMaxHeadsPerTask,
+                "native decode geometry exceeds the supported descriptor ranges");
     ::ascend_micro::fused_decode::DecodeTilingRequest r;
     r.tokens = static_cast<std::uint32_t>(num_tokens);
     r.num_heads = static_cast<std::uint32_t>(num_heads);
@@ -46,6 +53,20 @@ inline ::ascend_micro::fused_decode::DecodeTilingRequest decode_request(
     r.heads_per_task = static_cast<std::uint32_t>(heads_per_task);
     r.fused_context_limit = ::vllm_ascend::turboquant::kFusedContextLimit;
     return r;
+}
+
+inline std::uint32_t decode_capacity(const at::Tensor& destination, std::int64_t requested,
+                                      const char* op) {
+    TORCH_CHECK(requested >= 0 && requested <= UINT32_MAX, op,
+                ": aic_core_count must fit a positive uint32 capacity");
+    if (destination.device().is_cpu()) {
+        TORCH_CHECK(requested > 0, op, ": CPU tiling requires an explicit aic_core_count");
+        return static_cast<std::uint32_t>(requested);
+    }
+    const auto available = npu_turboquant_aic_capacity(destination.get_device());
+    TORCH_CHECK(requested == 0 || requested == available, op,
+                ": aic_core_count differs from the device capacity: ", requested, " versus ", available);
+    return static_cast<std::uint32_t>(available);
 }
 
 enum class CachedConstant : int {
@@ -69,6 +90,21 @@ inline at::Tensor cached_constant(const CachedConstant which, const std::int64_t
     cache[key] = built;
     return built;
 }
+}
+
+std::int64_t npu_turboquant_aic_capacity(std::int64_t device_index) {
+    TORCH_CHECK(device_index >= 0 && device_index <= INT8_MAX,
+                "npu_turboquant_aic_capacity: invalid device index ", device_index);
+    static std::mutex guard;
+    static std::map<std::int64_t, std::int64_t> capacities;
+    const std::lock_guard<std::mutex> held(guard);
+    const auto found = capacities.find(device_index);
+    if (found != capacities.end()) return found->second;
+    const auto device = static_cast<std::uint32_t>(device_index);
+    const auto stream = c10_npu::getCurrentNPUStream(static_cast<c10::DeviceIndex>(device_index)).stream();
+    const auto available = tiling::decode_hardware_capacity(device, stream);
+    capacities.emplace(device_index, available);
+    return available;
 }
 
 void npu_turboquant_fused_decode(at::Tensor& query, at::Tensor& pi_signs, at::Tensor& rot_tables,
@@ -183,9 +219,9 @@ void npu_turboquant_fused_decode(at::Tensor& query, at::Tensor& pi_signs, at::Te
     const tiling::DecodeTilingRequest request =
         decode_request(num_tokens, num_heads, num_kv_heads, head_size, block_size, max_blocks_per_seq,
                        num_splits, heads_per_task);
-    const tiling::DecodeLaunchSplit split =
-        tiling::decode_launch_split(request, static_cast<std::uint32_t>(kDecodeMaxGrid));
-    TORCH_CHECK(split.tasks > 0, op, ": nothing to decode");
+    const auto plan = tiling::decode_explicit_capacity_plan(request, decode_capacity(query, 0, op));
+    TORCH_CHECK(plan.valid && plan.launch.tasks > 0, op, ": invalid hardware-aware decode plan");
+    const auto& split = plan.launch;
     const std::int64_t grid = split.grid;
     const std::int64_t tasks_per_block = split.tasks_per_block;
     const std::int64_t reduce_tasks_per_block = split.reduce_tasks_per_block;
@@ -280,7 +316,7 @@ void npu_turboquant_fused_decode(at::Tensor& query, at::Tensor& pi_signs, at::Te
                 query.scalar_type(), "; there is no fp16 kernel instance to dispatch to");
     const AscendType element_type = AscendType::BF16;
 
-    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    aclrtStream stream = c10_npu::getCurrentNPUStream(query.get_device()).stream();
     turboquant_mm_fused_decode_opt_raw_query_impl(
         static_cast<std::int32_t>(layout::TurboQuantMode::KV4_FP8), element_type, stream,
         static_cast<std::uint32_t>(grid), query.data_ptr(), pi_signs.data_ptr(), basis_pool.data_ptr(),
@@ -302,7 +338,7 @@ void npu_turboquant_fused_decode(at::Tensor& query, at::Tensor& pi_signs, at::Te
 void npu_turboquant_build_decode_tiling(at::Tensor& context_lens, at::Tensor& tiling, int64_t num_heads,
                                         int64_t num_kv_heads, int64_t head_size, int64_t block_size,
                                         int64_t max_blocks, int64_t num_splits, int64_t heads_per_task,
-                                        int64_t fused_context_limit) {
+                                        int64_t fused_context_limit, int64_t aic_core_count) {
     constexpr const char* op = "npu_turboquant_build_decode_tiling";
     TORCH_CHECK(fused_context_limit >= 0 && fused_context_limit <= INT32_MAX, op,
                 ": fused_context_limit must be in [0, INT32_MAX], got ", fused_context_limit);
@@ -341,12 +377,10 @@ void npu_turboquant_build_decode_tiling(at::Tensor& context_lens, at::Tensor& ti
     tiling::DecodeTilingRequest request = decode_request(num_tokens, num_heads, num_kv_heads, head_size,
                                                          block_size, max_blocks, num_splits, heads_per_task);
     request.fused_context_limit = static_cast<std::uint32_t>(fused_context_limit);
-    const tiling::DecodeLaunchSplit split =
-        tiling::decode_launch_split(request, static_cast<std::uint32_t>(kDecodeMaxGrid));
-    TORCH_CHECK(split.tasks > 0, op, ": nothing to describe");
-    request.grid = split.grid;
-    request.tasks_per_block = split.tasks_per_block;
-    request.reduce_tasks_per_block = split.reduce_tasks_per_block;
+    const auto plan = tiling::decode_explicit_capacity_plan(
+        request, decode_capacity(tiling, aic_core_count, op));
+    TORCH_CHECK(plan.valid && plan.launch.tasks > 0, op, ": invalid hardware-aware tiling plan");
+    request = plan.request;
 
     const std::int64_t words =
         static_cast<std::int64_t>(tiling::decode_tiling_words(request.tokens, request.splits, request.grid));
@@ -377,7 +411,7 @@ void npu_turboquant_fused_decode_meta(at::Tensor&, at::Tensor&, at::Tensor&, at:
                                       double, int64_t, int64_t) {}
 
 void npu_turboquant_build_decode_tiling_meta(at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t,
-                                             int64_t, int64_t, int64_t, int64_t) {}
+                                             int64_t, int64_t, int64_t, int64_t, int64_t) {}
 }
 }
 

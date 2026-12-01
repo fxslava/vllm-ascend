@@ -3,6 +3,9 @@
 #include <torch/library.h>
 
 TORCH_LIBRARY_FRAGMENT(turboquant_ops, ops) {
+    ops.def("npu_turboquant_aic_capacity(int device_index) -> int");
+    ops.impl("npu_turboquant_aic_capacity",
+             &vllm_ascend::turboquant_bindings::npu_turboquant_aic_capacity);
     ops.def(
         "npu_turboquant_reshape_and_cache_a8(Tensor key, Tensor value, Tensor! key_cache, "
         "Tensor! value_cache, Tensor! scale_cache, Tensor slot_mapping, Tensor pi_signs, "
@@ -36,7 +39,7 @@ TORCH_LIBRARY_FRAGMENT(turboquant_ops, ops) {
     ops.def(
         "npu_turboquant_build_decode_tiling(Tensor context_lens, Tensor! tiling, int num_heads, "
         "int num_kv_heads, int head_size, int block_size, int max_blocks, int num_splits, "
-        "int heads_per_task, int fused_context_limit=4096) -> ()");
+        "int heads_per_task, int fused_context_limit=4096, int aic_core_count=0) -> ()");
     ops.impl("npu_turboquant_build_decode_tiling", c10::kPrivateUse1,
              &vllm_ascend::turboquant_bindings::npu_turboquant_build_decode_tiling);
     ops.impl("npu_turboquant_build_decode_tiling", c10::kCPU,

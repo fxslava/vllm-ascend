@@ -2,18 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared TurboQuant test setup; numerical and layout oracles stay in the tests."""
 
+from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import torch
 
+from vllm_ascend.attention import turboquant_metadata
 from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
 from vllm_ascend.attention.turboquant_config import (
     TURBOQUANT_DECODE_MAX_SPLITS,
     TURBOQUANT_DECODE_SPLITS,
     TURBOQUANT_DEFAULT_NAMESPACE,
     TURBOQUANT_NZ_TILE_ROWS,
+    TURBOQUANT_OP_FUSED_DECODE,
     TurboQuantKernelStage,
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
@@ -114,6 +118,7 @@ def make_metadata_builder(
     max_blocks: int,
     *,
     device="cpu",
+    aic_capacity: int | None = None,
 ) -> AscendTurboQuantMetadataBuilder:
     """Run the real buffer allocation, replacing only engine-specific base setup."""
     config = SimpleNamespace(
@@ -126,7 +131,38 @@ def make_metadata_builder(
     def init_base(builder, *args, **kwargs):
         builder.max_num_blocks_per_req = max_blocks
 
-    with patch.object(AscendAttentionMetadataBuilder, "__init__", init_base):
+    if aic_capacity is None and torch.device(device).type == "cpu":
+        aic_capacity = 32
+    capacity_context = (
+        patch("vllm_ascend.attention.turboquant_metadata.turboquant_aic_capacity", return_value=aic_capacity)
+        if aic_capacity is not None
+        else nullcontext()
+    )
+    with (
+        ExitStack() as stack,
+        patch.object(AscendAttentionMetadataBuilder, "__init__", init_base),
+        capacity_context,
+    ):
+        if aic_capacity is not None:
+            ops_config = TurboQuantOpsConfig.from_env()
+            stack.enter_context(
+                patch.object(
+                    TurboQuantOpsConfig,
+                    "from_env",
+                    return_value=replace(
+                        ops_config, kernel_stages=ops_config.kernel_stages | {TurboQuantKernelStage.DECODE}
+                    ),
+                )
+            )
+            registered = turboquant_metadata._is_op_registered
+            stack.enter_context(
+                patch.object(
+                    turboquant_metadata,
+                    "_is_op_registered",
+                    side_effect=lambda namespace, name: name == TURBOQUANT_OP_FUSED_DECODE
+                    or registered(namespace, name),
+                )
+            )
         builder = AscendTurboQuantMetadataBuilder(spec, ["attention"], config, torch.device(device))
     builder._block_size = block_size
     return builder

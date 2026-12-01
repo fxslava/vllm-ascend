@@ -923,6 +923,9 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         emulator = self.emulator
         assert emulator is not None
         batch_size = self._decode_num_tokens(attn_metadata)
+        plan = getattr(attn_metadata, "turboquant_decode_plan", None)
+        if (plan is None or plan.aic_capacity <= 0) and self.adapter.has_kernel(TURBOQUANT_OP_FUSED_DECODE):
+            raise RuntimeError("TurboQuant native decode requires a builder-prepared hardware capacity plan")
         if self.scale_cache is None:
             raise RuntimeError(
                 "the TurboQuant decode found no scale plane: nothing has been ingested into this layer yet."
@@ -944,6 +947,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             tiling=tiling,
             workspace=workspace,
             query_rot=query_rot,
+            num_splits=plan.num_splits if plan is not None else 1,
         )
         if fused_output is not None:
             return output
@@ -986,7 +990,10 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
     def _get_decode_launch_buffers(
         self, attn_metadata: AscendMetadata, batch_size: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        splits = TURBOQUANT_DECODE_SPLITS
+        plan = getattr(attn_metadata, "turboquant_decode_plan", None)
+        if plan is not None and plan.num_tokens != batch_size:
+            raise RuntimeError("TurboQuant decode plan does not match the padded launch extent")
+        splits = plan.num_splits if plan is not None else 1
         tiling = getattr(attn_metadata, "turboquant_tiling", None)
         workspace = getattr(attn_metadata, "turboquant_workspace", None)
         query_rot = getattr(attn_metadata, "turboquant_query_rot", None)

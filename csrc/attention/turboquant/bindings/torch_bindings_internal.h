@@ -16,6 +16,8 @@ constexpr std::uintptr_t kGmBurstBytes = 32;
 constexpr std::int64_t kTableGroup = 32;
 constexpr std::int64_t kTablePlanes = 2;
 
+std::int64_t npu_turboquant_aic_capacity(std::int64_t device_index);
+
 inline void check_burst_aligned(const at::Tensor& t, const char* op, const char* name) {
     const auto address = reinterpret_cast<std::uintptr_t>(t.data_ptr());
     TORCH_CHECK(address % kGmBurstBytes == 0, op, ": ", name, " base address ", address, " is not ",
@@ -54,7 +56,7 @@ void npu_turboquant_fused_decode(at::Tensor& query, at::Tensor& pi_signs, at::Te
 void npu_turboquant_build_decode_tiling(at::Tensor& context_lens, at::Tensor& tiling, int64_t num_heads,
                                         int64_t num_kv_heads, int64_t head_size, int64_t block_size,
                                         int64_t max_blocks, int64_t num_splits, int64_t heads_per_task,
-                                        int64_t fused_context_limit);
+                                        int64_t fused_context_limit, int64_t aic_core_count);
 
 namespace meta {
 void npu_turboquant_reshape_and_cache_a8_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
@@ -67,7 +69,7 @@ void npu_turboquant_fused_decode_meta(at::Tensor&, at::Tensor&, at::Tensor&, at:
                                       at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t, double,
                                       double, int64_t, int64_t);
 void npu_turboquant_build_decode_tiling_meta(at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t,
-                                             int64_t, int64_t, int64_t, int64_t);
+                                             int64_t, int64_t, int64_t, int64_t, int64_t);
 }
 }
 

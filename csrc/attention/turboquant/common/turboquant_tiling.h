@@ -9,6 +9,7 @@ namespace ascend_micro::fused_decode {
 
 constexpr std::uint32_t kDecodeTileRows = 64;
 constexpr std::uint32_t kDecodeTileRowsShift = 6;
+constexpr std::uint32_t kDecodeMaxSplits = 64;
 static_assert(kDecodeTileRows == (1u << kDecodeTileRowsShift));
 
 #if !defined(__CCE_AICORE__)
@@ -59,6 +60,26 @@ static_assert(alignof(TurboQuantDecodeTilingData) == 64, "64-byte aligned, as th
 
 constexpr std::uint32_t kDecodeSplitLive = 1u << 0;
 constexpr std::uint32_t kDecodeSplitCarriesTail = 1u << 1;
+constexpr std::uint32_t kDecodeBalancedDispatch = 1u << 2;
+
+struct DecodeWorkRange {
+    std::uint32_t begin;
+    std::uint32_t count;
+};
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+constexpr DecodeWorkRange decode_balanced_range(const std::uint32_t items,
+                                                 const std::uint32_t grid,
+                                                 const std::uint32_t block)
+{
+    if (!grid || block >= grid) return {items, 0};
+    const std::uint32_t width = items / grid;
+    const std::uint32_t remainder = items % grid;
+    return {block * width + (block < remainder ? block : remainder),
+            width + (block < remainder ? 1u : 0u)};
+}
 
 enum DecodeTilingWord : std::uint32_t {
     kTilingWordNumTiles = 0,
@@ -139,6 +160,7 @@ struct DecodeTilingRequest {
 
     std::uint32_t probe_page = UINT32_MAX;
     std::uint32_t probe_tile = 0;
+    bool balanced_dispatch = false;
 };
 
 DecodeTilingStatus build_decode_tiling(const DecodeTilingRequest &r,
@@ -154,6 +176,93 @@ struct DecodeLaunchSplit {
     std::uint32_t chunks_per_group;
     std::uint32_t tasks;
 };
+
+struct DecodeLaunchPlan {
+    DecodeTilingRequest request;
+    DecodeLaunchSplit launch{};
+    std::size_t tiling_words = 0;
+    std::size_t workspace_floats = 0;
+    std::size_t query_rot_floats = 0;
+    bool valid = false;
+};
+
+inline DecodeLaunchPlan decode_launch_plan(const DecodeTilingRequest &request,
+                                             const std::uint32_t aic_capacity,
+                                             const bool explicit_splits)
+{
+    DecodeLaunchPlan plan{};
+    plan.request = request;
+    plan.request.balanced_dispatch = true;
+    if (!aic_capacity || !request.num_heads || !request.num_kv_heads ||
+        request.num_heads % request.num_kv_heads || request.head_dim != 256 ||
+        !request.block_size || request.block_size % kDecodeTileRows ||
+        (request.block_size & (request.block_size - 1)) || !request.max_blocks ||
+        !request.heads_per_task || request.heads_per_task > 16 ||
+        (explicit_splits && !request.splits))
+        return plan;
+
+    plan.request.splits = explicit_splits ? request.splits : 1;
+    plan.request.grid = 0;
+    plan.request.tasks_per_block = 0;
+    plan.request.reduce_tasks_per_block = 0;
+    if (!request.tokens) {
+        plan.valid = true;
+        return plan;
+    }
+
+    const std::uint64_t workers = static_cast<std::uint64_t>(request.tokens) * request.num_kv_heads;
+    const std::uint64_t vectors = static_cast<std::uint64_t>(request.tokens) * request.num_heads;
+    if (workers > UINT32_MAX || vectors > UINT32_MAX) return plan;
+    const std::uint32_t splits = explicit_splits ? request.splits :
+        workers >= aic_capacity ? 1u : static_cast<std::uint32_t>(aic_capacity / workers);
+    if (splits > kDecodeMaxSplits) return plan;
+    const std::uint64_t split_workers = workers * splits;
+    const std::uint32_t grid = split_workers >= aic_capacity ? aic_capacity :
+        static_cast<std::uint32_t>(split_workers);
+    const std::uint32_t group = request.num_heads / request.num_kv_heads;
+    const std::uint32_t heads_per_task = request.heads_per_task < group ? request.heads_per_task : group;
+    const std::uint32_t chunks = group / heads_per_task + (group % heads_per_task != 0);
+    if (workers > UINT32_MAX / splits || workers * splits > UINT32_MAX / chunks)
+        return plan;
+    const auto tasks = static_cast<std::uint32_t>(workers * splits * chunks);
+    const auto task_share = tasks / grid + (tasks % grid != 0);
+    const auto vector_share = static_cast<std::uint32_t>(vectors / grid + (vectors % grid != 0));
+    if (static_cast<std::uint64_t>(grid) * task_share > UINT32_MAX ||
+        static_cast<std::uint64_t>(grid) * vector_share > UINT32_MAX)
+        return plan;
+    const std::uint64_t descriptors = static_cast<std::uint64_t>(request.tokens) * splits;
+    const std::uint64_t record_width = static_cast<std::uint64_t>(request.head_dim) + 16u;
+    if (descriptors > UINT32_MAX / kDecodeTilingWords) return plan;
+    const std::uint64_t words = descriptors * kDecodeTilingWords +
+        static_cast<std::uint64_t>(grid) * kDecodeDispatchWords;
+    if (words > UINT32_MAX || words > SIZE_MAX / sizeof(std::uint32_t) ||
+        vectors > SIZE_MAX / splits || vectors * splits > SIZE_MAX / record_width ||
+        vectors > SIZE_MAX / request.head_dim)
+        return plan;
+
+    plan.request.splits = splits;
+    plan.request.grid = grid;
+    plan.request.tasks_per_block = task_share;
+    plan.request.reduce_tasks_per_block = vector_share;
+    plan.launch = {grid, task_share, vector_share, vector_share, chunks, tasks};
+    plan.tiling_words = static_cast<std::size_t>(words);
+    plan.workspace_floats = static_cast<std::size_t>(vectors * splits * record_width);
+    plan.query_rot_floats = static_cast<std::size_t>(vectors) * request.head_dim;
+    plan.valid = true;
+    return plan;
+}
+
+inline DecodeLaunchPlan decode_capacity_plan(const DecodeTilingRequest &request,
+                                               const std::uint32_t aic_capacity)
+{
+    return decode_launch_plan(request, aic_capacity, false);
+}
+
+inline DecodeLaunchPlan decode_explicit_capacity_plan(const DecodeTilingRequest &request,
+                                                        const std::uint32_t aic_capacity)
+{
+    return decode_launch_plan(request, aic_capacity, true);
+}
 
 inline DecodeLaunchSplit decode_launch_split(const DecodeTilingRequest &r, const std::uint32_t max_grid)
 {

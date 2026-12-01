@@ -90,6 +90,7 @@ DecodeTilingStatus build_decode_tiling(const DecodeTilingRequest &r,
             d->split_k = r.splits;
             d->tiles_per_page_shift = shift;
             d->chunks_per_group = chunks_per_group;
+            d->flags = r.balanced_dispatch ? kDecodeBalancedDispatch : 0u;
             if (isolated) {
 
                 if (token || split) continue;
@@ -105,7 +106,7 @@ DecodeTilingStatus build_decode_tiling(const DecodeTilingRequest &r,
                 d->block_start_idx = r.probe_page;
                 d->blocks_in_split = 1;
                 d->tile_origin = r.probe_tile;
-                d->flags = kDecodeSplitLive | (d->tail_rows ? kDecodeSplitCarriesTail : 0u);
+                d->flags |= kDecodeSplitLive | (d->tail_rows ? kDecodeSplitCarriesTail : 0u);
                 continue;
             }
             if (fused && split) continue;
@@ -125,7 +126,7 @@ DecodeTilingStatus build_decode_tiling(const DecodeTilingRequest &r,
             d->regular_tiles = d->num_tiles - (d->tail_rows ? 1u : 0u);
             d->block_start_idx = block_start;
             d->blocks_in_split = block_end - block_start;
-            d->flags = kDecodeSplitLive | (d->tail_rows ? kDecodeSplitCarriesTail : 0u);
+            d->flags |= kDecodeSplitLive | (d->tail_rows ? kDecodeSplitCarriesTail : 0u);
         }
     }
 
@@ -134,7 +135,8 @@ DecodeTilingStatus build_decode_tiling(const DecodeTilingRequest &r,
     auto *dispatch = reinterpret_cast<TurboQuantDecodeDispatch *>(
         words + decode_dispatch_word_base(r.tokens, r.splits));
     for (std::uint32_t block = 0; block < r.grid; ++block) {
-        const std::uint32_t start = block * r.tasks_per_block;
+        const std::uint32_t start = r.balanced_dispatch ?
+            decode_balanced_range(tasks, r.grid, block).begin : block * r.tasks_per_block;
         auto &record = dispatch[block];
         std::uint32_t id = start < tasks ? start : tasks;
         record.chunk = chunks_per_group ? id % chunks_per_group : 0;

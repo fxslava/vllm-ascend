@@ -216,7 +216,7 @@ TURBOQUANT_KERNEL_BLOCK_SIZE: Final[int] = 128
 
 TURBOQUANT_KERNEL_KV_HEADS: Final[int] = 4
 
-TURBOQUANT_DECODE_MAX_KV_HEADS: Final[int] = 4
+TURBOQUANT_DECODE_MAX_KV_HEADS: Final[int] = 8
 
 TURBOQUANT_KERNEL_DTYPE: Final[torch.dtype] = torch.bfloat16
 
@@ -236,6 +236,8 @@ TURBOQUANT_OP_FUSED_DECODE: Final[str] = "npu_turboquant_fused_decode"
 
 TURBOQUANT_OP_BUILD_DECODE_TILING: Final[str] = "npu_turboquant_build_decode_tiling"
 
+TURBOQUANT_OP_AIC_CAPACITY: Final[str] = "npu_turboquant_aic_capacity"
+
 TURBOQUANT_KERNEL_OPS: Final[dict[str, TurboQuantKernelStage]] = {
     TURBOQUANT_OP_ROTATE: TurboQuantKernelStage.ROTATE,
     TURBOQUANT_OP_QUANTIZE_PACK: TurboQuantKernelStage.QUANTIZE,
@@ -246,6 +248,7 @@ TURBOQUANT_KERNEL_OPS: Final[dict[str, TurboQuantKernelStage]] = {
     TURBOQUANT_OP_FUSED_DECODE: TurboQuantKernelStage.DECODE,
 }
 
+# Compatibility default for explicit diagnostics; serving uses a capacity plan.
 TURBOQUANT_DECODE_SPLITS: Final[int] = 8
 
 TURBOQUANT_DECODE_MAX_HEADS_PER_TASK: Final[int] = 16
@@ -254,9 +257,10 @@ TURBOQUANT_DECODE_TILING_WORDS: Final[int] = 16
 
 TURBOQUANT_DECODE_DISPATCH_WORDS: Final[int] = 8
 
+# Legacy diagnostic sizing only; available runtime capacity may exceed 32.
 TURBOQUANT_DECODE_MAX_GRID: Final[int] = 32
 
-TURBOQUANT_DECODE_MAX_SPLITS: Final[int] = 8
+TURBOQUANT_DECODE_MAX_SPLITS: Final[int] = 64
 
 TURBOQUANT_PARTIAL_TAIL: Final[int] = 16
 
@@ -270,11 +274,51 @@ def turboquant_decode_heads_per_task(num_heads: int, num_kv_heads: int) -> int:
     return min(TURBOQUANT_DECODE_MAX_HEADS_PER_TASK, max(group_heads, 1))
 
 
+@dataclass(frozen=True)
+class TurboQuantDecodePlan:
+    num_tokens: int
+    aic_capacity: int
+    num_splits: int
+    grid: int
+
+
+def turboquant_decode_plan(num_tokens: int, num_kv_heads: int, aic_capacity: int) -> TurboQuantDecodePlan:
+    """Plan one padded graph extent without reading live sequence lengths."""
+    if num_tokens < 0 or num_kv_heads <= 0 or aic_capacity <= 0:
+        raise ValueError("TurboQuant decode needs nonnegative tokens and positive KV heads/AIC capacity")
+    if num_tokens == 0:
+        return TurboQuantDecodePlan(0, aic_capacity, 1, 0)
+    work = num_tokens * num_kv_heads
+    splits = max(1, aic_capacity // work)
+    if splits > TURBOQUANT_DECODE_MAX_SPLITS:
+        raise ValueError(
+            f"TurboQuant capacity plan requires {splits} splits, exceeding native limit {TURBOQUANT_DECODE_MAX_SPLITS}"
+        )
+    return TurboQuantDecodePlan(num_tokens, aic_capacity, splits, min(aic_capacity, work * splits))
+
+
+def turboquant_decode_buffer_bounds(
+    max_num_tokens: int, num_heads: int, num_kv_heads: int, head_size: int, aic_capacity: int
+) -> tuple[int, int, int]:
+    """Cover every padded width, including small widths with more splits."""
+    if max_num_tokens <= 0:
+        raise ValueError("TurboQuant decode buffers need a positive maximum padded width")
+    plans = (turboquant_decode_plan(tokens, num_kv_heads, aic_capacity) for tokens in range(1, max_num_tokens + 1))
+    words = workspace = 0
+    for plan in plans:
+        words = max(words, turboquant_decode_tiling_words(plan.num_tokens, plan.num_splits, plan.grid))
+        workspace = max(
+            workspace, turboquant_decode_workspace_floats(plan.num_tokens, num_heads, head_size, plan.num_splits)
+        )
+    return words, workspace, turboquant_decode_query_rot_floats(max_num_tokens, num_heads, head_size)
+
+
 def turboquant_decode_tiling_words(tokens: int, num_splits: int, grid: int) -> int:
     return tokens * num_splits * TURBOQUANT_DECODE_TILING_WORDS + grid * TURBOQUANT_DECODE_DISPATCH_WORDS
 
 
 def turboquant_tiling_upper_bound_words(max_num_reqs: int, max_splits: int) -> int:
+    """Legacy 32-block diagnostic bound; serving uses capacity-aware bounds."""
     return turboquant_decode_tiling_words(max_num_reqs, max_splits, TURBOQUANT_DECODE_MAX_GRID)
 
 

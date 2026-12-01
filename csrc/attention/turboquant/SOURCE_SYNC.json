@@ -71,7 +71,7 @@
       }
     },
     "common/turboquant_fused_decode_opt.hpp": {
-      "sha256": "3e168758eca35140ecfce89b9b3da65f8b21d5d03eb9b76e991517dc04d61a3d",
+      "sha256": "291aca643faf2d3d589cd6d7a4e3cd65ae10687a6631fcedab2942560f2c761b",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/include/turboquant_fused_decode_opt.hpp",
         "sha256": "23f3625d44b9625f5c6942e271044c6ac662e574b2e0e50c830ddfd864347c62"
@@ -82,7 +82,7 @@
       }
     },
     "common/turboquant_gemm_reduce.hpp": {
-      "sha256": "f917ff34f677ee813e28d8965a101c6e2a1c1934e42380ce249dae8cde7110c9",
+      "sha256": "147d7170d6ff1d7d20d66ba7037484e7ce5c7e67c8406c625e11a4bec191ce12",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/include/turboquant_gemm_reduce.hpp",
         "sha256": "59a2a225e7761cf368ea83a0e015c7c38b37a08eb8ff08f897c4ae9c2575153b"
@@ -137,7 +137,7 @@
       }
     },
     "common/turboquant_tiling.cpp": {
-      "sha256": "88124df0b584dd8f2bba65744bbc1b5c4fe2f96907d821afeb13fb871df762c3",
+      "sha256": "7b9562c32aeeb9edef9c8eabda58cd03408e699b3b152852ac03f218e144d68d",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_host/turboquant_tiling.cpp",
         "sha256": "940e7121479d19499854b813375e8638e30ba678520b9452b917d701cf12e2f4"
@@ -148,7 +148,7 @@
       }
     },
     "common/turboquant_tiling.h": {
-      "sha256": "219974586deb078fc4101784580986a32c101493b52f46d9c7657ed30352d201",
+      "sha256": "e52b01930290b24bdd8f68d1aada5fc27be5c8c9b20cd2468695b18d5b27a573",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_host/turboquant_tiling.h",
         "sha256": "7401c5ef50fbbde0c9518274229cf932ac705786a53849195e67769d745af957"
@@ -291,7 +291,7 @@
       }
     },
     "decode/native/turboquant_fused_decode.cpp": {
-      "sha256": "21fd9d4e77d35e0771d9ea8cf147cb440a1212c57e971ce33c9ebb7f3fe2a26e",
+      "sha256": "d4b4b36c18b5b23f08cd9a0f325b0a9cd132880a8ce54dc18d647458dd614a44",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_kernel/turboquant_fused_decode.cpp",
         "sha256": "7ba242608ba757924cd88cf4afa3ebcb154a6b220819d6a363ce6385a96988ee"
@@ -324,7 +324,7 @@
       }
     },
     "decode/native/vector/turboquant_vector_service.h": {
-      "sha256": "1dc455966e81fddf27462e8ad8144de1d9e607cb466255f7c927646b74b3606e",
+      "sha256": "87d59629d535468de57a0fde307132fa979ef9aa82eae047e393f81e727efbc3",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_kernel/vector/turboquant_vector_service.h",
         "sha256": "c50dddcfe30380cd040f67f209170673d00fa9f824b4c23aa5515ff8ea1eabae"
@@ -389,6 +389,9 @@
     "decode/e8/reader_layout.aka": {
       "sha256": "d470c1b6d8c0be5de95a00d4f81d887c901cc911f04524d3c18ef973c91fd6d3",
       "origin": "Exact layout and reuse annotations from both baseline E8 reader sources"
+    },
+    "common/turboquant_capacity.h": {
+      "sha256": "45a4c5333e634340b8e8b8d802993fc6a28ff0d2b353057ba0d3cbea4f3283cf"
     }
   },
   "plugin_only": {
@@ -399,13 +402,13 @@
       "sha256": "4cbaf8b25499dc251389c5c515e796e9a904cc86f24d8b837b8846e0c9d0d16a"
     },
     "bindings/torch_bindings.cpp": {
-      "sha256": "437f89c4481a7236b6e515385b9775690453b668e0dc8e352b234ef8aa4fcb80"
+      "sha256": "f47df63c2008ff9237581b2bea6e20956e30f24acb6c09563e3a10c5524fd976"
     },
     "bindings/torch_bindings_internal.h": {
-      "sha256": "c5bea11220519d9ae1106ae65cd31426cb746f570cd9bbf1df672b183c79098d"
+      "sha256": "0a77890943e5938b1f25e3978a7fe95d17be44bc0b76988fe9a612fad90ff82c"
     },
     "bindings/torch_decode.cpp": {
-      "sha256": "8c16112b434a1f702c218a25f15e463c196e89add29dd8f1a1ff343ba7ed1e77"
+      "sha256": "b20cfdea47af00c4c418c3cc78fae8bf1bd9ec9561e430cb2cc9bdd8dd70fdee"
     },
     "bindings/torch_ingress.cpp": {
       "sha256": "12643a46f4b0f9ed678c1cf7021dfffa6f7d7ad58c898f408a3f938920d2b565"

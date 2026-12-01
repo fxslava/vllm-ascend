@@ -1456,16 +1456,16 @@ def test_both_writers_need_exactly_four_kv_heads(stage: TurboQuantKernelStage, n
         _check(_geometry(stage, num_kv_heads=num_kv_heads))
 
 
-@pytest.mark.parametrize("num_kv_heads", [1, 2, 3, 4])
+@pytest.mark.parametrize("num_kv_heads", [1, 2, 3, 4, 8])
 def test_the_decode_tolerates_fewer_kv_heads_than_the_writers_need(num_kv_heads: int) -> None:
     """``valid_launch`` refuses more than four, not fewer."""
     _check(_geometry(TurboQuantKernelStage.DECODE, num_kv_heads=num_kv_heads))
 
 
-@pytest.mark.parametrize("num_kv_heads", [5, 8, 16])
+@pytest.mark.parametrize("num_kv_heads", [0, 9, 16])
 def test_the_decode_refuses_the_kv_head_count_a_gqa_model_brings(num_kv_heads: int) -> None:
     """The constraint a deployed model is most likely to hit: 8 KV heads is common."""
-    with pytest.raises(ValueError, match=r"num_kv_heads outside 1\.\.4"):
+    with pytest.raises(ValueError, match=r"num_kv_heads outside 1\.\.8"):
         _check(_geometry(TurboQuantKernelStage.DECODE, num_kv_heads=num_kv_heads))
 
 
