@@ -11,10 +11,12 @@ devices can supply a ProfilerBackend without changing the inference wrapper.
 from __future__ import annotations
 
 import importlib
+import time
 from collections.abc import Callable
 from enum import Enum
+from functools import wraps
 from types import TracebackType
-from typing import Any, Final, Protocol, TypeVar
+from typing import Any, Final, ParamSpec, Protocol, TypeVar
 
 import torch
 from vllm.logger import logger
@@ -28,6 +30,40 @@ TURBOQUANT_PROFILE_NOTICE: Final[str] = (
 )
 
 _Result = TypeVar("_Result")
+_Parameters = ParamSpec("_Parameters")
+
+
+def trace_turboquant_phase(forward: Callable[_Parameters, _Result]) -> Callable[_Parameters, _Result]:
+    """Opt-in host timing and profiler ranges using the existing dispatch trace flag.
+
+    These durations measure submission and any implicit host waits, not device
+    completion. Never synchronize here: CPU/NPU timelines must distinguish
+    queued work from the call that eventually waits for it. No tensor contents
+    are read, and graph capture runs bypass the instrumentation.
+    """
+
+    @wraps(forward)
+    def traced(*args: _Parameters.args, **kwargs: _Parameters.kwargs) -> _Result:
+        if not envs.VLLM_ASCEND_TURBOQUANT_TRACE:
+            return forward(*args, **kwargs)
+        capture_query = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+        try:
+            capturing = capture_query is not None and capture_query()
+        except RuntimeError:
+            # A failed diagnostic stream query must not replace inference.
+            return forward(*args, **kwargs)
+        if capturing:
+            return forward(*args, **kwargs)
+        phase = forward.__qualname__
+        logger.info("TurboQuant phase begin: %s", phase)
+        started = time.perf_counter()
+        try:
+            with torch.profiler.record_function(f"turboquant::{phase}"):
+                return forward(*args, **kwargs)
+        finally:
+            logger.info("TurboQuant phase end: %s host_ms=%.3f", phase, (time.perf_counter() - started) * 1000)
+
+    return traced
 
 
 def turboquant_profile_enabled() -> bool:

@@ -23,7 +23,64 @@ from vllm_ascend.attention.turboquant_telemetry import (
     NpuProfilerBackend,
     TorchProfilerBackend,
     create_profiler_backend,
+    trace_turboquant_phase,
 )
+
+
+def test_phase_timing_disabled_does_not_inspect_device_or_clock(monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_TRACE", "0")
+    clock = Mock(side_effect=AssertionError("disabled timing inspected the clock"))
+    npu = Mock(side_effect=AssertionError("disabled timing inspected the device"))
+    monkeypatch.setattr(telemetry_module.time, "perf_counter", clock)
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    assert trace_turboquant_phase(lambda: "output")() == "output"
+    clock.assert_not_called()
+    assert not npu.mock_calls
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_phase_timing_records_host_span_and_preserves_errors(monkeypatch, fails):
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_TRACE", "1")
+    monkeypatch.setattr(telemetry_module.time, "perf_counter", Mock(side_effect=[1.0, 1.25]))
+    npu = Mock()
+    npu.is_current_stream_capturing.return_value = False
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    logger = Mock()
+    monkeypatch.setattr(telemetry_module, "logger", logger)
+
+    @trace_turboquant_phase
+    def phase():
+        if fails:
+            raise ValueError("inference error")
+        return "output"
+
+    if fails:
+        with pytest.raises(ValueError, match="inference error"):
+            phase()
+    else:
+        assert phase() == "output"
+    assert logger.info.call_count == 2
+    assert logger.info.call_args.args[-1] == 250.0
+    assert npu.mock_calls == [(("is_current_stream_capturing", (), {}))]
+
+
+def test_phase_timing_skips_capture(monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_TRACE", "1")
+    npu = Mock()
+    npu.is_current_stream_capturing.return_value = True
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    clock = Mock()
+    monkeypatch.setattr(telemetry_module.time, "perf_counter", clock)
+    assert trace_turboquant_phase(lambda: "output")() == "output"
+    clock.assert_not_called()
+
+
+def test_phase_timing_stream_query_failure_preserves_inference(monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_TRACE", "1")
+    npu = Mock()
+    npu.is_current_stream_capturing.side_effect = RuntimeError("device unavailable")
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    assert trace_turboquant_phase(lambda: "output")() == "output"
 
 
 @pytest.mark.parametrize(

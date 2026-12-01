@@ -65,6 +65,19 @@ DEVICE = _npu_device()
 requires_npu = pytest.mark.skipif(DEVICE is None, reason="requires an Ascend NPU")
 
 
+@requires_npu
+@pytest.mark.parametrize("fold", ["key", "value"])
+def test_lm4_batched_prefill_matches_rowwise_device_encoding(fold):
+    emulator = _backend().TurboQuantEmulator(HEAD_SIZE, DEVICE)
+    # Cross the bounded reference encoder's row chunk and include a zero row.
+    panel = torch.randn(259, HEAD_SIZE, device=DEVICE)
+    panel[0].zero_()
+    batched_codes, batched_scales = emulator.quantize_lloyd_max(panel, fold)
+    codes, scales = zip(*(emulator.quantize_lloyd_max(row.unsqueeze(0), fold) for row in panel))
+    assert torch.equal(batched_codes, torch.cat(codes))
+    assert torch.equal(batched_scales, torch.cat(scales))
+
+
 def _backend():
     # Lazy imports keep standalone CPU collection independent of vLLM.
     from vllm_ascend.attention import turboquant_v1

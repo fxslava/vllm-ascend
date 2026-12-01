@@ -190,6 +190,53 @@ def test_lloyd_max_refuses_invalid_reduction_widths(width):
         TurboQuantEmulator._lloyd_max_sumsq(torch.ones(width), "key")
 
 
+@pytest.mark.parametrize("fold", ["key", "butterfly", "value"])
+@pytest.mark.parametrize("head_size", [32, 256, 512])
+def test_lloyd_max_batched_prefill_is_bit_identical_to_row_encoding(fold, head_size):
+    """Chunk boundaries, strided input, zeros and dynamic range keep writer bytes."""
+    rows = turboquant_codec.TURBOQUANT_LM_ROWS_PER_CHUNK + 3
+    emulator = TurboQuantEmulator(head_size=head_size, device=CPU)
+    panel = torch.randn(2, rows, head_size, generator=torch.Generator().manual_seed(29))
+    panel *= torch.logspace(-3, 3, head_size)
+    panel[:, 0] = 0
+    panel = panel.transpose(0, 1)
+    codes, scales = emulator.quantize_lloyd_max(panel, fold)
+    thresholds = torch.tensor(turboquant_codec.TURBOQUANT_LM_THRESHOLDS)
+    expected_codes, expected_scales = [], []
+    for row in panel.reshape(-1, head_size):
+        # The previous row-at-a-time encoder, using the scalar reduction
+        # separately checked against a Python FP32 oracle above.
+        rms = torch.sqrt(emulator._lloyd_max_sumsq(row, fold) + turboquant_codec.TURBOQUANT_LM_EPS)
+        rms = rms * emulator.inv_sqrt_len
+        margins = thresholds.unsqueeze(0) + (row * (-1.0 / rms)).unsqueeze(-1)
+        expected_codes.append(((margins < 0).sum(-1).to(torch.int32) - 8).to(torch.int8))
+        expected_scales.append(rms * emulator.inv_sqrt_len)
+    assert torch.equal(codes, torch.stack(expected_codes).reshape_as(codes))
+    assert torch.equal(scales, torch.stack(expected_scales).reshape_as(scales))
+
+
+def test_lloyd_max_prefill_reductions_are_batched_and_scratch_is_bounded(monkeypatch):
+    chunk_rows = turboquant_codec.TURBOQUANT_LM_ROWS_PER_CHUNK
+    emulator = TurboQuantEmulator(head_size=256, device=CPU)
+    reduce_rows = emulator._lloyd_max_sumsq
+    batches = []
+
+    def observed(rows, fold):
+        batches.append(rows.shape)
+        return reduce_rows(rows, fold)
+
+    monkeypatch.setattr(emulator, "_lloyd_max_sumsq", observed)
+    emulator.quantize_lloyd_max(torch.ones(2 * chunk_rows + 1, 256))
+    assert batches == [(chunk_rows, 256), (chunk_rows, 256), (1, 256)]
+
+
+def test_lloyd_max_empty_prefill_keeps_output_shapes():
+    emulator = TurboQuantEmulator(head_size=256, device=CPU)
+    codes, scales = emulator.quantize_lloyd_max(torch.empty(0, 4, 256))
+    assert codes.shape == (0, 4, 256)
+    assert scales.shape == (0, 4)
+
+
 @pytest.mark.parametrize("mode", [0, 1])
 @pytest.mark.parametrize("fold", ["key", "value"])
 def test_codec_helpers_select_the_active_writer_codebook(monkeypatch, mode, fold):

@@ -144,6 +144,7 @@ from vllm_ascend.attention.turboquant_layout import (
     turboquant_enabled,
     turboquant_plane_views,
 )
+from vllm_ascend.attention.turboquant_telemetry import trace_turboquant_phase
 from vllm_ascend.attention.utils import (
     MLA_FLASH_SUPPORTED_Q_HEADS,
     AscendCommonAttentionMetadata,
@@ -973,6 +974,7 @@ class NPUModelRunner(GPUModelRunner):
             device=self.device,
         ).unsqueeze(1)
 
+    @trace_turboquant_phase
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Callable | None:
         # Temporary rewind guard for KV-load-failure recompute.
         # This can be removed after the upstream fix is merged.
@@ -1322,6 +1324,7 @@ class NPUModelRunner(GPUModelRunner):
 
         self.maybe_save_ec_to_connector({mm_hash: output}, mm_hash)
 
+    @trace_turboquant_phase
     def _prepare_inputs(
         self,
         scheduler_output: "SchedulerOutput",
@@ -3237,6 +3240,7 @@ class NPUModelRunner(GPUModelRunner):
             "block_table": block_table.get_device_tensor(num_reqs),
         }
 
+    @trace_turboquant_phase
     def _model_forward(
         self,
         num_tokens_padded: int,
@@ -3498,6 +3502,7 @@ class NPUModelRunner(GPUModelRunner):
                     get_sparse_kv_offload_manager().restore_copy_sfa_tails(metadata)
                     return
 
+    @trace_turboquant_phase
     def _build_attention_metadata(
         self,
         num_tokens: int,

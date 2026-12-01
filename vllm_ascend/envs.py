@@ -146,7 +146,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     "TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
     "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
     # Log each TurboQuant dispatch with tensor shape, stride, dtype, device and
-    # contiguity. 0 (default): off. 1: on; diagnostic only, not for serving.
+    # contiguity, plus phase begin/end host timing and profiler ranges outside
+    # graph capture. No device synchronization. 0 (default): off. 1: on;
+    # diagnostic only, not for serving. Not sensitive.
     "VLLM_ASCEND_TURBOQUANT_TRACE": lambda: _strict_binary_env("VLLM_ASCEND_TURBOQUANT_TRACE"),
     # Legacy TurboQuant settings: preserve the existing names for callers.
     # Kernel stages: none (default), all, on/off, 1/0, or comma-separated

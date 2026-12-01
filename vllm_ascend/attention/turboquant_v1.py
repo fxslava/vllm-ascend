@@ -131,6 +131,7 @@ from vllm_ascend.attention.turboquant_telemetry import (
     TURBOQUANT_PROFILE_NOTICE,
     TURBOQUANT_PROFILE_TRACE_DIR,
     InferenceTelemetry,
+    trace_turboquant_phase,
     turboquant_profile_enabled,
 )
 from vllm_ascend.attention.utils import notify_kv_cache_written
@@ -850,6 +851,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         zero = torch.zeros((), dtype=dtype, device=dense_key.device)
         return torch.where(live_token_mask, dense_key, zero), torch.where(live_token_mask, dense_value, zero)
 
+    @trace_turboquant_phase
     def _run_dense_attention(
         self,
         query: torch.Tensor,

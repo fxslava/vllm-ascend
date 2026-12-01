@@ -47,6 +47,7 @@ from vllm_ascend.attention.turboquant_telemetry import (
     DispatchImplementation,
     DispatchObserver,
     create_dispatch_observer,
+    trace_turboquant_phase,
 )
 
 
@@ -222,6 +223,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             raise RuntimeError("TurboQuant hybrid attention requires eager execution")
         return super().build_for_graph_capture(common_attn_metadata, attn_state)
 
+    @trace_turboquant_phase
     def _build_backend_metadata(
         self,
         common_attn_metadata: Any,

@@ -37,6 +37,11 @@ from vllm_ascend.attention.turboquant_layout import (
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_PLANES,
 )
+from vllm_ascend.attention.turboquant_telemetry import trace_turboquant_phase
+
+# Bound the [rows, channels, thresholds] FP32 comparison scratch while batching
+# the reference encoder's NPU launches across token/head rows.
+TURBOQUANT_LM_ROWS_PER_CHUNK: Final[int] = 128
 
 
 def _exp2_fp32(exponent: torch.Tensor) -> torch.Tensor:
@@ -164,25 +169,25 @@ class TurboQuantEmulator:
 
     @staticmethod
     def _lloyd_max_sumsq(row: torch.Tensor, fold: str) -> torch.Tensor:
-        """Match the key butterfly or value pairwise reduction's FP32 rounding."""
+        """Match FP32 writer rounding along the last axis, including batched rows."""
         row_fp32 = row.to(torch.float32)
         squared_values = row_fp32 * row_fp32
-        num_channels = squared_values.numel()
+        num_channels = squared_values.shape[-1]
         if num_channels == 0 or num_channels & (num_channels - 1):
             raise ValueError("Lloyd-Max reduction needs a nonempty power-of-two channel count")
 
         def sum_pairwise_halves(squared_values: torch.Tensor, stop: int) -> torch.Tensor:
-            width = squared_values.numel()
+            width = squared_values.shape[-1]
             while width > stop:
                 width //= 2
-                squared_values = squared_values[:width] + squared_values[width : 2 * width]
+                squared_values = squared_values[..., :width] + squared_values[..., width : 2 * width]
             return squared_values
 
         if fold == "value":
             squared_values = sum_pairwise_halves(squared_values, 1)
         elif fold in ("key", "butterfly"):
             lanes = min(num_channels, TURBOQUANT_LM_REDUCTION_LANES)
-            chunks = squared_values.reshape(-1, lanes).unbind(0)
+            chunks = squared_values.reshape(*squared_values.shape[:-1], -1, lanes).unbind(-2)
             squared_values = chunks[0]
             # Keep the production D=256 left-to-right quarter fold unchanged.
             for chunk in chunks[1:]:
@@ -190,12 +195,13 @@ class TurboQuantEmulator:
             indices = torch.arange(lanes, device=row.device)
             stride = 1
             while stride < lanes:
-                squared_values = squared_values + squared_values[indices ^ stride]
+                squared_values = squared_values + squared_values[..., indices ^ stride]
                 stride *= 2
         else:
             raise ValueError(f"unknown Lloyd-Max fold {fold!r}")
-        return squared_values[0]
+        return squared_values[..., 0]
 
+    @trace_turboquant_phase
     def quantize_lloyd_max(self, rotated: torch.Tensor, fold: str = "key") -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize rotated rows with the selected writer's Lloyd-Max reduction."""
         rotated_fp32 = rotated.to(torch.float32)
@@ -203,16 +209,16 @@ class TurboQuantEmulator:
         flat = rotated_fp32.reshape(-1, rotated_fp32.shape[-1])
         codes = torch.empty_like(flat, dtype=torch.int8)
         scales = torch.empty(flat.shape[0], dtype=torch.float32, device=rotated_fp32.device)
-        for row_index in range(flat.shape[0]):
-            row = flat[row_index]
+        for start in range(0, flat.shape[0], TURBOQUANT_LM_ROWS_PER_CHUNK):
+            row = flat[start : start + TURBOQUANT_LM_ROWS_PER_CHUNK]
             sum_of_squares = self._lloyd_max_sumsq(row, fold)
             row_rms = torch.sqrt(sum_of_squares + TURBOQUANT_LM_EPS) * self.inv_sqrt_len
-            negative_normalized_row = row * (-1.0 / row_rms)
+            negative_normalized_row = row * (-1.0 / row_rms.unsqueeze(-1))
 
             margins = thresholds.unsqueeze(0) + negative_normalized_row.unsqueeze(-1)
             bins = (margins < 0).sum(dim=-1).to(torch.int32) - 8
-            codes[row_index] = bins.to(torch.int8)
-            scales[row_index] = row_rms * self.inv_sqrt_len
+            codes[start : start + row.shape[0]] = bins.to(torch.int8)
+            scales[start : start + row.shape[0]] = row_rms * self.inv_sqrt_len
         return codes.reshape(rotated_fp32.shape), scales.reshape(rotated_fp32.shape[:-1])
 
     def dequantize_lloyd_max(self, codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:

@@ -61,6 +61,7 @@ from vllm_ascend.attention.turboquant_telemetry import (
     DispatchImplementation,
     DispatchObserver,
     create_dispatch_observer,
+    trace_turboquant_phase,
 )
 
 _TURBOQUANT_EXTENSION_LOADED: bool | None = None
@@ -408,6 +409,7 @@ class TurboQuantOpsAdapter:
     ) -> torch.Tensor:
         return emulator.dequantize(emulator.unpack(packed), scales)
 
+    @trace_turboquant_phase
     def reshape_and_cache_prefill(
         self,
         key: torch.Tensor,
@@ -558,6 +560,7 @@ class TurboQuantOpsAdapter:
             lloyd_max_folds=("key", "value"),
         )
 
+    @trace_turboquant_phase
     def reshape_scatter_decode(
         self,
         key: torch.Tensor,
@@ -697,6 +700,7 @@ class TurboQuantOpsAdapter:
     _nz_byte_offsets = staticmethod(turboquant_reference_cache.nz_byte_offsets)
     _nz_scale_slot_floats = staticmethod(turboquant_reference_cache.nz_scale_slot_floats)
 
+    @trace_turboquant_phase
     def gather(
         self,
         key_cache: torch.Tensor,
@@ -776,6 +780,7 @@ class TurboQuantOpsAdapter:
         rotated = self.unpack_and_dequantize(packed, scales, emulator)
         return self.inverse_rotate(rotated, emulator).to(dtype)
 
+    @trace_turboquant_phase
     def fused_decode(
         self,
         query: torch.Tensor,
