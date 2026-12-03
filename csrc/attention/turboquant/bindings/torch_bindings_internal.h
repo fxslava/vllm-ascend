@@ -74,6 +74,16 @@ void npu_turboquant_build_decode_tiling_meta(at::Tensor&, at::Tensor&, int64_t, 
 }
 
 namespace vllm_ascend::turboquant_e8 {
+std::int64_t scratch_bytes(std::int64_t, std::int64_t, std::int64_t, std::int64_t,
+                            std::int64_t, std::int64_t, std::int64_t);
+void scatter(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+              std::int64_t, std::int64_t);
+void scatter_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+                   std::int64_t, std::int64_t);
+void decode(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+             at::Tensor&, at::Tensor&, std::int64_t, std::int64_t, std::int64_t, double);
+void decode_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+                  at::Tensor&, at::Tensor&, std::int64_t, std::int64_t, std::int64_t, double);
 void reader(at::Tensor& query, at::Tensor& key_packets, at::Tensor& value_packets, at::Tensor& packet_offsets,
             at::Tensor& output, at::Tensor& key_witness, at::Tensor& value_witness, at::Tensor& score_witness,
             std::int64_t tiles, std::int64_t last_rows, double scale);

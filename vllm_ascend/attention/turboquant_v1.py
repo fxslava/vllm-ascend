@@ -18,7 +18,7 @@ from vllm.v1.attention.backend import AttentionLayer, AttentionType, MultipleOf
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
 from vllm_ascend import envs
-from vllm_ascend.attention import turboquant_e8, turboquant_reference_cache
+from vllm_ascend.attention import turboquant_e8
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -351,6 +351,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
 
         self.adapter: TurboQuantOpsAdapter = adapter if adapter is not None else TurboQuantOpsAdapter()
         self._uses_e8 = self.adapter.config.uses_e8
+        self._standalone_e8 = self.adapter.standalone_e8
         if self._uses_e8:
             self.kv_cache_dtype = torch.uint8
         self._validate_kernel_geometry()
@@ -437,6 +438,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 layer._turboquant_rotation = emulator.rotation
                 layer._turboquant_codec_tables = emulator.codec_tables
                 layer._turboquant_h16 = emulator.h16
+        if getattr(self, "_standalone_e8", False):
+            self.adapter.prepare_e8_encoder(device)
         return emulator
 
     def _ensure_scale_cache(self, kv_cache: tuple[torch.Tensor, ...] | list[torch.Tensor]) -> torch.Tensor:
@@ -637,7 +640,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         assert emulator is not None
         if key is not None and self.kv_sharing_target_layer_name is None:
             num_tokens = attn_metadata.num_actual_tokens
-            turboquant_reference_cache.write_e8_slots(
+            self.adapter.write_e8_slots(
                 key[:num_tokens], value[:num_tokens], *kv_cache, attn_metadata.slot_mapping[:num_tokens], emulator
             )
             notify_kv_cache_written()
@@ -693,6 +696,52 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                     scores = buffers.score_witness[:tiles, :count].transpose(0, 1).reshape(count, -1)
                     scores = scores[:, : request.context_length] * self.scale
                     lse[0, start : start + count].copy_(scores.logsumexp(dim=-1))
+
+    def _forward_e8_decode(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendTurboQuantMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Use persistent padded metadata for the packet-native decode launch."""
+        plan = attn_metadata.turboquant_decode_plan
+        slots = attn_metadata.turboquant_slot_mapping
+        scratch = attn_metadata.turboquant_workspace
+        if plan is None or plan.aic_capacity <= 0 or slots is None or scratch is None:
+            raise RuntimeError("Standalone E8 decode requires builder-prepared capacity, slots and scratch")
+        tokens = plan.num_tokens
+        if tokens == 0:
+            return output.zero_()
+        if query.shape[0] < tokens or output.shape[0] < tokens:
+            raise ValueError("Standalone E8 query and output must cover the padded decode extent")
+        emulator = self.emulator
+        if emulator is None:
+            raise RuntimeError("Standalone E8 codec constants must be warmed before decode")
+        if (key is None) != (value is None):
+            raise ValueError("Standalone E8 needs both K/V inputs or both prepacked cache planes")
+        if key is not None and self.kv_sharing_target_layer_name is None:
+            self.adapter.write_e8_slots(
+                key[:tokens], value[:tokens], *kv_cache, slots[:tokens], emulator, plan.aic_capacity
+            )
+            notify_kv_cache_written()
+        rotated_query = emulator.rotate(query[:tokens]) * emulator.inv_sqrt_len
+        turboquant_e8.decode(
+            rotated_query,
+            *kv_cache,
+            attn_metadata.block_tables[:tokens],
+            self._decode_context_lens(attn_metadata, tokens),
+            scratch,
+            output[:tokens],
+            kv_cache[0].shape[1] * E8_PACKET_ROWS,
+            plan.num_splits,
+            plan.aic_capacity,
+            self.scale,
+        )
+        output[:tokens].copy_(emulator.inverse_rotate(output[:tokens]))
+        return output
 
     def _e8_dense_attention(
         self,
@@ -1166,9 +1215,16 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 raise NotImplementedError("TurboQuant E8 does not support fused output quantization")
             if attn_metadata is None:
                 return output.zero_()
-            if _stream_is_capturing():
-                raise RuntimeError("TurboQuant E8 launch planning requires eager attention")
+            standalone_decode = (
+                getattr(self, "_standalone_e8", False) and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+            )
+            if _stream_is_capturing() and (
+                not standalone_decode or self.emulator is None or self.adapter._e8_encoder_codebook is None
+            ):
+                raise RuntimeError("TurboQuant E8 capture requires warmed standalone scatter and decode")
             self._bind_codec_constants(layer, query.device)
+            if standalone_decode:
+                return self._forward_e8_decode(query, key, value, kv_cache, attn_metadata, output)
             return self._forward_e8(query, key, value, kv_cache, attn_metadata, output)
         if attn_metadata is not None:
             if _stream_is_capturing():

@@ -87,7 +87,8 @@ if(VLLM_ASCEND_SOC_FAMILY MATCHES "^ascend950")
     # floating-point flags independent of the native signed-nibble kernels.
     ascendc_library(vllm_ascend_turboquant_e8 SHARED
         ${VLLM_ASCEND_TURBOQUANT_SOURCE_DIR}/bindings/asc_e8_reader.cpp
-        ${VLLM_ASCEND_TURBOQUANT_SOURCE_DIR}/bindings/asc_e8_component.cpp)
+        ${VLLM_ASCEND_TURBOQUANT_SOURCE_DIR}/bindings/asc_e8_component.cpp
+        ${VLLM_ASCEND_TURBOQUANT_SOURCE_DIR}/bindings/asc_e8_serving.cpp)
     ascendc_compile_definitions(vllm_ascend_turboquant_e8 PRIVATE
         ASCEND_MICRO_CANN_LAUNCH ENABLE_CV_COMM_VIA_SSBUF=1)
     ascendc_compile_options(vllm_ascend_turboquant_e8 PRIVATE

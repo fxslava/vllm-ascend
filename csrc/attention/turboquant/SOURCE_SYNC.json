@@ -16,7 +16,7 @@
       }
     },
     "common/e8_decode.hpp": {
-      "sha256": "5083ae0fb9c89bf4a650e640ac10f1a1b0cf102eaef06540e7183b09d4f02aac",
+      "sha256": "b1c8b55f66935a009e2235a1c37244e992f41c3173549d2a1b1aa39d2ea09d9b",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/e8/e8_decode.hpp",
         "sha256": "5e890555adcb5e64a962519bbfd749bfbeb3ee5208a044060887f3f2df95c1ac"
@@ -181,7 +181,7 @@
       }
     },
     "decode/e8/e8_fused_decode.cpp": {
-      "sha256": "94e612178005658dd8705b57db0d59ed8c334c2afb88e6acb3c28aa1045a748a",
+      "sha256": "3a58fc56b2f900ba5eec387b62a44ec4ca4f1636585ea030849d32a1bc30188e",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/e8/e8_fused_decode.cpp",
         "sha256": "e5fdf887471664c8930079fb891303094b91486adc8334b050a5648a3b407a38"
@@ -392,6 +392,14 @@
     },
     "common/turboquant_capacity.h": {
       "sha256": "45a4c5333e634340b8e8b8d802993fc6a28ff0d2b353057ba0d3cbea4f3283cf"
+    },
+    "common/e8_serving.hpp": {
+      "origin": "Standalone E8 serving adapter",
+      "sha256": "c391c3f3739028228a761da754ec48e4d806d09e935c0447ceb2eadf45b0307a"
+    },
+    "decode/e8/e8_serving.cpp": {
+      "origin": "Standalone E8 serving adapter",
+      "sha256": "90279a6d1640d0fd7e1fb8c4cd005cbae08a1ea674adbf5ab96f48fdb26e3178"
     }
   },
   "plugin_only": {
@@ -402,16 +410,19 @@
       "sha256": "4cbaf8b25499dc251389c5c515e796e9a904cc86f24d8b837b8846e0c9d0d16a"
     },
     "bindings/torch_bindings.cpp": {
-      "sha256": "f47df63c2008ff9237581b2bea6e20956e30f24acb6c09563e3a10c5524fd976"
+      "sha256": "7b5861368e4a04a4b589b74b56066805362baa2ad46da609e6f9aed2a4af3f03"
     },
     "bindings/torch_bindings_internal.h": {
-      "sha256": "0a77890943e5938b1f25e3978a7fe95d17be44bc0b76988fe9a612fad90ff82c"
+      "sha256": "408d92ef8c6219d88f74b5be82716da2861825b5927346e9b448ec3331e90937"
     },
     "bindings/torch_decode.cpp": {
-      "sha256": "b20cfdea47af00c4c418c3cc78fae8bf1bd9ec9561e430cb2cc9bdd8dd70fdee"
+      "sha256": "5dc69c19fa0b2748867182f44e086bf92b3af5653845e772155ca2884eff0286"
     },
     "bindings/torch_ingress.cpp": {
       "sha256": "12643a46f4b0f9ed678c1cf7021dfffa6f7d7ad58c898f408a3f938920d2b565"
+    },
+    "bindings/asc_e8_serving.cpp": {
+      "sha256": "41efccfedeeaf10a40569539c7a5b91837c67adc83e92f829b5017a857e86462"
     }
   },
   "core_only": {

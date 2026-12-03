@@ -1342,11 +1342,15 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
     if uses_e8 and getattr(vllm_config, "use_v2_model_runner", False):
         raise ValueError("TurboQuant E8 requires the v1 model runner; set VLLM_USE_V2_MODEL_RUNNER=0")
     if uses_e8 and not hybrid:
-        raise ValueError(
-            "TurboQuant E8 device ingress is gated. For live serving, pass "
-            "--additional-config '{\"turboquant_hybrid\": true}' --enforce-eager --block-size 128 "
-            "to encode completed BF16 history blocks; use TURBOQUANT_QUANT_MODE=LM4 for standalone INT4."
-        )
+        from vllm_ascend.attention.turboquant_ops import turboquant_e8_standalone_supported
+
+        if not turboquant_e8_standalone_supported():
+            raise ValueError(
+                "Standalone TurboQuant E8 requires TURBOQUANT_KERNEL_STAGES=scatter,decode and a rebuilt "
+                "Ascend950 extension providing the E8 scatter and decode operators."
+            )
+        if getattr(vllm_config, "speculative_config", None) is not None:
+            raise ValueError("Standalone TurboQuant E8 does not support speculative decoding or MTP")
 
     cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "auto")
     if cache_dtype != "auto":
@@ -1362,7 +1366,10 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
         raise ValueError("TurboQuant BF16 sink/tail requires a BF16 model; pass --dtype bfloat16")
     if uses_e8 and (head_size != E8_HEAD_SIZE or model_config.dtype != torch.bfloat16):
         raise ValueError(f"TurboQuant E8 requires D={E8_HEAD_SIZE} and a BF16 model")
-    if uses_e8 and vllm_config.parallel_config.decode_context_parallel_size != 1:
+    if uses_e8 and (
+        vllm_config.parallel_config.decode_context_parallel_size != 1
+        or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
+    ):
         raise ValueError("TurboQuant E8 requires an unsharded context")
     if head_size <= 0 or head_size % TURBOQUANT_GROUP:
         raise ValueError(

@@ -107,13 +107,28 @@ def test_startup_logs_codebook_and_sink_tail_activation(monkeypatch, caplog, mod
 
 
 @pytest.mark.usefixtures("clean_mode_env")
-def test_e8_live_serving_requires_bf16_history_ingress(monkeypatch):
+def test_e8_live_serving_requires_packet_native_stages(monkeypatch):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
     config = _engine_config()
     config.additional_config = {}
-    with pytest.raises(ValueError, match="device ingress is gated.*additional-config"):
+    with pytest.raises(ValueError, match="Standalone TurboQuant E8 requires.*scatter,decode"):
         _platform_function("_validate_turboquant_config")(config)
+
+
+@pytest.mark.usefixtures("clean_mode_env")
+def test_e8_standalone_accepts_graph_mode_without_sink_tail(monkeypatch):
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.setattr(
+        sys.modules["vllm_ascend.attention.turboquant_ops"], "turboquant_e8_standalone_supported", lambda: True
+    )
+    config = _engine_config()
+    config.additional_config = {}
+    config.model_config.enforce_eager = False
+    _platform_function("_validate_turboquant_config")(config)
+    assert not config.model_config.enforce_eager
+    assert config.additional_config == {}
 
 
 @pytest.mark.usefixtures("clean_mode_env")
@@ -239,7 +254,8 @@ class _GraphMode(Enum):
         return self not in (self.NONE, self.PIECEWISE)
 
 
-def test_lm4_full_and_piecewise_preserves_async_block_1024(monkeypatch):
+@pytest.mark.parametrize("mode", ["LM4", "E8"])
+def test_standalone_full_and_piecewise_preserves_async_block_1024(monkeypatch, mode):
     from vllm_ascend.attention import turboquant_ops
 
     config_module = sys.modules.get("vllm.config", ModuleType("vllm.config"))
@@ -253,8 +269,8 @@ def test_lm4_full_and_piecewise_preserves_async_block_1024(monkeypatch):
     monkeypatch.setattr(turboquant_ops, "_is_op_registered", lambda namespace, name: True)
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "reshape_and_cache,scatter,decode")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", mode)
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
     config = _engine_config()
     config.additional_config = {}
     config.cache_config.block_size = 1024

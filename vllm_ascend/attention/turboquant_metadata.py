@@ -11,6 +11,7 @@ import torch
 from vllm.v1.attention.backend import AttentionCGSupport
 
 from vllm_ascend import envs
+from vllm_ascend.attention import turboquant_e8
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendAttentionState,
@@ -42,6 +43,7 @@ from vllm_ascend.attention.turboquant_ops import (
     load_turboquant_extension,
     turboquant_aic_capacity,
     turboquant_decode_graph_supported,
+    turboquant_e8_standalone_supported,
 )
 from vllm_ascend.attention.turboquant_telemetry import (
     DispatchImplementation,
@@ -92,7 +94,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
 
     @classmethod
     def get_cudagraph_support(cls, vllm_config: Any, kv_cache_spec: Any) -> AttentionCGSupport:
-        if getattr(kv_cache_spec, "uses_swa_sink", False) or getattr(kv_cache_spec, "uses_e8", False):
+        if getattr(kv_cache_spec, "uses_swa_sink", False):
             return AttentionCGSupport.NEVER
         if turboquant_decode_graph_supported():
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
@@ -120,6 +122,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         self._ops_namespace = ops_config.ops_namespace
         self._prefill_kernel_enabled = ops_config.enables(TurboQuantKernelStage.RESHAPE_AND_CACHE)
         self._uses_e8 = getattr(kv_cache_spec, "uses_e8", ops_config.uses_e8)
+        self._standalone_e8 = self._uses_e8 and turboquant_e8_standalone_supported(ops_config)
         self._uses_swa_sink = getattr(kv_cache_spec, "uses_swa_sink", False)
         self._e8_reader_enabled = self._uses_e8 and ops_config.enables(TurboQuantKernelStage.DECODE)
         if self._uses_swa_sink:
@@ -139,12 +142,14 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         if self._uses_e8:
             self._block_size = kv_cache_spec.block_size
             self._e8_device = device
-            return
+            if not self._standalone_e8:
+                return
 
         if ops_config.enables(TurboQuantKernelStage.DECODE):
             load_turboquant_extension()
-        self._native_decode_enabled = ops_config.enables(TurboQuantKernelStage.DECODE) and _is_op_registered(
-            self._ops_namespace, TURBOQUANT_OP_FUSED_DECODE
+        self._native_decode_enabled = self._standalone_e8 or (
+            ops_config.enables(TurboQuantKernelStage.DECODE)
+            and _is_op_registered(self._ops_namespace, TURBOQUANT_OP_FUSED_DECODE)
         )
         self._aic_core_count = (
             turboquant_aic_capacity(device, self._ops_namespace) if self._native_decode_enabled else 0
@@ -167,7 +172,22 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             )
             query_rot_floats = turboquant_decode_query_rot_floats(self._max_num_reqs, self._num_heads, self._head_size)
         self._context_lens = torch.zeros(self._max_num_reqs, dtype=torch.int32, device=device)
-        self._decode_slot_mapping = torch.full((self._max_num_reqs,), -1, dtype=torch.int32, device=device)
+        slot_dtype = torch.int64 if self._standalone_e8 else torch.int32
+        self._decode_slot_mapping = torch.full((self._max_num_reqs,), -1, dtype=slot_dtype, device=device)
+        if self._standalone_e8:
+            tiling_words = query_rot_floats = 0
+            workspace_floats = max(
+                turboquant_e8.scratch_bytes(
+                    plan.num_tokens,
+                    self._num_heads,
+                    self._num_kv_heads,
+                    self._block_size,
+                    self.max_num_blocks_per_req,
+                    plan.num_splits,
+                    self._aic_core_count,
+                )
+                for plan in self._decode_plans[1:]
+            )
         self._tiling = torch.zeros(
             tiling_words,
             dtype=torch.int32,
@@ -175,7 +195,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         )
         self._workspace = torch.zeros(
             workspace_floats,
-            dtype=torch.float32,
+            dtype=torch.uint8 if self._standalone_e8 else torch.float32,
             device=device,
         )
         self._query_rot = torch.zeros(
@@ -258,13 +278,18 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 uses_e8=self._uses_e8,
                 use_e8_reader=use_e8_reader,
             )
-        if getattr(self, "_uses_e8", False):
+        if getattr(self, "_uses_e8", False) and not (
+            getattr(self, "_standalone_e8", False)
+            and getattr(common_attn_metadata, "attn_state", None) == AscendAttentionState.DecodeOnly
+        ):
             return {"turboquant_e8_batch": self._build_e8_batch(common_attn_metadata, seq_lens, query_lens)}
         if getattr(common_attn_metadata, "offload_dummy", False):
             # Dummy/capture runs bypass scheduler allocation. Invalidate the
             # shared source before deriving a cast or strip plan: a stale live
             # slot here would overwrite a previous request's cache during capture.
             common_attn_metadata.slot_mapping.fill_(-1)
+            if getattr(self, "_standalone_e8", False):
+                seq_lens = torch.zeros_like(seq_lens)
         elif envs.VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS:
             self._validate_slot_mapping(common_attn_metadata, block_table, query_lens, seq_lens)
         context_lens, host_context_lens = self._refresh_context_lens(common_attn_metadata, seq_lens)
@@ -490,7 +515,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         return ring[index]
 
     def _refresh_tiling(self, host_context_lens: torch.Tensor, tokens: int) -> None:
-        if not self._native_decode_enabled:
+        if not self._native_decode_enabled or getattr(self, "_standalone_e8", False):
             return
         namespace = getattr(torch.ops, self._ops_namespace, None)
         build_tiling = getattr(namespace, TURBOQUANT_OP_BUILD_DECODE_TILING, None) if namespace else None

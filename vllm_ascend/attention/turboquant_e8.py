@@ -30,6 +30,65 @@ E8_READER_MAX_TILES = 256
 E8_DEQUANT_ROWS = 16
 
 
+def scratch_bytes(
+    tokens: int,
+    heads: int,
+    kv_heads: int,
+    block_size: int,
+    max_blocks: int,
+    splits: int,
+    aic_core_count: int,
+) -> int:
+    """Query the native split-K scratch contract during metadata initialization."""
+    return torch.ops.turboquant_e8_ops.scratch_bytes(
+        tokens, heads, kv_heads, block_size, max_blocks, splits, aic_core_count
+    )
+
+
+def scatter(
+    labels: torch.Tensor,
+    scales: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    key_packets: torch.Tensor,
+    value_packets: torch.Tensor,
+    block_size: int,
+    aic_core_count: int,
+) -> None:
+    """Write encoded rows into the embedded label and scale packet sections."""
+    torch.ops.turboquant_e8_ops.scatter(
+        labels, scales, slot_mapping, key_packets, value_packets, block_size, aic_core_count
+    )
+
+
+def decode(
+    query: torch.Tensor,
+    key_packets: torch.Tensor,
+    value_packets: torch.Tensor,
+    block_tables: torch.Tensor,
+    context_lens: torch.Tensor,
+    scratch: torch.Tensor,
+    output: torch.Tensor,
+    block_size: int,
+    splits: int,
+    aic_core_count: int,
+    scale: float,
+) -> None:
+    """Decode normalized cache-basis queries using device-resident metadata."""
+    torch.ops.turboquant_e8_ops.decode(
+        query,
+        key_packets,
+        value_packets,
+        block_tables,
+        context_lens,
+        scratch,
+        output,
+        block_size,
+        splits,
+        aic_core_count,
+        scale,
+    )
+
+
 @dataclass(frozen=True)
 class E8RequestPlan:
     query_start: int

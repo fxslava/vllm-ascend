@@ -68,6 +68,7 @@ struct Launch {
     std::uint32_t lanes = 1, groups = 1, splits = 1;
     std::uint64_t context_tiles = 0;
     bool single_pass = false;
+    std::uint32_t aic_core_count = kMaxGrid;
 };
 struct SplitRange {
     std::uint64_t first_tile, tiles;
@@ -99,8 +100,9 @@ constexpr std::uint64_t workspace_floats(std::uint32_t lanes, std::uint32_t grou
 }
 constexpr std::uint64_t task_count(const Launch& c) { return std::uint64_t{c.lanes} * c.splits; }
 constexpr std::uint64_t head_count(const Launch& c) { return std::uint64_t{c.lanes} * c.groups * kHeads; }
-constexpr std::uint32_t launch_grid(std::uint64_t tasks) {
-    return static_cast<std::uint32_t>(tasks < kMaxGrid ? tasks : kMaxGrid);
+constexpr std::uint32_t launch_grid(std::uint64_t tasks, std::uint32_t cores = kMaxGrid) {
+    const auto capacity = cores < kMaxGrid ? cores : kMaxGrid;
+    return static_cast<std::uint32_t>(tasks < capacity ? tasks : capacity);
 }
 #if defined(__CCE_AICORE__)
 __aicore__
@@ -114,7 +116,7 @@ struct Buffers {
     void *tasks = nullptr, *workspace = nullptr;
 };
 constexpr bool valid_launch(const Launch& c, const Buffers& b) {
-    return c.lanes && c.groups && c.splits &&
+    return c.lanes && c.groups && c.splits && c.aic_core_count &&
         valid_workspace(c.lanes, c.groups, c.splits) &&
         c.tiles <= UINT64_MAX / sizeof(std::uint64_t) - 3 &&
         c.last_rows && c.last_rows <= kRows &&

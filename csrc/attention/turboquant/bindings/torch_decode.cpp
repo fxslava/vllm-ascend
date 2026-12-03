@@ -5,16 +5,19 @@
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <tuple>
 #include <utility>
 
 #include <acl/acl.h>
+#include <c10/core/DeviceGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include "../common/e8_component.hpp"
 #include "../common/e8_decode.hpp"
+#include "../common/e8_serving.hpp"
 #include "../common/turboquant_capacity.h"
 #include "../common/turboquant_launch.h"
 #include "../common/turboquant_tiling.h"
@@ -95,16 +98,9 @@ inline at::Tensor cached_constant(const CachedConstant which, const std::int64_t
 std::int64_t npu_turboquant_aic_capacity(std::int64_t device_index) {
     TORCH_CHECK(device_index >= 0 && device_index <= INT8_MAX,
                 "npu_turboquant_aic_capacity: invalid device index ", device_index);
-    static std::mutex guard;
-    static std::map<std::int64_t, std::int64_t> capacities;
-    const std::lock_guard<std::mutex> held(guard);
-    const auto found = capacities.find(device_index);
-    if (found != capacities.end()) return found->second;
     const auto device = static_cast<std::uint32_t>(device_index);
     const auto stream = c10_npu::getCurrentNPUStream(static_cast<c10::DeviceIndex>(device_index)).stream();
-    const auto available = tiling::decode_hardware_capacity(device, stream);
-    capacities.emplace(device_index, available);
-    return available;
+    return tiling::decode_hardware_capacity(device, stream);
 }
 
 void npu_turboquant_fused_decode(at::Tensor& query, at::Tensor& pi_signs, at::Tensor& rot_tables,
@@ -417,6 +413,25 @@ void npu_turboquant_build_decode_tiling_meta(at::Tensor&, at::Tensor&, int64_t, 
 
 namespace vllm_ascend::turboquant_e8 {
 
+static std::uint32_t serving_u32(std::int64_t value, const char* name) {
+    TORCH_CHECK(value > 0 && value <= UINT32_MAX, "E8 ", name, " must fit a positive uint32");
+    return static_cast<std::uint32_t>(value);
+}
+
+std::int64_t scratch_bytes(std::int64_t tokens, std::int64_t heads, std::int64_t kv_heads,
+                            std::int64_t block_size, std::int64_t max_blocks,
+                            std::int64_t splits, std::int64_t aic_core_count) {
+    const e8_serving::DecodeLaunch launch{
+        serving_u32(tokens, "tokens"), serving_u32(heads, "heads"),
+        serving_u32(kv_heads, "kv_heads"), serving_u32(block_size, "block_size"), 1,
+        serving_u32(max_blocks, "max_blocks"), serving_u32(splits, "splits"),
+        serving_u32(aic_core_count, "aic_core_count"), 1.0f};
+    TORCH_CHECK(e8_serving::valid_geometry(launch), "invalid E8 serving geometry");
+    const auto bytes = e8_serving::scratch_layout(launch).bytes;
+    TORCH_CHECK(bytes > 0 && bytes <= INT64_MAX, "E8 scratch exceeds tensor address capacity");
+    return static_cast<std::int64_t>(bytes);
+}
+
 constexpr std::uint64_t kComponentRows = 16;
 static_assert(e8_packet_abi::kRows % kComponentRows == 0);
 
@@ -443,6 +458,255 @@ static void tensor(const at::Tensor& t, at::ScalarType type, std::int64_t elemen
         TORCH_CHECK(reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 32 == 0, name,
                     ": expected a 32-byte aligned buffer");
     }
+}
+
+static void serving_packets(const at::Tensor& key, const at::Tensor& value,
+                              const at::Tensor& anchor, std::int64_t block_size) {
+    TORCH_CHECK(block_size > 0 && block_size <= UINT32_MAX &&
+                    e8_decode::valid_block_size(static_cast<std::uint32_t>(block_size)),
+                "E8 block_size must be a power of two in [64, 1024]");
+    TORCH_CHECK(key.dim() == 4 && key.size(0) > 0 && key.size(0) <= UINT32_MAX &&
+                    key.size(1) == block_size / e8_decode::kRows && key.size(2) > 0 &&
+                    key.size(3) == e8_decode::kPacketBytes && value.sizes() == key.sizes(),
+                "E8 packet planes must be [blocks, block_size/64, kv_heads, 4352]");
+    tensor(key, at::kByte, key.numel(), anchor, "key_packets");
+    tensor(value, at::kByte, key.numel(), anchor, "value_packets");
+}
+
+static void serving_capacity(const at::Tensor& anchor, std::int64_t cores) {
+    serving_u32(cores, "aic_core_count");
+    if (!anchor.is_meta()) {
+        TORCH_CHECK(anchor.device().is_privateuseone(), "E8 serving requires an NPU tensor");
+        TORCH_CHECK(cores == turboquant_bindings::npu_turboquant_aic_capacity(anchor.get_device()),
+                    "E8 aic_core_count differs from the available hardware capacity");
+    }
+}
+
+static void serving_known_equal(const at::Tensor& first, std::int64_t first_dimension,
+                                 const at::Tensor& second, std::int64_t second_dimension) {
+    const auto left = first.sym_size(first_dimension).maybe_as_int();
+    const auto right = second.sym_size(second_dimension).maybe_as_int();
+    TORCH_CHECK(!left || !right || *left == *right, "inconsistent symbolic E8 tensor extents");
+}
+
+static std::optional<std::int64_t> serving_known_equal_group(
+    std::initializer_list<std::pair<const at::Tensor*, std::int64_t>> dimensions) {
+    std::optional<std::int64_t> expected;
+    for (const auto& dimension : dimensions) {
+        const auto concrete = dimension.first->sym_size(dimension.second).maybe_as_int();
+        TORCH_CHECK(!expected || !concrete || *expected == *concrete,
+                    "inconsistent symbolic E8 tensor extents");
+        if (concrete) expected = concrete;
+    }
+    return expected;
+}
+
+static void serving_known_range(const at::Tensor& operand, std::int64_t dimension,
+                                 std::int64_t minimum, std::int64_t maximum) {
+    const auto concrete = operand.sym_size(dimension).maybe_as_int();
+    TORCH_CHECK(!concrete || (*concrete >= minimum && *concrete <= maximum),
+                "symbolic E8 tensor extent exceeds serving geometry");
+}
+
+static e8_serving::ScatterLaunch validate_scatter(
+    const at::Tensor& labels, const at::Tensor& scales, const at::Tensor& slots,
+    const at::Tensor& key, const at::Tensor& value, std::int64_t block_size, std::int64_t cores) {
+    serving_packets(key, value, labels, block_size);
+    serving_capacity(labels, cores);
+    TORCH_CHECK(labels.dim() == 4 && labels.size(0) == 2 && labels.size(2) == key.size(2) &&
+                    labels.size(3) == e8_packet_abi::kLabelsPerRow && labels.size(1) <= UINT32_MAX,
+                "E8 labels must be [2, tokens, kv_heads, 32]");
+    TORCH_CHECK(labels.scalar_type() == at::kShort || labels.scalar_type() == at::kUInt16,
+                "E8 labels must be int16 or uint16 label bit patterns");
+    tensor(labels, labels.scalar_type(), labels.numel(), labels, "labels");
+    TORCH_CHECK(scales.dim() == 3 && scales.size(0) == 2 && scales.size(1) == labels.size(1) &&
+                    scales.size(2) == key.size(2), "E8 scales must be [2, tokens, kv_heads]");
+    tensor(scales, at::kFloat, scales.numel(), labels, "scales");
+    TORCH_CHECK(slots.dim() == 1, "E8 slots must be a flat int64 tensor");
+    tensor(slots, at::kLong, labels.size(1), labels, "slot_mapping");
+    const at::Tensor* const buffers[] = {&labels, &scales, &slots, &key, &value};
+    disjoint_outputs(buffers, 3);
+    return {static_cast<std::uint32_t>(labels.size(1)), serving_u32(key.size(2), "kv_heads"),
+            serving_u32(block_size, "block_size"), serving_u32(key.size(0), "num_blocks"),
+            serving_u32(cores, "aic_core_count")};
+}
+
+void scatter(at::Tensor& labels, at::Tensor& scales, at::Tensor& slot_mapping,
+              at::Tensor& key_packets, at::Tensor& value_packets,
+              std::int64_t block_size, std::int64_t aic_core_count) {
+    const c10::DeviceGuard device_guard(labels.device());
+    const auto launch = validate_scatter(labels, scales, slot_mapping, key_packets, value_packets,
+                                         block_size, aic_core_count);
+    const e8_serving::ScatterBuffers buffers{labels.data_ptr(), scales.data_ptr(), slot_mapping.data_ptr(),
+                                             key_packets.data_ptr(), value_packets.data_ptr()};
+    launch_e8_scatter(c10_npu::getCurrentNPUStream(labels.get_device()).stream(), &launch, &buffers);
+}
+
+void scatter_meta(at::Tensor& labels, at::Tensor& scales, at::Tensor& slot_mapping,
+                   at::Tensor& key_packets, at::Tensor& value_packets,
+                   std::int64_t block_size, std::int64_t aic_core_count) {
+    const at::Tensor* const operands[] = {&labels, &scales, &slot_mapping, &key_packets, &value_packets};
+    if (std::any_of(std::begin(operands), std::end(operands), [](const at::Tensor* operand) {
+            return operand->unsafeGetTensorImpl()->has_symbolic_sizes_strides();
+        })) {
+        TORCH_CHECK(labels.dim() == 4 && scales.dim() == 3 && slot_mapping.dim() == 1 &&
+                        key_packets.dim() == 4 && value_packets.dim() == 4,
+                    "invalid symbolic E8 scatter tensor ranks");
+        TORCH_CHECK((labels.scalar_type() == at::kShort || labels.scalar_type() == at::kUInt16) &&
+                        scales.scalar_type() == at::kFloat && slot_mapping.scalar_type() == at::kLong &&
+                        key_packets.scalar_type() == at::kByte && value_packets.scalar_type() == at::kByte,
+                    "invalid symbolic E8 scatter tensor dtypes");
+        TORCH_CHECK(block_size > 0 && block_size <= UINT32_MAX &&
+                        e8_decode::valid_block_size(static_cast<std::uint32_t>(block_size)) &&
+                        aic_core_count > 0 && aic_core_count <= e8_serving::kMaxAicCores,
+                    "invalid symbolic E8 scatter geometry");
+        const auto check_dimension = [](const at::Tensor& operand, std::int64_t dimension, std::int64_t expected) {
+            const auto concrete = operand.sym_size(dimension).maybe_as_int();
+            TORCH_CHECK(!concrete || *concrete == expected, "invalid symbolic E8 scatter static extent");
+        };
+        check_dimension(labels, 0, 2);
+        check_dimension(labels, 3, e8_packet_abi::kLabelsPerRow);
+        check_dimension(scales, 0, 2);
+        serving_known_range(labels, 1, 0, UINT32_MAX);
+        serving_known_range(labels, 2, 1, UINT32_MAX);
+        serving_known_equal_group({{&labels, 1}, {&scales, 1}, {&slot_mapping, 0}});
+        serving_known_equal_group({{&labels, 2}, {&scales, 2}, {&key_packets, 2}, {&value_packets, 2}});
+        serving_known_range(scales, 1, 0, UINT32_MAX);
+        serving_known_range(scales, 2, 1, UINT32_MAX);
+        serving_known_range(slot_mapping, 0, 0, UINT32_MAX);
+        for (const auto* packet : {&key_packets, &value_packets}) {
+            serving_known_range(*packet, 0, 1, UINT32_MAX);
+            serving_known_range(*packet, 2, 1, UINT32_MAX);
+            check_dimension(*packet, 1, block_size / e8_decode::kRows);
+            check_dimension(*packet, 3, e8_packet_abi::kPacketBytes);
+        }
+        for (std::int64_t dimension = 0; dimension < key_packets.dim(); ++dimension)
+            serving_known_equal(key_packets, dimension, value_packets, dimension);
+        for (const auto* operand : operands)
+            TORCH_CHECK(operand->device() == labels.device(), "E8 scatter tensor devices differ");
+        return;
+    }
+    validate_scatter(labels, scales, slot_mapping, key_packets, value_packets, block_size, aic_core_count);
+}
+
+static e8_serving::DecodeLaunch validate_serving_decode(
+    const at::Tensor& query, const at::Tensor& key, const at::Tensor& value,
+    const at::Tensor& tables, const at::Tensor& lengths, const at::Tensor& scratch,
+    const at::Tensor& output, std::int64_t block_size, std::int64_t splits,
+    std::int64_t cores, double scale) {
+    serving_packets(key, value, query, block_size);
+    serving_capacity(query, cores);
+    TORCH_CHECK(query.dim() == 3 && query.size(2) == e8_decode::kChannels &&
+                    output.sizes() == query.sizes(), "E8 query and output must be [tokens, heads, 256]");
+    tensor(query, at::kFloat, query.numel(), query, "query");
+    tensor(output, at::kBFloat16, query.numel(), query, "output");
+    TORCH_CHECK(tables.dim() == 2 && tables.size(0) == query.size(0),
+                "E8 block tables must cover the padded decode extent");
+    tensor(tables, at::kInt, tables.numel(), query, "block_tables");
+    TORCH_CHECK(lengths.dim() == 1, "E8 context lengths must be flat");
+    tensor(lengths, at::kInt, query.size(0), query, "context_lens");
+    const e8_serving::DecodeLaunch launch{
+        serving_u32(query.size(0), "tokens"), serving_u32(query.size(1), "heads"),
+        serving_u32(key.size(2), "kv_heads"), serving_u32(block_size, "block_size"),
+        serving_u32(key.size(0), "num_blocks"), serving_u32(tables.size(1), "max_blocks"),
+        serving_u32(splits, "splits"), serving_u32(cores, "aic_core_count"), static_cast<float>(scale)};
+    TORCH_CHECK(e8_serving::valid_geometry(launch), "invalid E8 serving decode geometry");
+    TORCH_CHECK(scratch.dim() == 1 &&
+                    static_cast<std::uint64_t>(scratch.numel()) >= e8_serving::scratch_layout(launch).bytes,
+                "E8 serving scratch is too small for the capacity plan");
+    tensor(scratch, at::kByte, scratch.numel(), query, "scratch");
+    const at::Tensor* const buffers[] = {&query, &key, &value, &tables, &lengths, &scratch, &output};
+    disjoint_outputs(buffers, 5);
+    return launch;
+}
+
+void decode(at::Tensor& query, at::Tensor& key_packets, at::Tensor& value_packets,
+             at::Tensor& block_tables, at::Tensor& context_lens, at::Tensor& scratch, at::Tensor& output,
+             std::int64_t block_size, std::int64_t splits, std::int64_t aic_core_count, double scale) {
+    const c10::DeviceGuard device_guard(query.device());
+    const auto launch = validate_serving_decode(query, key_packets, value_packets, block_tables,
+                                                context_lens, scratch, output, block_size, splits,
+                                                aic_core_count, scale);
+    const e8_serving::DecodeBuffers buffers{query.data_ptr(), key_packets.data_ptr(), value_packets.data_ptr(),
+                                            block_tables.data_ptr(), context_lens.data_ptr(), scratch.data_ptr(),
+                                            output.data_ptr()};
+    launch_e8_serving_decode(c10_npu::getCurrentNPUStream(query.get_device()).stream(), &launch, &buffers);
+}
+
+void decode_meta(at::Tensor& query, at::Tensor& key_packets, at::Tensor& value_packets,
+                  at::Tensor& block_tables, at::Tensor& context_lens, at::Tensor& scratch, at::Tensor& output,
+                  std::int64_t block_size, std::int64_t splits, std::int64_t aic_core_count, double scale) {
+    const at::Tensor* const operands[] = {&query, &key_packets, &value_packets, &block_tables,
+                                         &context_lens, &scratch, &output};
+    if (std::any_of(std::begin(operands), std::end(operands), [](const at::Tensor* operand) {
+            return operand->unsafeGetTensorImpl()->has_symbolic_sizes_strides();
+        })) {
+        TORCH_CHECK(query.dim() == 3 && output.dim() == 3 && key_packets.dim() == 4 && value_packets.dim() == 4 &&
+                        block_tables.dim() == 2 && context_lens.dim() == 1 && scratch.dim() == 1,
+                    "invalid symbolic E8 decode tensor ranks");
+        TORCH_CHECK(query.scalar_type() == at::kFloat && output.scalar_type() == at::kBFloat16 &&
+                        key_packets.scalar_type() == at::kByte && value_packets.scalar_type() == at::kByte &&
+                        block_tables.scalar_type() == at::kInt && context_lens.scalar_type() == at::kInt &&
+                        scratch.scalar_type() == at::kByte, "invalid symbolic E8 decode tensor dtypes");
+        TORCH_CHECK(block_size > 0 && block_size <= UINT32_MAX &&
+                        e8_decode::valid_block_size(static_cast<std::uint32_t>(block_size)) &&
+                        aic_core_count > 0 && aic_core_count <= e8_serving::kMaxAicCores &&
+                        splits > 0 && splits <= aic_core_count && std::isfinite(static_cast<float>(scale)) && scale > 0,
+                    "invalid symbolic E8 decode geometry");
+        const auto check_dimension = [](const at::Tensor& operand, std::int64_t dimension, std::int64_t expected) {
+            const auto concrete = operand.sym_size(dimension).maybe_as_int();
+            TORCH_CHECK(!concrete || *concrete == expected, "invalid symbolic E8 decode static extent");
+        };
+        check_dimension(query, 2, e8_decode::kChannels);
+        check_dimension(output, 2, e8_decode::kChannels);
+        const auto tokens = serving_known_equal_group(
+            {{&query, 0}, {&output, 0}, {&block_tables, 0}, {&context_lens, 0}});
+        const auto heads = serving_known_equal_group({{&query, 1}, {&output, 1}});
+        for (const auto* extent : {&query, &output}) {
+            serving_known_range(*extent, 0, 1, UINT32_MAX);
+            serving_known_range(*extent, 1, 1, UINT32_MAX);
+        }
+        serving_known_range(block_tables, 0, 1, UINT32_MAX);
+        serving_known_range(block_tables, 1, 1, INT32_MAX / block_size);
+        serving_known_range(context_lens, 0, 1, UINT32_MAX);
+        for (const auto* packet : {&key_packets, &value_packets}) {
+            serving_known_range(*packet, 0, 1, UINT32_MAX);
+            serving_known_range(*packet, 2, 1, UINT32_MAX);
+            check_dimension(*packet, 1, block_size / e8_decode::kRows);
+            check_dimension(*packet, 3, e8_packet_abi::kPacketBytes);
+        }
+        for (std::int64_t dimension = 0; dimension < key_packets.dim(); ++dimension)
+            serving_known_equal(key_packets, dimension, value_packets, dimension);
+        const auto kv_heads = serving_known_equal_group({{&key_packets, 2}, {&value_packets, 2}});
+        const auto blocks = serving_known_equal_group({{&key_packets, 0}, {&value_packets, 0}});
+        const auto max_blocks = block_tables.sym_size(1).maybe_as_int();
+        TORCH_CHECK(!heads || !kv_heads || *heads % *kv_heads == 0,
+                    "symbolic E8 query heads must be a multiple of KV heads");
+        if (tokens && kv_heads) {
+            TORCH_CHECK(splits <= e8_serving::split_capacity(static_cast<std::uint32_t>(*tokens),
+                                                            static_cast<std::uint32_t>(*kv_heads),
+                                                            static_cast<std::uint32_t>(aic_core_count)),
+                        "symbolic E8 splits exceed available AIC capacity");
+        }
+        if (tokens && heads && kv_heads && blocks && max_blocks) {
+            const e8_serving::DecodeLaunch launch{
+                static_cast<std::uint32_t>(*tokens), static_cast<std::uint32_t>(*heads),
+                static_cast<std::uint32_t>(*kv_heads), static_cast<std::uint32_t>(block_size),
+                static_cast<std::uint32_t>(*blocks), static_cast<std::uint32_t>(*max_blocks),
+                static_cast<std::uint32_t>(splits), static_cast<std::uint32_t>(aic_core_count),
+                static_cast<float>(scale)};
+            TORCH_CHECK(e8_serving::valid_geometry(launch), "invalid symbolic E8 serving geometry");
+            const auto scratch_size = scratch.sym_size(0).maybe_as_int();
+            TORCH_CHECK(!scratch_size ||
+                            static_cast<std::uint64_t>(*scratch_size) >= e8_serving::scratch_layout(launch).bytes,
+                        "symbolic E8 serving scratch is too small for the capacity plan");
+        }
+        for (const auto* operand : operands)
+            TORCH_CHECK(operand->device() == query.device(), "E8 decode tensor devices differ");
+        return;
+    }
+    validate_serving_decode(query, key_packets, value_packets, block_tables, context_lens, scratch,
+                            output, block_size, splits, aic_core_count, scale);
 }
 
 static void validate_reader(const at::Tensor& query, const at::Tensor& key_packets,

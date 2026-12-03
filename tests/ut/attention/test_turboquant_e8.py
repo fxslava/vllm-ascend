@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 import inspect
-import re
 import struct
 from hashlib import sha256
 from types import SimpleNamespace
@@ -8,6 +7,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
+import regex as re
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -73,8 +73,11 @@ def test_e8_refuses_native_nibble_buffers(fn, args):
 def test_e8_schema_call_order_mutation_and_meta_registration():
     text = _source("turboquant_e8_ops")
     schemas = _schemas("turboquant_e8_ops")
-    assert set(schemas) == {"reader", "dequant", "dequant_packet"}
+    assert set(schemas) == {"reader", "dequant", "dequant_packet", "scatter", "decode", "scratch_bytes"}
     for name, schema in schemas.items():
+        if name == "scratch_bytes":
+            assert [str(result.type) for result in schema.returns] == ["int"]
+            continue
         fn = getattr(e8, name)
         assert [a.name for a in schema.arguments] == list(inspect.signature(fn).parameters)
         assert not schema.returns
@@ -90,10 +93,13 @@ def test_e8_schema_call_order_mutation_and_meta_registration():
     for name in ("dequant", "dequant_packet"):
         writes = {a.name for a in schemas[name].arguments if a.alias_info and a.alias_info.is_write}
         assert writes == {"bf16", "int8"}
+    for name, expected in (("scatter", {"key_packets", "value_packets"}), ("decode", {"scratch", "output"})):
+        writes = {a.name for a in schemas[name].arguments if a.alias_info and a.alias_info.is_write}
+        assert writes == expected
 
 
 def test_e8_runtime_wrappers_do_not_allocate_or_copy():
-    for fn in (e8.reader, e8.dequant, e8.dequant_packet):
+    for fn in (e8.reader, e8.dequant, e8.dequant_packet, e8.scatter, e8.decode):
         source = inspect.getsource(fn)
         assert not re.search(r"\.(empty|zeros|tensor|to|cpu|clone|contiguous)\(", source)
 
@@ -155,6 +161,26 @@ def test_e8_cpu_encoder_matches_revision2_oracle_bytes():
     assert decoded.dtype == torch.bfloat16
     assert torch.equal(decoded[0], torch.zeros(256, dtype=torch.bfloat16))
     assert torch.equal(decoded[2], torch.tensor([1, -1, 0, -1, 0, -1, 1, -1], dtype=torch.bfloat16).repeat(32))
+
+
+def test_e8_device_search_matches_independent_encoder_and_rotation():
+    channels = torch.arange(256)
+    values = torch.stack((torch.zeros(256), ((channels * 29 + 3) % 227 - 113).float() / 8))
+    codec = turboquant_v1.TurboQuantEmulator(256, torch.device("cpu"))
+    rotated = codec.rotate(values)
+    expected_labels, expected_scales = turboquant_reference_cache.encode_e8_rotated(rotated)
+    labels, scales = turboquant_reference_cache.encode_e8_rotated_device(
+        rotated, turboquant_reference_cache.e8_encoder_codebook(values.device)
+    )
+    assert torch.equal(labels.view(torch.uint16), expected_labels)
+    assert torch.equal(scales, expected_scales)
+    torch.testing.assert_close(codec.inverse_rotate(rotated * codec.inv_sqrt_len), values, rtol=0, atol=0)
+    packets = torch.zeros((1, 4352), dtype=torch.uint8)
+    packets[:, :128] = labels.view(torch.uint8).reshape(1, -1)
+    packets[:, 4096:4104] = scales.view(torch.uint8).reshape(1, -1)
+    packet_labels, packet_scales = e8.unpack_packets(packets)
+    assert torch.equal(packet_labels[0, :2], expected_labels)
+    assert torch.equal(packet_scales[0, :2], expected_scales)
 
 
 def test_e8_device_activations_refused_without_touching_packets():

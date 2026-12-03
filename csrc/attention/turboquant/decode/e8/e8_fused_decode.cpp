@@ -36,33 +36,69 @@ __simt_callee__ inline void StoreCoordinate(unsigned block, int doubled, float s
     if (witness) witness[row * 256 + channel] = rounded;
 }
 
-template <bool Value>
-__simt_callee__ inline void DecodeBlock(unsigned block, __ubuf__ const std::uint16_t* labels,
-                                        __ubuf__ const float* scales, __ubuf__ float* packed,
-                                        __gm__ bfloat16_t* witness, unsigned live_rows) {
-    const unsigned row = block / 32;
-    const bool live = row < live_rows;
-    const unsigned label = live ? labels[block] : 0;
-    const float scale = live ? scales[row] : 0.0f;
-    const auto q = e8_parallel::Decode(label);
-    StoreCoordinate<Value, 0>(block, q.a, scale, live, packed, witness);
-    StoreCoordinate<Value, 1>(block, q.b, scale, live, packed, witness);
-    StoreCoordinate<Value, 2>(block, q.c, scale, live, packed, witness);
-    StoreCoordinate<Value, 3>(block, q.d, scale, live, packed, witness);
-    StoreCoordinate<Value, 4>(block, q.e, scale, live, packed, witness);
-    StoreCoordinate<Value, 5>(block, q.f, scale, live, packed, witness);
-    StoreCoordinate<Value, 6>(block, q.g, scale, live, packed, witness);
-    StoreCoordinate<Value, 7>(block, q.h, scale, live, packed, witness);
+template <bool Value, unsigned Coordinate>
+__simt_callee__ inline void ZeroCoordinate(unsigned block, __ubuf__ float* packed,
+                                           __gm__ bfloat16_t* witness) {
+    const unsigned row = block / 32, channel = (block % 32) * 8 + Coordinate;
+    const unsigned dst = Value ? (row / 8) * 256 * 8 + channel * 8 + row % 8
+                               : (channel / 8) * (kKeyGroupStrideBytes / 4) + row * 8 + channel % 8;
+    packed[dst] = 0.0f;
+    if (witness) witness[row * 256 + channel] = static_cast<bfloat16_t>(0.0f);
 }
 
 template <bool Value>
+__simt_callee__ inline void ZeroTailBlock(unsigned block, unsigned live_rows, __ubuf__ float* packed,
+                                         __gm__ bfloat16_t* witness) {
+    if (block / 32 >= live_rows) {
+        ZeroCoordinate<Value, 0>(block, packed, witness);
+        ZeroCoordinate<Value, 1>(block, packed, witness);
+        ZeroCoordinate<Value, 2>(block, packed, witness);
+        ZeroCoordinate<Value, 3>(block, packed, witness);
+        ZeroCoordinate<Value, 4>(block, packed, witness);
+        ZeroCoordinate<Value, 5>(block, packed, witness);
+        ZeroCoordinate<Value, 6>(block, packed, witness);
+        ZeroCoordinate<Value, 7>(block, packed, witness);
+    }
+}
+
+template <bool Value>
+__simt_callee__ inline void DecodeBlock(unsigned block, __ubuf__ const std::uint16_t* labels,
+                                        __ubuf__ const float* scales, __ubuf__ float* packed,
+                                        __gm__ bfloat16_t* witness) {
+    const unsigned row = block / 32;
+    const unsigned label = labels[block];
+    const float scale = scales[row];
+    const auto q = e8_parallel::Decode(label);
+    StoreCoordinate<Value, 0>(block, q.a, scale, true, packed, witness);
+    StoreCoordinate<Value, 1>(block, q.b, scale, true, packed, witness);
+    StoreCoordinate<Value, 2>(block, q.c, scale, true, packed, witness);
+    StoreCoordinate<Value, 3>(block, q.d, scale, true, packed, witness);
+    StoreCoordinate<Value, 4>(block, q.e, scale, true, packed, witness);
+    StoreCoordinate<Value, 5>(block, q.f, scale, true, packed, witness);
+    StoreCoordinate<Value, 6>(block, q.g, scale, true, packed, witness);
+    StoreCoordinate<Value, 7>(block, q.h, scale, true, packed, witness);
+}
+
+template <bool Value, bool ZeroInactive = true>
 __simt_vf__ __launch_bounds__(256) inline void DecodePacked(__ubuf__ std::uint16_t* labels,
                                                             __ubuf__ float* scales, __ubuf__ float* packed,
                                                             __gm__ bfloat16_t* witness, unsigned live_rows) {
-    DecodeBlock<Value>(threadIdx.x, labels, scales, packed, witness, live_rows);
-    DecodeBlock<Value>(threadIdx.x + 256, labels, scales, packed, witness, live_rows);
-    DecodeBlock<Value>(threadIdx.x + 512, labels, scales, packed, witness, live_rows);
-    DecodeBlock<Value>(threadIdx.x + 768, labels, scales, packed, witness, live_rows);
+    const unsigned block = threadIdx.x;
+    if constexpr (ZeroInactive) {
+        ZeroTailBlock<Value>(block, live_rows, packed, witness);
+        ZeroTailBlock<Value>(block + 256, live_rows, packed, witness);
+        ZeroTailBlock<Value>(block + 512, live_rows, packed, witness);
+        ZeroTailBlock<Value>(block + 768, live_rows, packed, witness);
+    }
+    const unsigned live_blocks = live_rows * 32;
+    if (block >= live_blocks) return;
+    DecodeBlock<Value>(block, labels, scales, packed, witness);
+    if (block + 256 >= live_blocks) return;
+    DecodeBlock<Value>(block + 256, labels, scales, packed, witness);
+    if (block + 512 >= live_blocks) return;
+    DecodeBlock<Value>(block + 512, labels, scales, packed, witness);
+    if (block + 768 >= live_blocks) return;
+    DecodeBlock<Value>(block + 768, labels, scales, packed, witness);
 }
 template <unsigned Step>
 __simt_callee__ inline void PackQuerySlice(__ubuf__ float* raw, __ubuf__ float* packed) {
@@ -199,11 +235,21 @@ __aicore__ inline void StagePlane(VectorBuffers& b, __gm__ std::uint8_t* packets
     Sync<AscendC::HardEvent::MTE2_V>();
     const unsigned begin = owner * 32;
     const unsigned local_valid = valid > begin ? (valid - begin < 32 ? valid - begin : 32) : 0;
-    asc_vf_call<DecodePacked<(Plane == 1)>>(
-        dim3(256), reinterpret_cast<__ubuf__ std::uint16_t*>(b.labels[Slot][Plane].GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float*>(b.scales[Slot][Plane].GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float*>(b.packed[Slot][Plane].GetPhyAddr()), witness ? witness + begin * 256 : nullptr,
-        local_valid);
+    if (local_valid < kHalfRows && !witness) {
+        constexpr unsigned packed_elements = (Plane == 0 ? kKeyPackedAllocation : kPackedAllocation) / sizeof(float);
+        AscendC::Duplicate(b.packed[Slot][Plane], 0.0f, packed_elements);
+        Sync<AscendC::HardEvent::V_S>();
+        asc_vf_call<DecodePacked<(Plane == 1), false>>(
+            dim3(256), reinterpret_cast<__ubuf__ std::uint16_t*>(b.labels[Slot][Plane].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float*>(b.scales[Slot][Plane].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float*>(b.packed[Slot][Plane].GetPhyAddr()), nullptr, local_valid);
+    } else {
+        asc_vf_call<DecodePacked<(Plane == 1)>>(
+            dim3(256), reinterpret_cast<__ubuf__ std::uint16_t*>(b.labels[Slot][Plane].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float*>(b.scales[Slot][Plane].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ float*>(b.packed[Slot][Plane].GetPhyAddr()),
+            witness ? witness + begin * 256 : nullptr, local_valid);
+    }
     AscendC::DataSyncBarrier<AscendC::MemDsbT::ALL>();
     Sync<AscendC::HardEvent::V_MTE3>();
     if constexpr (Plane == 0) {
@@ -427,6 +473,11 @@ extern "C" __global__ __aicore__ void e8_fused_decode_fp32(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     AscendC::InitSocState();
     using namespace e8_decode;
+    AscendC::GlobalTensor<std::uint8_t> input_anchor;
+    input_anchor.SetGlobalBuffer(reinterpret_cast<__gm__ std::uint8_t*>(tasks ? tasks : query));
+    AscendC::DataCacheCleanAndInvalid<std::uint8_t, AscendC::CacheLine::ENTIRE_DATA_CACHE,
+        AscendC::DcciDst::CACHELINE_OUT>(input_anchor);
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
     const auto block = static_cast<std::uint32_t>(AscendC::GetBlockIdx() / AscendC::GetSubBlockNum());
     __ubuf__ std::uint8_t arena[kUbStorageBytes] __attribute__((aligned(32)));
     const auto ub_base = static_cast<std::uint32_t>(reinterpret_cast<std::uint64_t>(arena));
@@ -501,6 +552,8 @@ extern "C" __global__ __aicore__ void e8_splitk_reduce_fp32(GM_ADDR workspace, G
 
 #elif defined(ASCEND_MICRO_CANN_LAUNCH)
 #include "kernel_operator.h"
+#include "../../common/turboquant_capacity.h"
+#include <algorithm>
 #include <stdexcept>
 extern "C" __global__ __aicore__ void e8_fused_decode_fp32(
     GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR,
@@ -510,7 +563,12 @@ extern "C" void launch_e8_fused_decode_fp32(void* stream, const e8_decode::Launc
                                             const e8_decode::Buffers* b) {
     if (!c || !b || !e8_decode::valid_launch(*c, *b))
         throw std::invalid_argument("invalid E8 batched Split-K launch");
-    const auto reader_grid = e8_decode::launch_grid(e8_decode::task_count(*c));
+    std::int32_t device = 0;
+    if (aclrtGetDevice(&device) != ACL_SUCCESS || device < 0)
+        throw std::runtime_error("E8 current device query failed");
+    const auto capacity = std::min(c->aic_core_count,
+        ascend_micro::fused_decode::decode_hardware_capacity(static_cast<std::uint32_t>(device), stream));
+    const auto reader_grid = e8_decode::launch_grid(e8_decode::task_count(*c), capacity);
     e8_fused_decode_fp32<<<reader_grid, nullptr, stream>>>(
         static_cast<std::uint8_t*>(b->key_packets), static_cast<std::uint8_t*>(b->value_packets),
         static_cast<std::uint8_t*>(b->packet_offsets), static_cast<std::uint8_t*>(b->query_padded),
@@ -521,7 +579,7 @@ extern "C" void launch_e8_fused_decode_fp32(void* stream, const e8_decode::Launc
         e8_decode::task_count(*c), reader_grid, static_cast<uint32_t>(c->single_pass), c->attention_scale);
     if (c->splits > 1 && !c->single_pass) {
         const auto heads = e8_decode::head_count(*c);
-        const auto grid = e8_decode::launch_grid(heads);
+        const auto grid = e8_decode::launch_grid(heads, capacity);
         e8_splitk_reduce_fp32<<<grid, nullptr, stream>>>(
             static_cast<std::uint8_t*>(b->workspace), static_cast<std::uint8_t*>(b->output),
             heads, c->splits, grid);

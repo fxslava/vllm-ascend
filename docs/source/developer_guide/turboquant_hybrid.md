@@ -1,5 +1,8 @@
 # TurboQuant BF16 sink and tail
 
+For E8 without BF16 sink/tail storage, use the
+[standalone E8 packet path](turboquant_e8_standalone.md).
+
 The optional hybrid backend retains the first 128 tokens and two trailing
 128-token blocks in BF16. Completed older blocks use the existing TurboQuant
 Lloyd-Max 4-bit or E8 packet layout. All changes are Python; the native operator

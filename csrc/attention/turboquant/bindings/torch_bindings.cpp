@@ -49,6 +49,18 @@ TORCH_LIBRARY_FRAGMENT(turboquant_ops, ops) {
 }
 
 TORCH_LIBRARY_FRAGMENT(turboquant_e8_ops, ops) {
+    ops.def("scratch_bytes(int tokens, int heads, int kv_heads, int block_size, int max_blocks, "
+            "int splits, int aic_core_count) -> int");
+    ops.impl("scratch_bytes", &vllm_ascend::turboquant_e8::scratch_bytes);
+    ops.def("scatter(Tensor labels, Tensor scales, Tensor slot_mapping, Tensor! key_packets, "
+            "Tensor! value_packets, int block_size, int aic_core_count) -> ()");
+    ops.impl("scatter", c10::kPrivateUse1, &vllm_ascend::turboquant_e8::scatter);
+    ops.impl("scatter", c10::kMeta, &vllm_ascend::turboquant_e8::scatter_meta);
+    ops.def("decode(Tensor query, Tensor key_packets, Tensor value_packets, Tensor block_tables, "
+            "Tensor context_lens, Tensor! scratch, Tensor! output, int block_size, int splits, "
+            "int aic_core_count, float scale) -> ()");
+    ops.impl("decode", c10::kPrivateUse1, &vllm_ascend::turboquant_e8::decode);
+    ops.impl("decode", c10::kMeta, &vllm_ascend::turboquant_e8::decode_meta);
     ops.def(
         "reader(Tensor query, Tensor key_packets, Tensor value_packets, Tensor packet_offsets, "
         "Tensor! output, Tensor! key_witness, Tensor! value_witness, Tensor! score_witness, "

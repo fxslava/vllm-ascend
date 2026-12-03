@@ -41,6 +41,7 @@ DEVICE_FREE_TESTS = (
     "test_turboquant_hybrid_qwen.py",
     "test_turboquant_swa_sink_ownership.py",
     "test_turboquant_e8.py",
+    "test_turboquant_e8_standalone.py",
     "test_turboquant_op_schemas.py",
     "test_turboquant_capture_contract.py",
     "test_turboquant_host_graph.py",

@@ -136,13 +136,16 @@ env_variables: dict[str, Callable[[], Any]] = {
     # and the fused decode's DecodeUnpack::kLloydMaxLut. The two sides must
     # agree: a cache written at one quant_mode and decoded at the other
     # produces plausible-looking wrong numbers. 2: E8 with 64-row packets
-    # containing UINT16 labels and embedded FP32 scales. E8 device writes
-    # require a verified encoder; E8 readers accept host-packed packets.
+    # containing UINT16 labels and embedded FP32 scales. E8 device writes use
+    # the warmed device codebook search followed by native packet scatter;
+    # E8 readers also accept host-packed packets.
     # TURBOQUANT_QUANT_MODE avoids core vLLM's VLLM_* environment namespace.
     # Valid values (case insensitive): 0/UNIFORM (default), 1/INT4/LM4, 2/E8.
     # Not sensitive. Keep the legacy alias for existing launchers; conflicting
     # settings are errors. Use --kv-cache-dtype auto and ENABLE_TURBOQUANT=1;
-    # live E8 serving also requires additional_config.turboquant_hybrid=true.
+    # standalone live E8 requires registered packet scatter/decode operators
+    # and TURBOQUANT_KERNEL_STAGES=scatter,decode. The optional
+    # additional_config.turboquant_hybrid enables BF16 sink/tail storage.
     "TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
     "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
     # Log each TurboQuant dispatch with tensor shape, stride, dtype, device and

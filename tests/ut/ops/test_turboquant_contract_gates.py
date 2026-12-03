@@ -46,6 +46,7 @@ GATES = (
     "test_decode_reduce",
     "e8_decode_cpu_check",
     "e8_layout_check",
+    "e8_serving_contract",
     "test_launch_abi",
 )
 

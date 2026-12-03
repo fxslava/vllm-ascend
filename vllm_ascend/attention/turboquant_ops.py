@@ -112,7 +112,7 @@ def turboquant_decode_graph_supported() -> bool:
     """
     config = TurboQuantOpsConfig.from_env()
     if config.uses_e8:
-        return False
+        return turboquant_e8_standalone_supported(config)
     if not all(config.enables(stage) for stage in (TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)):
         return False
     load_turboquant_extension()
@@ -125,6 +125,19 @@ def turboquant_decode_graph_supported() -> bool:
             TURBOQUANT_OP_AIC_CAPACITY,
         )
     )
+
+
+def turboquant_e8_standalone_supported(config: TurboQuantOpsConfig | None = None) -> bool:
+    """Require both packet-native serving operators before enabling live E8."""
+    config = TurboQuantOpsConfig.from_env() if config is None else config
+    if not config.uses_e8 or not all(
+        config.enables(stage) for stage in (TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)
+    ):
+        return False
+    load_turboquant_extension()
+    return all(
+        _is_op_registered(turboquant_e8.E8_OPS_NAMESPACE, name) for name in ("scatter", "decode", "scratch_bytes")
+    ) and (_is_op_registered(config.ops_namespace, TURBOQUANT_OP_AIC_CAPACITY))
 
 
 def turboquant_aic_capacity(device: torch.device, namespace: str) -> int:
@@ -158,6 +171,7 @@ class TurboQuantOpsAdapter:
         self._e8_encoder_codebook: tuple[torch.Tensor, torch.Tensor] | None = None
         self._aic_capacity: int | None = None
         self._missing_kernels: set[str] = set()
+        self.standalone_e8 = turboquant_e8_standalone_supported(self.config)
         if self.config.kernel_stages:
             load_turboquant_extension()
             if not self.config.uses_e8:
@@ -316,6 +330,44 @@ class TurboQuantOpsAdapter:
         if codebook is None or codebook[0].device != key.device:
             codebook = self._e8_encoder_codebook = turboquant_reference_cache.e8_encoder_codebook(key.device)
         turboquant_reference_cache.write_e8_block(key, value, key_cache, value_cache, destination, emulator, codebook)
+
+    def prepare_e8_encoder(self, device: torch.device) -> None:
+        """Materialize the search codebook during warmup, before graph capture."""
+        if self._e8_encoder_codebook is None or self._e8_encoder_codebook[0].device != device:
+            if _stream_is_capturing():
+                raise RuntimeError("TurboQuant E8 encoder codebook must be warmed before graph capture")
+            self._e8_encoder_codebook = turboquant_reference_cache.e8_encoder_codebook(device)
+
+    def write_e8_slots(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        emulator: TurboQuantEmulator,
+        aic_capacity: int | None = None,
+    ) -> None:
+        """Encode on device and scatter complete labels/scales into packet rows."""
+        if not self.standalone_e8:
+            turboquant_reference_cache.write_e8_slots(key, value, key_cache, value_cache, slot_mapping, emulator)
+            return
+        self.prepare_e8_encoder(key.device)
+        if aic_capacity is None:
+            if self._aic_capacity is None:
+                self._aic_capacity = turboquant_aic_capacity(key.device, self.config.ops_namespace)
+            aic_capacity = self._aic_capacity
+        rotated = emulator.rotate(torch.stack((key, value)))
+        labels, scales = turboquant_reference_cache.encode_e8_rotated_device(rotated, self._e8_encoder_codebook)
+        turboquant_e8.scatter(
+            labels,
+            scales,
+            slot_mapping.to(torch.int64),
+            key_cache,
+            value_cache,
+            key_cache.shape[1] * E8_PACKET_ROWS,
+            aic_capacity,
+        )
 
     def rotate(self, activations: torch.Tensor, emulator: TurboQuantEmulator) -> torch.Tensor:
         if self.has_kernel(TURBOQUANT_OP_ROTATE):
