@@ -34,6 +34,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 # exists for. test_turboquant_live_write_npu.py is deliberately absent: it is
 # the live writer gate and needs real hardware.
 DEVICE_FREE_TESTS = (
+    "test_swa_sink_prefill.py",
     "test_turboquant_capacity_plan.py",
     "test_causal_conv1d_update_device_free.py",
     "test_turboquant_hybrid_config.py",

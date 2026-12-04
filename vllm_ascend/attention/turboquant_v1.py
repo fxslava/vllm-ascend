@@ -26,6 +26,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionState,
     AscendMetadata,
 )
+from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillPlan, SwaSinkPrefillRequest, prefill_tiles
 from vllm_ascend.attention.turboquant_codec import (
     TurboQuantEmulator,
     turboquant_pi_signs,
@@ -645,15 +646,67 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             )
             notify_kv_cache_written()
         rotated_query = emulator.rotate(query[:live_queries]) * emulator.inv_sqrt_len
-        for request in plan.requests:
+        swa_plan = getattr(attn_metadata, "swa_sink_prefill", None)
+        for index, request in enumerate(plan.requests):
             rows = slice(request.query_start, request.query_end)
             request_query = rotated_query[rows]
-            if request.reader_offsets is not None and plan.reader_buffers is not None:
+            if swa_plan is not None and swa_plan.requests[index].apply_window:
+                # The single-query reader has no per-row visibility operand.
+                # Dequantize with the existing packet scales, then apply the
+                # same absolute-position mask as BF16 and LM4 prefill.
+                dense_key, dense_value = (self.adapter.read_e8_packets(plane, request) for plane in kv_cache)
+                self._run_swa_sink_dense_prefill(
+                    rotated_query, dense_key, dense_value, output, swa_plan, swa_plan.requests[index]
+                )
+            elif request.reader_offsets is not None and plan.reader_buffers is not None:
                 self._e8_fused_attention(request_query, kv_cache, request, plan.reader_buffers, output[rows])
             else:
                 output[rows].copy_(self._e8_dense_attention(request_query, kv_cache, request, attn_metadata.causal))
         output[:live_queries].copy_(emulator.inverse_rotate(output[:live_queries]))
         output[live_queries:].zero_()
+        return output
+
+    def _run_swa_sink_dense_prefill(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        plan: SwaSinkPrefillPlan,
+        request: SwaSinkPrefillRequest,
+    ) -> None:
+        for rows, mask in prefill_tiles(plan, request):
+            tile_query = query[rows]
+            context = self._run_dense_attention(
+                query=tile_query.to(key.dtype),
+                key=key,
+                value=value,
+                input_layout="TND",
+                actual_seq_lengths=[rows.stop - rows.start],
+                actual_seq_lengths_kv=[request.context_length],
+                atten_mask=mask,
+                sparse_mode=0,
+            )
+            output[rows].copy_(context.view(-1, self.num_heads, self.head_size))
+
+    def _forward_turboquant_swa_sink_prefill(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        plan = attn_metadata.swa_sink_prefill
+        no_cache = attn_metadata.attn_state == AscendAttentionState.PrefillNoCache
+        if not no_cache:
+            key, value = self._gather_dense_kv(attn_metadata, len(plan.requests), query.dtype)
+        for index, request in enumerate(plan.requests):
+            rows = slice(request.query_start, request.query_end)
+            request_key = key[rows] if no_cache else key[index, : request.context_length]
+            request_value = value[rows] if no_cache else value[index, : request.context_length]
+            self._run_swa_sink_dense_prefill(query, request_key, request_value, output, plan, request)
+        output[attn_metadata.num_actual_tokens :].zero_()
         return output
 
     def _e8_fused_attention(
@@ -1182,6 +1235,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
     ) -> torch.Tensor:
+        if getattr(attn_metadata, "swa_sink_prefill", None) is not None:
+            return self._forward_turboquant_swa_sink_prefill(query, key, value, attn_metadata, output)
         if attn_metadata.attn_state == AscendAttentionState.PrefillNoCache:
             return self._forward_prefill_no_cache(query, key, value, attn_metadata, output)
         if attn_metadata.attn_state == AscendAttentionState.DecodeOnly:

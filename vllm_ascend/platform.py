@@ -1314,6 +1314,9 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
         turboquant_quant_mode,
     )
 
+    from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
+
+    SwaSinkPrefillConfig.from_vllm_config(vllm_config)
     hybrid = turboquant_hybrid_enabled(vllm_config)
     mode = turboquant_quant_mode()
     if not turboquant_enabled():

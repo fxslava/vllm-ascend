@@ -48,6 +48,13 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
     is_pcp_decode_sharding_enabled,
 )
+from vllm_ascend.attention.swa_sink_prefill import (
+    SWA_SINK_PREFILL_DENSE_BLOCK_SIZE,
+    SwaSinkPrefillBuffers,
+    SwaSinkPrefillConfig,
+    SwaSinkPrefillPlan,
+    prefill_tiles,
+)
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     _select_seq_lens,
@@ -178,6 +185,7 @@ class AscendMetadata:
     num_decode_tokens: int = 0
     num_prefills: int = 0
     num_decodes: int = 0
+    swa_sink_prefill: SwaSinkPrefillPlan | None = None
 
     # The sequence length per sequence. Sequence length means the computed
     # tokens + new tokens (is None if it is a decoding).
@@ -281,6 +289,10 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         scheduler_config = vllm_config.scheduler_config
         self.chunked_prefill_enabled = scheduler_config.enable_chunked_prefill
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
+        swa_sink = SwaSinkPrefillConfig.from_vllm_config(vllm_config)
+        self._swa_sink_prefill_buffers = (
+            SwaSinkPrefillBuffers(swa_sink, self.model_config.max_model_len, device) if swa_sink.enabled else None
+        )
 
     @classmethod
     def get_cudagraph_support(
@@ -290,6 +302,8 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
     ) -> AttentionCGSupport:
         # Explicit override in case the underlying builder specialized this getter.
         # @override omitted only because of mypy limitation due to type variable.
+        if SwaSinkPrefillConfig.from_vllm_config(vllm_config).enabled:
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
         return AttentionCGSupport.ALWAYS
 
     def reorder_batch(self, input_batch, scheduler_output: "SchedulerOutput") -> bool:
@@ -405,6 +419,12 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             num_decodes=num_decodes,
             num_prefills=num_prefills,
         )
+        swa_sink_prefill = None
+        swa_buffers = getattr(self, "_swa_sink_prefill_buffers", None)
+        if swa_buffers is not None and attn_state != AscendAttentionState.DecodeOnly:
+            swa_sink_prefill = swa_buffers.build(
+                actual_seq_lengths_q, seq_lens_list, num_decodes, num_actual_tokens, common_attn_metadata.causal
+            )
         attn_metadata = self.metadata_cls(
             num_actual_tokens=num_actual_tokens,
             num_decode_tokens=num_decode_tokens,
@@ -424,6 +444,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             num_decodes=num_decodes,
             causal=common_attn_metadata.causal,
             model_runner_type=self.model_config.runner_type,
+            swa_sink_prefill=swa_sink_prefill,
             **backend_metadata,
         )
         if self.pcp_enabled:
@@ -588,6 +609,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
         self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
         self.sinks = sinks
+        swa_sink = SwaSinkPrefillConfig.from_vllm_config(self.vllm_config)
+        if swa_sink.enabled:
+            if attn_type != AttentionType.DECODER:
+                raise ValueError("swa_sink_prefill requires causal decoder attention")
+            if alibi_slopes is not None or sliding_window is not None or sinks is not None or logits_soft_cap:
+                raise ValueError(
+                    "swa_sink_prefill cannot be combined with ALiBi, model sliding_window, "
+                    "learnable sinks or logits_soft_cap"
+                )
+            if self.kv_cache_dtype not in (torch.float16, torch.bfloat16):
+                raise ValueError("swa_sink_prefill requires a floating-point KV cache or the TurboQuant backend")
         self.layerIndex = 0
         # Some mixed-attention models cannot rely on the iteration order of
         # attn_metadata during graph replay. Record the captured layer name only
@@ -1245,6 +1277,48 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
         return query, cache_key, cache_value, output
 
+    def _forward_swa_sink_prefill(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        plan = attn_metadata.swa_sink_prefill
+        assert plan is not None
+        if _EXTRA_CTX.capturing:
+            raise RuntimeError("swa_sink_prefill requires eager prefill attention")
+        no_cache = attn_metadata.attn_state == AscendAttentionState.PrefillNoCache
+        if not no_cache:
+            key, value, block_size, block_table, _ = self._get_fia_params(key, value, attn_metadata, kv_cache)
+        for index, request in enumerate(plan.requests):
+            request_rows = slice(request.query_start, request.query_end)
+            request_key = key[request_rows] if no_cache else key
+            request_value = value[request_rows] if no_cache else value
+            for rows, mask in prefill_tiles(plan, request):
+                # The explicit mask uses absolute request positions. FIA must
+                # not rebase causality to the end of each query tile.
+                context, _ = torch_npu.npu_fused_infer_attention_score(
+                    query=query[rows],
+                    key=request_key,
+                    value=request_value,
+                    input_layout="TND",
+                    num_heads=self.num_heads,
+                    num_key_value_heads=self.num_kv_heads,
+                    scale=self.scale,
+                    atten_mask=mask,
+                    sparse_mode=0,
+                    actual_seq_lengths=[rows.stop - rows.start],
+                    actual_seq_lengths_kv=[request.context_length],
+                    block_table=None if no_cache else block_table[index : index + 1],
+                    block_size=SWA_SINK_PREFILL_DENSE_BLOCK_SIZE if no_cache else block_size,
+                )
+                output[rows].copy_(context.view(-1, self.num_heads, self.head_size))
+        output[attn_metadata.num_actual_tokens :].zero_()
+        return output
+
     def forward_impl(
         self,
         query: torch.Tensor,
@@ -1255,6 +1329,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         output: torch.Tensor,
     ):
         with attention_transfer_window():
+            if getattr(attn_metadata, "swa_sink_prefill", None) is not None:
+                return self._forward_swa_sink_prefill(query, key, value, kv_cache, attn_metadata, output)
             num_tokens = query.shape[0]
 
             if (
