@@ -254,6 +254,27 @@ class _GraphMode(Enum):
         return self not in (self.NONE, self.PIECEWISE)
 
 
+@pytest.mark.parametrize("swa_sink", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_bf16_full_graph_config_keeps_swa_prefill_outside_full_capture(monkeypatch, swa_sink, compiled):
+    config_module = sys.modules.get("vllm.config", ModuleType("vllm.config"))
+    monkeypatch.setitem(sys.modules, "vllm.config", config_module)
+    monkeypatch.setattr(config_module, "CompilationMode", SimpleNamespace(VLLM_COMPILE=1), raising=False)
+    compilation_module = ModuleType("vllm.config.compilation")
+    compilation_module.CUDAGraphMode = _GraphMode
+    monkeypatch.setitem(sys.modules, "vllm.config.compilation", compilation_module)
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "0")
+    config = _engine_config()
+    config.additional_config = {"swa_sink_prefill": {"enabled": swa_sink}}
+    config.compilation_config = SimpleNamespace(
+        cudagraph_mode=_GraphMode.FULL, mode=int(compiled), pass_config=SimpleNamespace(fuse_attn_quant=True)
+    )
+    _platform_function("_apply_turboquant_graph_mode")(config)
+    expected = _GraphMode.FULL_AND_PIECEWISE if compiled else _GraphMode.FULL_DECODE_ONLY
+    assert config.compilation_config.cudagraph_mode is (expected if swa_sink else _GraphMode.FULL)
+    assert config.compilation_config.pass_config.fuse_attn_quant is not swa_sink
+
+
 @pytest.mark.parametrize("mode", ["LM4", "E8"])
 def test_standalone_full_and_piecewise_preserves_async_block_1024(monkeypatch, mode):
     from vllm_ascend.attention import turboquant_ops

@@ -43,10 +43,39 @@ windows, learnable softmax sinks and logits soft caps. The legacy
 that policy retains exact BF16 sink/tail pages and still attends to compressed
 history. Its name does not describe the visibility mask implemented here.
 
-Prefill runs eagerly. Existing single-token decode graph support is retained.
 Prompt continuations, including one-token remainders after a cache hit, use
 SWA + sink visibility. Generation decodes retain full causal history, including
-in a mixed batch. A mixed batch containing prompt tokens runs eagerly.
+in a mixed batch.
+
+## ACLGraph on the v1 runner
+
+Use `PIECEWISE` with `VLLM_COMPILE` for prefill model graphs, or
+`FULL_AND_PIECEWISE` to also use FULL graphs for supported uniform
+single-token decode. Both use the opaque attention split. The model
+partitions replay on padded token buckets, and the attention split reads
+current request metadata and writes the caller-provided output in place.
+Cache ingestion, mask construction and cache reads run eagerly at this
+split. The eager staging cap does not limit the graph's query-token buckets.
+A step above the capture sizes runs eagerly.
+
+| KV and attention mode | PIECEWISE prefill | FULL prefill attention |
+| --- | --- | --- |
+| Standard BF16, SWA + sink off | Model partitions | Existing FIA graph path on supported backends |
+| Standalone SWA + sink | Model partitions | Requires static mask and attention launch support |
+| SWA + sink with E8 | Model partitions | Also requires graph-safe encoding, packet staging and a multi-query masked reader |
+| SWA + sink with LM4 | Model partitions | Also requires static strip/scatter and workspace contracts for reconstruction |
+
+With SWA + sink or TurboQuant, a compiled `FULL` request resolves to
+`FULL_AND_PIECEWISE` when FULL decode is supported. Without piecewise
+compilation it resolves to `FULL_DECODE_ONLY` in that case. TurboQuant
+without supported native decode uses PIECEWISE or eager execution.
+The attention/quantization fusion pass is disabled for these
+configurations when it could remove the attention split.
+
+A one-token prompt continuation uses the non-uniform dispatch key even
+when its padded size matches a decode bucket. PIECEWISE keys omit request
+count. Native FULL decode uses separate uniform keys. Explicit eager
+execution and unsupported graph sizes still use the same prefill visibility.
 
 ## Boundaries and storage
 

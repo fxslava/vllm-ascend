@@ -227,7 +227,7 @@ def _fia(**kwargs):
         )
     mask = kwargs["atten_mask"]
     if kwargs["sparse_mode"] == 3:
-        mask = torch.arange(length)[None, :] > torch.arange(query.shape[0])[:, None]
+        mask = torch.arange(length)[None, :] > torch.arange(length - query.shape[0], length)[:, None]
     result = _attention(query, key[:length], value[:length], mask, kwargs["scale"])
     return result
 
@@ -246,6 +246,11 @@ def _base_method(name):
         "AscendAttentionState": turboquant_v1.AscendAttentionState,
         "_EXTRA_CTX": SimpleNamespace(capturing=False),
         "torch_npu": SimpleNamespace(npu_fused_infer_attention_score=lambda **kw: (_fia(**kw), None)),
+        "DeviceOperator": SimpleNamespace(npu_fused_infer_attention_score=lambda **kw: (_fia(**kw), None)),
+        "AttentionType": SimpleNamespace(ENCODER_DECODER="encoder_decoder"),
+        "envs_vllm": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
+        "HardwareCapability": SimpleNamespace(CHUNKED_PREFILL_PHASE_SPLIT=None),
+        "get_current_hardware_profile": lambda: SimpleNamespace(supports=lambda _: False),
     }
     module = ast.Module(
         body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), method],
@@ -258,8 +263,12 @@ def _base_method(name):
 @pytest.mark.parametrize("mode", ["off", "only", "LM4", "E8"])
 @pytest.mark.parametrize("context,queries", [(2, 1), (17, 1), (513, 1), (3, 3), (129, 129), (513, 513), (513, 129)])
 def test_prefill_outputs_all_modes_with_real_cache_codecs(monkeypatch, mode, context, queries):
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4" if mode == "LM4" else "0")
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    _check_prefill_outputs(monkeypatch, mode, context, queries)
+
+
+def _check_prefill_outputs(monkeypatch, mode, context, queries, *, make_output=None, run_attention=None):
+    if mode == "LM4":
+        monkeypatch.setattr(turboquant_codec, "TURBOQUANT_QUANT_MODE", 1)
     generator = torch.Generator().manual_seed(context + queries)
     heads, kv_heads, width = 4, 2, 256
     query = torch.randn(queries, heads, width, generator=generator).to(torch.bfloat16)
@@ -281,7 +290,17 @@ def test_prefill_outputs_all_modes_with_real_cache_codecs(monkeypatch, mode, con
     backend = turboquant_v1.AscendTurboQuantBackendImpl.__new__(turboquant_v1.AscendTurboQuantBackendImpl)
     backend.num_heads, backend.num_kv_heads, backend.head_size, backend.scale = heads, kv_heads, width, width**-0.5
     backend._run_dense_attention = lambda **kwargs: _fia(scale=backend.scale, **kwargs)
-    output = torch.full((queries + 3, heads, width), float("nan"), dtype=torch.bfloat16)
+    if make_output is None:
+        output = torch.full((queries + 3, heads, width), float("nan"), dtype=torch.bfloat16)
+    else:
+        output = make_output(heads, width)
+
+    def run(operation):
+        if run_attention is None:
+            operation()
+        else:
+            run_attention(operation, output)
+
     expected_query, expected_key, expected_value = query, key, value
     if mode == "E8":
         packets = (context + 63) // 64
@@ -303,8 +322,12 @@ def test_prefill_outputs_all_modes_with_real_cache_codecs(monkeypatch, mode, con
         backend.emulator = TurboQuantEmulator(width, torch.device("cpu"))
         expected_query = (backend.emulator.rotate(query) * backend.emulator.inv_sqrt_len).to(torch.bfloat16)
         expected_key, expected_value = decoded
-        backend._forward_e8(query, None, None, tuple(planes), metadata, output)
-    elif mode == "only":
+        run(lambda: backend._forward_e8(query, None, None, tuple(planes), metadata, output))
+    elif mode in ("off", "only"):
+        backend.sinks = backend.sliding_window = None
+        backend.attn_type = "decoder"
+        backend.key_cache = backend.value_cache = None
+        backend._get_fia_params = lambda *args: (key, value, 128, None, [context])
         if not no_cache:
             block_size = 128
             blocks = (context + block_size - 1) // block_size
@@ -313,10 +336,13 @@ def test_prefill_outputs_all_modes_with_real_cache_codecs(monkeypatch, mode, con
                 plane[:context].copy_(source)
             paged = tuple(plane.view(blocks, block_size, -1) for plane in padded)
             backend._get_fia_params = lambda *args: (*paged, block_size, torch.arange(blocks).view(1, -1), [context])
-        _base_method("_forward_swa_sink_prefill")(backend, query, key, value, (), metadata, output)
+        if mode == "off":
+            run(lambda: _base_method("forward_fused_infer_attention")(backend, query, key, value, metadata, output))
+        else:
+            run(lambda: _base_method("_forward_swa_sink_prefill")(backend, query, key, value, (), metadata, output))
     else:
         if not no_cache:
-            backend.adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=1 if mode == "LM4" else 0))
+            backend.adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=1))
             backend.emulator = TurboQuantEmulator(width, torch.device("cpu"))
             cache = make_cache((context + 127) // 128, 128, kv_heads, width)
             backend.key_cache, backend.value_cache, backend.scale_cache = cache
@@ -328,7 +354,7 @@ def test_prefill_outputs_all_modes_with_real_cache_codecs(monkeypatch, mode, con
             expected_key, expected_value = (
                 plane[0, :context] for plane in backend._gather_dense_kv(metadata, 1, query.dtype)
             )
-        backend.forward_impl(query, key, value, (), metadata, output)
+        run(lambda: backend.forward_impl(query, key, value, (), metadata, output))
     visible = torch.zeros(queries, context, dtype=torch.bool)
     for row, position in enumerate(range(context - queries, context)):
         positions = list(range(position + 1)) if mode == "off" else _visible_positions(position, 3, 33)
@@ -428,13 +454,20 @@ def test_e8_q1_prompt_does_not_prepare_an_unmasked_reader():
     assert plan.requests[1].reader_offsets is not None
 
 
-def test_q1_runner_prefill_is_eager_and_next_step_is_graph_decode():
+@pytest.mark.parametrize("swa_sink", [False, True])
+@pytest.mark.parametrize("piecewise", [False, True])
+def test_q1_prompt_dispatch_and_next_graph_decode(swa_sink, piecewise):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/model_runner_v1.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner")
-    methods = {"_has_swa_sink_prefill", "_build_attn_state", "_determine_batch_execution_and_padding"}
+    methods = {
+        "_has_prompt_tokens",
+        "_has_swa_sink_prefill",
+        "_build_attn_state",
+        "_determine_batch_execution_and_padding",
+    }
     state = turboquant_v1.AscendAttentionState
-    modes = SimpleNamespace(NONE="eager", FULL="full")
+    modes = SimpleNamespace(NONE="eager", PIECEWISE="piecewise", FULL="full")
     namespace = {
         "np": np,
         "AscendAttentionState": state,
@@ -457,7 +490,7 @@ def test_q1_runner_prefill_is_eager_and_next_step_is_graph_decode():
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     runner = namespace["Runner"]()
-    runner._swa_sink_prefill_enabled = True
+    runner._swa_sink_prefill_enabled = swa_sink
     runner.input_batch = SimpleNamespace(
         num_computed_tokens_cpu=np.array([512, 700]),
         num_prompt_tokens=np.array([513, 600]),
@@ -472,13 +505,28 @@ def test_q1_runner_prefill_is_eager_and_next_step_is_graph_decode():
     )
     runner.uniform_decode_query_len = 1
     runner._pad_for_sequence_parallelism = lambda count: count
-    dispatch = Mock(side_effect=lambda **kw: (modes.FULL, SimpleNamespace(num_tokens=kw["num_tokens"])))
+
+    def select_graph(*, num_tokens, uniform_decode, invalid_modes, **kwargs):
+        if num_tokens > 4:
+            return modes.NONE, SimpleNamespace(num_tokens=num_tokens)
+        if uniform_decode and not invalid_modes:
+            return modes.FULL, SimpleNamespace(num_tokens=4, uniform=True)
+        if piecewise:
+            return modes.PIECEWISE, SimpleNamespace(num_tokens=4, uniform=False)
+        return modes.NONE, SimpleNamespace(num_tokens=num_tokens)
+
+    dispatch = Mock(side_effect=select_graph)
     runner.cudagraph_dispatcher = SimpleNamespace(dispatch=dispatch)
     for num_reqs in (1, 2):
         scheduled = np.ones(num_reqs, dtype=np.int32)
-        assert runner._build_attn_state(num_reqs, scheduled, scheduled) == state.ChunkedPrefill
-        assert runner._determine_batch_execution_and_padding(num_reqs, num_reqs, scheduled, 1, False)[0] == modes.NONE
-    dispatch.assert_not_called()
+        if swa_sink:
+            assert runner._build_attn_state(num_reqs, scheduled, scheduled) == state.ChunkedPrefill
+        mode, desc, *_ = runner._determine_batch_execution_and_padding(num_reqs, num_reqs, scheduled, 1, False)
+        assert mode == (modes.PIECEWISE if piecewise else modes.NONE)
+        assert not dispatch.call_args.kwargs["uniform_decode"]
+        assert dispatch.call_args.kwargs["invalid_modes"] == ({modes.FULL} if swa_sink else None)
+        assert desc.num_tokens == (4 if piecewise else num_reqs)
+    assert runner._determine_batch_execution_and_padding(5, 1, np.array([5]), 5, False)[0] == modes.NONE
     assert (
         runner._determine_batch_execution_and_padding(2, 2, scheduled, 1, False, force_uniform_decode=True)[0]
         == modes.FULL

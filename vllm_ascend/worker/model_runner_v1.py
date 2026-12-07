@@ -1754,15 +1754,16 @@ class NPUModelRunner(GPUModelRunner):
         else:
             super().set_active_loras(input_batch, num_scheduled_tokens, num_sampled_tokens, mapping_type)
 
-    def _has_swa_sink_prefill(self, num_reqs: int) -> bool:
-        if not getattr(self, "_swa_sink_prefill_enabled", False):
-            return False
+    def _has_prompt_tokens(self, num_reqs: int) -> bool:
         return bool(
             np.any(
                 self.input_batch.num_computed_tokens_cpu[:num_reqs]
                 < self.input_batch.num_prompt_tokens[:num_reqs]
             )
         )
+
+    def _has_swa_sink_prefill(self, num_reqs: int) -> bool:
+        return getattr(self, "_swa_sink_prefill_enabled", False) and self._has_prompt_tokens(num_reqs)
 
     def _build_attn_state(self, num_reqs, num_scheduled_tokens, num_valid_tokens):
         if np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] == 0):
@@ -3409,10 +3410,19 @@ class NPUModelRunner(GPUModelRunner):
         force_num_active_loras: int | None = None,
         num_encoder_reqs: int = 0,
     ) -> tuple[CUDAGraphMode, BatchDescriptor, bool, torch.Tensor | None, CUDAGraphStat | None]:
-        if force_uniform_decode is None and self._has_swa_sink_prefill(num_reqs):
-            force_eager = True
-            force_uniform_decode = False
         num_tokens_padded = self._pad_for_sequence_parallelism(num_tokens)
+        # A prompt with q=1 must not select a uniform decode graph. Preserve
+        # the existing Mamba/PD and speculative rules on the unmasked path.
+        swa_prefill = force_uniform_decode is None and self._has_swa_sink_prefill(num_reqs)
+        if swa_prefill or (
+            force_uniform_decode is None
+            and max_num_scheduled_tokens == 1
+            and self.speculative_config is None
+            and not self.model_config.is_hybrid
+            and not self.use_dcp
+            and self._has_prompt_tokens(num_reqs)
+        ):
+            force_uniform_decode = False
         has_initial_state = np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] > 0)
         if self.use_dcp or self.model_config.is_hybrid:
             # Mamba prompt chunks must retain prefill state semantics even when
@@ -3450,14 +3460,14 @@ class NPUModelRunner(GPUModelRunner):
         # ruff: noqa: E731
         def dispatch_cudagraph(num_tokens, disable_full=False, valid_modes=None):
             if force_eager:
-                return (CUDAGraphMode.NONE, BatchDescriptor(num_tokens_padded))
+                return (CUDAGraphMode.NONE, BatchDescriptor(num_tokens))
 
             return self.cudagraph_dispatcher.dispatch(
                 num_tokens=num_tokens,
                 has_lora=has_lora,
                 uniform_decode=uniform_decode,
                 valid_modes=valid_modes,
-                invalid_modes={CUDAGraphMode.FULL} if disable_full else None,
+                invalid_modes={CUDAGraphMode.FULL} if disable_full or swa_prefill else None,
                 num_active_loras=num_active_loras,
             )
 

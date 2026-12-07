@@ -641,8 +641,7 @@ class NPUPlatform(Platform):
         # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
         _update_compilation_modes(vllm_config, ascend_config)
 
-        # TurboQuant supports full decode capture with kernel ingress/decode;
-        # mixed and prefill attention must stay outside the full graph.
+        # SWA+sink and TurboQuant prefill attention require the piecewise split.
         _apply_turboquant_graph_mode(vllm_config)
 
         # 7.Recompute cudagraph sizes and setup compile backend (vllm_config).
@@ -1422,17 +1421,42 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
 
 
 def _apply_turboquant_graph_mode(vllm_config: VllmConfig) -> None:
-    """Allow full decode graphs only when the TurboQuant kernel path is available."""
-    from vllm_ascend.attention.turboquant_layout import turboquant_enabled
-
-    if not turboquant_enabled():
-        return
-
+    """Keep dynamic prefill attention outside FULL graph capture."""
     from vllm.config import CompilationMode
     from vllm.config.compilation import CUDAGraphMode
 
+    from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
+    from vllm_ascend.attention.turboquant_layout import turboquant_enabled
+
     compilation_config = vllm_config.compilation_config
+    swa_sink = SwaSinkPrefillConfig.from_vllm_config(vllm_config).enabled
+    turboquant = turboquant_enabled()
+    pass_config = getattr(compilation_config, "pass_config", None)
+    if (
+        (swa_sink or turboquant)
+        and compilation_config.cudagraph_mode
+        in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL)
+        and getattr(pass_config, "fuse_attn_quant", False)
+    ):
+        # Upstream fusion removes the opaque attention split and can promote
+        # PIECEWISE back to FULL when setting up splitting_ops.
+        pass_config.fuse_attn_quant = False
+        logger.warning("Disabling fuse_attn_quant to preserve the SWA+sink/TurboQuant attention split.")
+
     if not compilation_config.cudagraph_mode.has_full_cudagraphs():
+        return
+
+    if not turboquant:
+        if swa_sink and compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
+            compilation_config.cudagraph_mode = (
+                CUDAGraphMode.FULL_AND_PIECEWISE
+                if compilation_config.mode == CompilationMode.VLLM_COMPILE
+                else CUDAGraphMode.FULL_DECODE_ONLY
+            )
+            logger.warning(
+                "SWA+sink prefill attention runs outside FULL capture; using %s.",
+                compilation_config.cudagraph_mode.name,
+            )
         return
 
     from vllm_ascend.attention.turboquant_v1 import turboquant_decode_graph_supported
