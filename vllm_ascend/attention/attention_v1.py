@@ -422,8 +422,14 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         swa_sink_prefill = None
         swa_buffers = getattr(self, "_swa_sink_prefill_buffers", None)
         if swa_buffers is not None and attn_state != AscendAttentionState.DecodeOnly:
+            is_prefilling = getattr(common_attn_metadata, "is_prefilling", None)
             swa_sink_prefill = swa_buffers.build(
-                actual_seq_lengths_q, seq_lens_list, num_decodes, num_actual_tokens, common_attn_metadata.causal
+                actual_seq_lengths_q,
+                seq_lens_list,
+                num_decodes,
+                num_actual_tokens,
+                common_attn_metadata.causal,
+                is_prefilling=is_prefilling.tolist() if is_prefilling is not None else None,
             )
         attn_metadata = self.metadata_cls(
             num_actual_tokens=num_actual_tokens,

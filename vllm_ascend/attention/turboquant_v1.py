@@ -18,7 +18,7 @@ from vllm.v1.attention.backend import AttentionLayer, AttentionType, MultipleOf
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
 from vllm_ascend import envs
-from vllm_ascend.attention import turboquant_e8
+from vllm_ascend.attention import turboquant_e8, turboquant_reference_cache
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -639,10 +639,16 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             raise ValueError("TurboQuant E8 query and output must cover the prepared batch")
         emulator = self.emulator
         assert emulator is not None
+        workspace = getattr(attn_metadata, "turboquant_prefill_workspace", None)
         if key is not None and self.kv_sharing_target_layer_name is None:
             num_tokens = attn_metadata.num_actual_tokens
             self.adapter.write_e8_slots(
-                key[:num_tokens], value[:num_tokens], *kv_cache, attn_metadata.slot_mapping[:num_tokens], emulator
+                key[:num_tokens],
+                value[:num_tokens],
+                *kv_cache,
+                attn_metadata.slot_mapping[:num_tokens],
+                emulator,
+                workspace=workspace,
             )
             notify_kv_cache_written()
         rotated_query = emulator.rotate(query[:live_queries]) * emulator.inv_sqrt_len
@@ -654,7 +660,13 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 # The single-query reader has no per-row visibility operand.
                 # Dequantize with the existing packet scales, then apply the
                 # same absolute-position mask as BF16 and LM4 prefill.
-                dense_key, dense_value = (self.adapter.read_e8_packets(plane, request) for plane in kv_cache)
+                if workspace is None:
+                    dense_key, dense_value = (self.adapter.read_e8_packets(plane, request) for plane in kv_cache)
+                else:
+                    dense_key, dense_value = (
+                        self.adapter.read_e8_packets(cache, request, workspace=workspace, plane=plane)
+                        for plane, cache in enumerate(kv_cache)
+                    )
                 self._run_swa_sink_dense_prefill(
                     rotated_query, dense_key, dense_value, output, swa_plan, swa_plan.requests[index]
                 )
@@ -871,6 +883,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
 
         phase = self._ingestion_phase(attn_metadata, num_actual_tokens)
         slot_mapping, strip_plan = self._ingestion_inputs(attn_metadata, num_actual_tokens, phase)
+        validate_slots = not getattr(attn_metadata, "turboquant_trusted_prefill_slots", False)
         if phase is TurboQuantIngestionPhase.PREFILL:
             self.adapter.reshape_and_cache_prefill(
                 key=key[:num_actual_tokens].contiguous(),
@@ -881,6 +894,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 slot_mapping=slot_mapping,
                 emulator=emulator,
                 plan=strip_plan,
+                validate_slots=validate_slots,
             )
         else:
             self.adapter.reshape_scatter_decode(
@@ -891,6 +905,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 scale_cache=scale_cache,
                 slot_mapping=slot_mapping,
                 emulator=emulator,
+                validate_slots=validate_slots,
             )
         notify_kv_cache_written()
         return query, key, value, output
@@ -932,13 +947,53 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         emulator = self.emulator
         assert emulator is not None
 
-        block_tables = attn_metadata.block_tables[:batch_size]
+        # The builder publishes CPU lengths. Slice columns without looking at
+        # device data and retain physical IDs and the allocator's scale layout.
+        block_size = self.key_cache.shape[1]
+        contexts = attn_metadata.seq_lens_list[:batch_size]
+        live_context = max(contexts)
+        live_pages = (live_context + block_size - 1) // block_size
+        block_tables = attn_metadata.block_tables[:batch_size, :live_pages]
+        if block_tables.shape != (batch_size, live_pages):
+            raise ValueError("TurboQuant block table does not cover the cached context")
+        trusted = (
+            getattr(attn_metadata, "turboquant_trusted_prefill_slots", False)
+            and not envs.VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS
+        )
+        workspace = getattr(attn_metadata, "turboquant_prefill_workspace", None)
+        if (
+            batch_size == 1
+            and live_pages > 0
+            and workspace is not None
+            and trusted
+            and live_context <= workspace.dense.shape[1]
+            and dtype == workspace.dense.dtype
+            and self.adapter.value_layout() is TurboQuantValueLayout.NZ_TILED
+            and 2 * self.num_kv_heads % TURBOQUANT_NZ_FP32_PER_BLOCK == 0
+            and not self.adapter.has_kernel(TURBOQUANT_OP_GATHER_PAGES)
+            and not self.adapter.has_kernel(TURBOQUANT_OP_UNPACK_DEQUANT)
+            and not self.adapter.has_kernel(TURBOQUANT_OP_ROTATE)
+        ):
+            return turboquant_reference_cache.reconstruct_live_nz(
+                self.key_cache, self.value_cache, self.scale_cache, block_tables[0], live_context, emulator, workspace
+            )
         packed_key, key_scales, packed_value, value_scales = self.adapter.gather(
             key_cache=self.key_cache,
             value_cache=self.value_cache,
             scale_cache=self.scale_cache,
             block_tables=block_tables,
+            validate=not trusted,
         )
+        if batch_size == 1:
+            # No other request needs rectangular padding in this case.
+            return (
+                self.adapter.dequantize_cache(
+                    packed_key[:, :live_context], key_scales[:, :live_context], emulator, dtype
+                ),
+                self.adapter.dequantize_cache(
+                    packed_value[:, :live_context], value_scales[:, :live_context], emulator, dtype
+                ),
+            )
         dense_key = self.adapter.dequantize_cache(packed_key, key_scales, emulator, dtype)
         dense_value = self.adapter.dequantize_cache(packed_value, value_scales, emulator, dtype)
 

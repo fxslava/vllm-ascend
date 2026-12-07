@@ -126,6 +126,7 @@ def prepare_batch(
     num_kv_heads: int,
     device: torch.device,
     use_reader: bool,
+    is_prefilling: list[bool] | None = None,
 ) -> E8BatchPlan:
     """Prepare valid physical packet IDs and aligned reader offsets from the scheduler's CPU mirrors."""
     if any(x.device.type != "cpu" for x in (block_table, seq_lens, query_lens)):
@@ -169,7 +170,8 @@ def prepare_batch(
         chunks.append(packet_ids.reshape(-1))
         uploaded_words += packet_ids.numel()
         offset_width = 0
-        if use_reader and query_end - query_start == 1 and reader_supports_tiles(tiles):
+        masked_prefill = is_prefilling is not None and is_prefilling[request]
+        if use_reader and not masked_prefill and query_end - query_start == 1 and reader_supports_tiles(tiles):
             max_reader_tiles = max(tiles, max_reader_tiles)
             offset_width = (tiles + 3) // 4 * 4
             # Each head row and each request starts on a 32-byte DMA boundary.

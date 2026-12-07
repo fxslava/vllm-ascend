@@ -45,6 +45,7 @@ from vllm_ascend.attention.turboquant_ops import (
     turboquant_decode_graph_supported,
     turboquant_e8_standalone_supported,
 )
+from vllm_ascend.attention.turboquant_prefill_workspace import TurboQuantPrefillWorkspace
 from vllm_ascend.attention.turboquant_telemetry import (
     DispatchImplementation,
     DispatchObserver,
@@ -64,6 +65,8 @@ class AscendTurboQuantMetadata(AscendMetadata):
     turboquant_slot_mapping: torch.Tensor | None = None
     turboquant_ingestion_slot_mapping: torch.Tensor | None = None
     turboquant_strip_plan: TurboQuantStripPlan | None = None
+    turboquant_trusted_prefill_slots: bool = False
+    turboquant_prefill_workspace: TurboQuantPrefillWorkspace | None = None
     turboquant_e8_batch: E8BatchPlan | None = None
     tq_history_block_table: torch.Tensor | None = None
     tq_history_lens: torch.Tensor | None = None
@@ -142,8 +145,18 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         if self._uses_e8:
             self._block_size = kv_cache_spec.block_size
             self._e8_device = device
-            if not self._standalone_e8:
-                return
+        self._prefill_workspace = None
+        max_model_len = getattr(vllm_config.model_config, "max_model_len", 0)
+        if (
+            max_model_len
+            and (not self._uses_e8 or self._standalone_e8)
+            and not getattr(vllm_config.parallel_config, "enable_dbo", False)
+        ):
+            self._prefill_workspace = TurboQuantPrefillWorkspace.allocate(
+                max_model_len, self._block_size, self._num_kv_heads, self._head_size, device, e8=self._standalone_e8
+            )
+        if self._uses_e8 and not self._standalone_e8:
+            return
 
         if ops_config.enables(TurboQuantKernelStage.DECODE):
             load_turboquant_extension()
@@ -282,7 +295,10 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             getattr(self, "_standalone_e8", False)
             and getattr(common_attn_metadata, "attn_state", None) == AscendAttentionState.DecodeOnly
         ):
-            return {"turboquant_e8_batch": self._build_e8_batch(common_attn_metadata, seq_lens, query_lens)}
+            return {
+                "turboquant_e8_batch": self._build_e8_batch(common_attn_metadata, seq_lens, query_lens),
+                "turboquant_prefill_workspace": getattr(self, "_prefill_workspace", None),
+            }
         if getattr(common_attn_metadata, "offload_dummy", False):
             # Dummy/capture runs bypass scheduler allocation. Invalidate the
             # shared source before deriving a cast or strip plan: a stale live
@@ -299,6 +315,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         slot_mapping = None
         ingestion_slot_mapping = None
         strip_plan = None
+        trusted_prefill_slots = False
         if getattr(common_attn_metadata, "attn_state", None) == AscendAttentionState.DecodeOnly:
             source = common_attn_metadata.slot_mapping
             if source.numel() < tokens:
@@ -321,11 +338,22 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             if prepare_strip_plan and _stream_is_capturing():
                 raise RuntimeError("TurboQuant prefill ingestion planning requires metadata outside graph capture")
             source = common_attn_metadata.slot_mapping[:live_tokens]
+            host_blocks = getattr(common_attn_metadata, "turboquant_block_table_cpu", None)
+            dummy = getattr(common_attn_metadata, "offload_dummy", False)
+            trusted_prefill_slots = host_blocks is not None and not dummy
             # Snapshot planned slots even for an int32 source. The runner can
             # reuse its slot buffer and the plan must describe the launch's slots.
             ingestion_slot_mapping = source.to(torch.int32, copy=prepare_strip_plan)
             if prepare_strip_plan:
-                strip_plan = turboquant_plan_strip_ingestion(ingestion_slot_mapping.tolist(), self._block_size)
+                if dummy:
+                    host_slots = [-1] * live_tokens
+                elif host_blocks is not None:
+                    host_slots = self._prefill_slots_from_host(host_blocks, query_lens, seq_lens, live_tokens)
+                elif source.device.type == "cpu":
+                    host_slots = ingestion_slot_mapping.tolist()
+                else:
+                    raise RuntimeError("TurboQuant native prefill planning requires a CPU block-table mirror")
+                strip_plan = turboquant_plan_strip_ingestion(host_slots, self._block_size)
         return {
             "turboquant_context_lens": context_lens,
             "turboquant_tiling": self._tiling,
@@ -336,7 +364,32 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             "turboquant_slot_mapping": slot_mapping,
             "turboquant_ingestion_slot_mapping": ingestion_slot_mapping,
             "turboquant_strip_plan": strip_plan,
+            "turboquant_trusted_prefill_slots": trusted_prefill_slots,
+            "turboquant_prefill_workspace": getattr(self, "_prefill_workspace", None)
+            if trusted_prefill_slots
+            else None,
         }
+
+    def _prefill_slots_from_host(
+        self, pages: torch.Tensor, query_lens: torch.Tensor, seq_lens: torch.Tensor, live_tokens: int
+    ) -> list[int]:
+        if any(tensor.device.type != "cpu" for tensor in (pages, query_lens, seq_lens)):
+            raise ValueError("TurboQuant prefill slot planning requires host metadata")
+        slots = []
+        block_size = self._block_size
+        for request, (queries, context) in enumerate(zip(query_lens.tolist(), seq_lens.tolist())):
+            if len(slots) == live_tokens:
+                break
+            queries = min(queries, live_tokens - len(slots))
+            if queries == 0:
+                continue
+            positions = range(context - queries, context)
+            first = positions.start // block_size
+            page_ids = pages[request, first : (context + block_size - 1) // block_size].tolist()
+            slots.extend(page_ids[pos // block_size - first] * block_size + pos % block_size for pos in positions)
+        if len(slots) != live_tokens:
+            raise ValueError("TurboQuant host metadata does not cover the prefill slots")
+        return slots
 
     def _build_e8_batch(self, common: Any, seq_lens: torch.Tensor, query_lens: torch.Tensor) -> E8BatchPlan:
         if getattr(common, "offload_dummy", False):
@@ -347,6 +400,8 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         use_reader = (
             self._e8_reader_enabled and load_turboquant_extension() and _is_op_registered(E8_OPS_NAMESPACE, "reader")
         )
+        is_prefilling = getattr(common, "is_prefilling", None)
+        masked_prefill = getattr(self, "_swa_sink_prefill_buffers", None) is not None
         return prepare_batch(
             host_blocks,
             seq_lens,
@@ -357,6 +412,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             num_kv_heads=self._num_kv_heads,
             device=self._e8_device,
             use_reader=use_reader,
+            is_prefilling=is_prefilling.tolist() if masked_prefill and is_prefilling is not None else None,
         )
 
     def _validate_slot_mapping(

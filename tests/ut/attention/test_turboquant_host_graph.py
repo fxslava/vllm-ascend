@@ -245,6 +245,37 @@ def test_default_stages_skip_strip_planning(monkeypatch, kernels):
     assert not kernels.calls
 
 
+def test_native_prefill_strip_plan_uses_host_pages_across_chunk_boundary(monkeypatch, kernels):
+    builder = _builder()
+    pages = torch.tensor([[2, 0, 1]], dtype=torch.int32)
+    positions = torch.arange(BLOCK_SIZE - 3, BLOCK_SIZE + 17)
+    slots = (pages[0, positions // BLOCK_SIZE] * BLOCK_SIZE + positions % BLOCK_SIZE).to(torch.int32)
+    expected = turboquant_metadata.turboquant_plan_strip_ingestion(slots.tolist(), BLOCK_SIZE)
+    tolist = torch.Tensor.tolist
+
+    def reject_slot_read(tensor):
+        assert tensor.shape != slots.shape
+        return tolist(tensor)
+
+    monkeypatch.setattr(torch.Tensor, "tolist", reject_slot_read)
+    metadata = builder._build_backend_metadata(
+        SimpleNamespace(
+            slot_mapping=slots,
+            num_reqs=1,
+            attn_state=AscendAttentionState.ChunkedPrefill,
+            num_actual_tokens=slots.numel(),
+            turboquant_block_table_cpu=pages,
+        ),
+        block_table=pages,
+        query_lens=torch.tensor([slots.numel()]),
+        seq_lens=torch.tensor([BLOCK_SIZE + 17]),
+        num_decodes=0,
+        num_prefills=1,
+    )
+    assert metadata["turboquant_strip_plan"] == expected
+    assert metadata["turboquant_trusted_prefill_slots"]
+
+
 def test_prefill_slots_do_not_satisfy_the_decode_capture_guard(monkeypatch, kernels):
     tokens = TURBOQUANT_STRIP_TOKENS
     metadata = _metadata(_builder(), torch.arange(tokens), [tokens], [tokens])

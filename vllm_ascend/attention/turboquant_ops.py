@@ -57,6 +57,7 @@ from vllm_ascend.attention.turboquant_layout import (
     E8_PACKET_ROWS,
     turboquant_scale_block_views,
 )
+from vllm_ascend.attention.turboquant_prefill_workspace import E8_PACKET_BATCH, TurboQuantPrefillWorkspace
 from vllm_ascend.attention.turboquant_telemetry import (
     DispatchImplementation,
     DispatchObserver,
@@ -288,14 +289,25 @@ class TurboQuantOpsAdapter:
         for plane, source in zip(planes, sources):
             plane.index_copy_(0, ids, source)
 
-    def read_e8_packets(self, cache: torch.Tensor, plan: turboquant_e8.E8RequestPlan) -> torch.Tensor:
+    def read_e8_packets(
+        self,
+        cache: torch.Tensor,
+        plan: turboquant_e8.E8RequestPlan,
+        *,
+        workspace: TurboQuantPrefillWorkspace | None = None,
+        plane: int = 0,
+    ) -> torch.Tensor:
         """Gather and decode one request, with a context bound independent of batch size."""
         packet_ids = plan.packet_ids
         tiles, heads = packet_ids.shape
         flat_cache = cache.view(-1, E8_PACKET_BYTES)
         # Bound temporary tensors for the portable integer decoder by splitting packet batches.
-        tiles_per_chunk = max(1, 32 // heads)
-        dense = torch.empty((tiles, E8_PACKET_ROWS, heads, E8_HEAD_SIZE), dtype=torch.bfloat16, device=cache.device)
+        tiles_per_chunk = max(1, E8_PACKET_BATCH // heads)
+        rows = tiles * E8_PACKET_ROWS
+        if workspace is not None and rows <= workspace.dense.shape[1]:
+            dense = workspace.dense[plane, :rows].view(tiles, E8_PACKET_ROWS, heads, E8_HEAD_SIZE)
+        else:
+            dense = torch.empty((tiles, E8_PACKET_ROWS, heads, E8_HEAD_SIZE), dtype=torch.bfloat16, device=cache.device)
         use_kernel = (
             cache.device.type != "cpu"
             and self.config.enables(TurboQuantKernelStage.DEQUANTIZE)
@@ -303,11 +315,21 @@ class TurboQuantOpsAdapter:
         )
         for start in range(0, tiles, tiles_per_chunk):
             batch_ids = packet_ids[start : start + tiles_per_chunk]
-            packets = flat_cache.index_select(0, batch_ids.flatten())
+            ids = batch_ids.flatten()
+            reusable = workspace is not None and ids.numel() <= workspace.packets.shape[0]
+            if reusable:
+                packets = workspace.packets[: ids.numel()]
+                torch.index_select(flat_cache, 0, ids, out=packets)
+            else:
+                packets = flat_cache.index_select(0, ids)
             if use_kernel:
-                shape = (packets.size(0), E8_PACKET_ROWS, E8_HEAD_SIZE)
-                decoded = torch.empty(shape, dtype=torch.bfloat16, device=cache.device)
-                int8 = torch.empty(shape, dtype=torch.int8, device=cache.device)
+                if reusable:
+                    decoded = workspace.decoded[: ids.numel()]
+                    int8 = workspace.int8[: ids.numel()]
+                else:
+                    shape = (packets.size(0), E8_PACKET_ROWS, E8_HEAD_SIZE)
+                    decoded = torch.empty(shape, dtype=torch.bfloat16, device=cache.device)
+                    int8 = torch.empty(shape, dtype=torch.int8, device=cache.device)
                 turboquant_e8.dequant_packet(packets, decoded, int8)
             else:
                 labels, scales = turboquant_e8.unpack_packets(packets)
@@ -347,6 +369,8 @@ class TurboQuantOpsAdapter:
         slot_mapping: torch.Tensor,
         emulator: TurboQuantEmulator,
         aic_capacity: int | None = None,
+        *,
+        workspace: TurboQuantPrefillWorkspace | None = None,
     ) -> None:
         """Encode on device and scatter complete labels/scales into packet rows."""
         if not self.standalone_e8:
@@ -358,7 +382,9 @@ class TurboQuantOpsAdapter:
                 self._aic_capacity = turboquant_aic_capacity(key.device, self.config.ops_namespace)
             aic_capacity = self._aic_capacity
         rotated = emulator.rotate(torch.stack((key, value)))
-        labels, scales = turboquant_reference_cache.encode_e8_rotated_device(rotated, self._e8_encoder_codebook)
+        labels, scales = turboquant_reference_cache.encode_e8_rotated_device(
+            rotated, self._e8_encoder_codebook, workspace
+        )
         turboquant_e8.scatter(
             labels,
             scales,
@@ -472,6 +498,8 @@ class TurboQuantOpsAdapter:
         slot_mapping: torch.Tensor,
         emulator: TurboQuantEmulator,
         plan: TurboQuantStripPlan | None = None,
+        *,
+        validate_slots: bool = True,
     ) -> None:
         if self.has_kernel(TURBOQUANT_OP_RESHAPE_AND_CACHE):
             self._ingest_prefill_with_kernels(
@@ -483,6 +511,7 @@ class TurboQuantOpsAdapter:
                 slot_mapping=slot_mapping,
                 emulator=emulator,
                 plan=plan,
+                validate_slots=validate_slots,
             )
             return
         self.dispatch_observer.record(
@@ -496,7 +525,7 @@ class TurboQuantOpsAdapter:
             slot_mapping=slot_mapping,
         )
         self._reference_reshape_and_cache_prefill(
-            key, value, key_cache, value_cache, scale_cache, slot_mapping, emulator
+            key, value, key_cache, value_cache, scale_cache, slot_mapping, emulator, validate_slots=validate_slots
         )
 
     def _ingest_prefill_with_kernels(
@@ -509,8 +538,12 @@ class TurboQuantOpsAdapter:
         slot_mapping: torch.Tensor,
         emulator: TurboQuantEmulator,
         plan: TurboQuantStripPlan | None = None,
+        *,
+        validate_slots: bool = True,
     ) -> None:
         if plan is None:
+            if slot_mapping.device.type != "cpu":
+                raise RuntimeError("TurboQuant native prefill requires a host-prepared strip plan")
             plan = turboquant_plan_strip_ingestion(slot_mapping.tolist(), int(key_cache.shape[1]))
         tables = emulator.codec_tables
 
@@ -551,6 +584,7 @@ class TurboQuantOpsAdapter:
                 scale_cache=scale_cache,
                 slot_mapping=slot_mapping.index_select(0, rows).contiguous(),
                 emulator=emulator,
+                validate_slots=validate_slots,
             )
 
     def _kernel_cache_prefill(
@@ -600,6 +634,8 @@ class TurboQuantOpsAdapter:
         scale_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
         emulator: TurboQuantEmulator,
+        *,
+        validate_slots: bool = True,
     ) -> None:
         self._write_slots(
             key,
@@ -610,6 +646,7 @@ class TurboQuantOpsAdapter:
             slot_mapping,
             emulator,
             lloyd_max_folds=("key", "value"),
+            validate_slots=validate_slots,
         )
 
     @trace_turboquant_phase

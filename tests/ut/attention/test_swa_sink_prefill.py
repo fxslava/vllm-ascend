@@ -7,13 +7,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
 from tests.helpers.turboquant import make_cache
 from tests.ut.attention.test_turboquant_hybrid_config import _engine_config, _platform_function
+from vllm_ascend.attention import turboquant_codec, turboquant_ops, turboquant_reference_cache, turboquant_v1
 from vllm_ascend.attention import turboquant_e8 as e8
-from vllm_ascend.attention import turboquant_ops, turboquant_v1
 from vllm_ascend.attention.swa_sink_prefill import (
     SWA_SINK_PREFILL_DENSE_BLOCK_SIZE,
     SwaSinkPrefillBuffers,
@@ -21,8 +22,9 @@ from vllm_ascend.attention.swa_sink_prefill import (
     prefill_tiles,
 )
 from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import TurboQuantOpsConfig
+from vllm_ascend.attention.turboquant_config import TurboQuantOpsConfig, TurboQuantValueLayout
 from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant_prefill_workspace import TurboQuantPrefillWorkspace
 from vllm_ascend.attention.turboquant_reference_cache import decode_e8_labels
 
 
@@ -101,7 +103,15 @@ def test_metadata_builder_attaches_mask_plan_independently_of_backend():
         assert metadata.swa_sink_prefill.buffers is buffers
         assert metadata.swa_sink_prefill.requests[0].context_length == 513
         assert metadata.codec_sentinel == "E8 or LM4"
+        common.query_start_loc_cpu = common.query_start_loc = torch.tensor([0, 1])
+        common.num_actual_tokens = common.max_query_len = 1
+        common.is_prefilling = torch.tensor([True])
+        common.attn_state = turboquant_v1.AscendAttentionState.ChunkedPrefill
+        builder._split_decodes_and_prefills = lambda common: (1, 0, 1, 0)
+        metadata = namespace["build"](builder, 0, common)
+        assert metadata.swa_sink_prefill.requests[0].apply_window
         common.attn_state = turboquant_v1.AscendAttentionState.DecodeOnly
+        common.is_prefilling = torch.tensor([False])
         assert namespace["build"](builder, 0, common).swa_sink_prefill is None
         common.attn_state = turboquant_v1.AscendAttentionState.PrefillCacheHit
         builder._swa_sink_prefill_buffers = None
@@ -190,6 +200,9 @@ def test_chunk_positions_mixed_decode_and_padding():
     with pytest.raises(ValueError, match="bounds"):
         buffers.build([2], [1], 0, 2, True)
 
+    plan = buffers.build([1, 2, 3], [513, 513, 1], 3, 2, True, is_prefilling=[True, False, False])
+    assert [request.apply_window for request in plan.requests] == [True, False]
+
 
 def _attention(query, key, value, mask, scale):
     key = key.repeat_interleave(query.shape[1] // key.shape[1], dim=1)
@@ -243,7 +256,7 @@ def _base_method(name):
 
 
 @pytest.mark.parametrize("mode", ["off", "only", "LM4", "E8"])
-@pytest.mark.parametrize("context,queries", [(3, 3), (129, 129), (513, 513), (513, 129)])
+@pytest.mark.parametrize("context,queries", [(2, 1), (17, 1), (513, 1), (3, 3), (129, 129), (513, 513), (513, 129)])
 def test_prefill_outputs_all_modes_with_real_cache_codecs(monkeypatch, mode, context, queries):
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4" if mode == "LM4" else "0")
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
@@ -252,7 +265,7 @@ def test_prefill_outputs_all_modes_with_real_cache_codecs(monkeypatch, mode, con
     query = torch.randn(queries, heads, width, generator=generator).to(torch.bfloat16)
     key, value = (torch.randn(context, kv_heads, width, generator=generator).to(torch.bfloat16) for _ in range(2))
     buffers = SwaSinkPrefillBuffers(SwaSinkPrefillConfig(True, 3, 33), context, torch.device("cpu"))
-    plan = buffers.build([queries], [context], 0, queries, True)
+    plan = buffers.build([queries], [context], int(queries == 1), queries, True, is_prefilling=[True])
     no_cache = context == queries
     metadata = SimpleNamespace(
         swa_sink_prefill=None if mode == "off" else plan,
@@ -326,6 +339,154 @@ def test_prefill_outputs_all_modes_with_real_cache_codecs(monkeypatch, mode, con
     torch.testing.assert_close(output[:queries], expected, rtol=0, atol=0)
     if mode != "off":
         assert not output[queries:].count_nonzero()
+    if mode != "off" and context == 513 and queries == 1:
+        assert visible.sum() == 36
+
+
+@pytest.mark.parametrize("context", [16, 17, 127, 128, 129, 257])
+def test_lm4_live_nz_reconstruction_matches_full_table(monkeypatch, context):
+    monkeypatch.setattr(turboquant_codec, "TURBOQUANT_QUANT_MODE", 1)
+    block_size, heads, width = 128, 4, 256
+    table = torch.tensor([[2, 0, 3, 1]], dtype=torch.int32)
+    logical = torch.arange(context)
+    slots = table[0, logical // block_size] * block_size + logical % block_size
+    cache = make_cache(4, block_size, heads, width)
+    codec = TurboQuantEmulator(width, torch.device("cpu"))
+    adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=1, value_layout=TurboQuantValueLayout.NZ_TILED))
+    generator = torch.Generator().manual_seed(context)
+    key, value = (torch.randn(context, heads, width, generator=generator).to(torch.bfloat16) for _ in range(2))
+    adapter.reshape_and_cache_prefill(key, value, *cache, slots, codec)
+    packed_k, scale_k, packed_v, scale_v = adapter.gather(*cache, table)
+    expected = [
+        adapter.dequantize_cache(packed, scales, codec, torch.bfloat16)[:, :context]
+        for packed, scales in ((packed_k, scale_k), (packed_v, scale_v))
+    ]
+    backend = turboquant_v1.AscendTurboQuantBackendImpl.__new__(turboquant_v1.AscendTurboQuantBackendImpl)
+    backend.key_cache, backend.value_cache, backend.scale_cache = cache
+    backend.emulator, backend.adapter, backend.num_kv_heads = codec, adapter, heads
+    workspace = TurboQuantPrefillWorkspace.allocate(context, block_size, heads, width, key.device, e8=False)
+    metadata = SimpleNamespace(
+        seq_lens_list=[context],
+        block_tables=table,
+        turboquant_trusted_prefill_slots=True,
+        turboquant_prefill_workspace=workspace,
+    )
+    for scratch in (None, workspace):
+        metadata.turboquant_prefill_workspace = scratch
+        actual = backend._gather_dense_kv(metadata, 1, torch.bfloat16)
+        for index, (observed, reference) in enumerate(zip(actual, expected)):
+            assert torch.equal(observed.view(torch.int16), reference.view(torch.int16))
+            if scratch is not None:
+                assert observed.data_ptr() == scratch.dense[index].data_ptr()
+
+
+def test_e8_prefill_workspace_matches_labels_scales_and_packet_reads():
+    context, block_size, width = 129, 128, 256
+    workspace = TurboQuantPrefillWorkspace.allocate(context, block_size, 1, width, torch.device("cpu"), e8=True)
+    codec = TurboQuantEmulator(width, torch.device("cpu"))
+    codebook = tuple(x.float() for x in turboquant_reference_cache.e8_encoder_codebook(torch.device("cpu")))
+    rotated = codec.rotate(torch.randn(5, 1, width, generator=torch.Generator().manual_seed(7)))
+    expected = turboquant_reference_cache.encode_e8_rotated_device(rotated, codebook)
+    actual = turboquant_reference_cache.encode_e8_rotated_device(rotated, codebook, workspace)
+    for a, b in zip(actual, expected):
+        assert torch.equal(
+            a.view(torch.int32) if a.dtype == torch.float32 else a,
+            b.view(torch.int32) if b.dtype == torch.float32 else b,
+        )
+
+    adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=2))
+    generator = torch.Generator().manual_seed(9)
+    ids = torch.tensor([[2], [3], [0]])
+    request = e8.E8RequestPlan(0, 1, context, ids, None)
+    refs = []
+    outputs = []
+    for plane in range(2):
+        labels = torch.randint(0, 65536, (4, 64, 32), generator=generator).to(torch.uint16)
+        scales = torch.rand(4, 64, generator=generator)
+        cache = e8.pack_packets(labels, scales).view(2, 2, 1, -1)
+        refs.append(adapter.read_e8_packets(cache, request))
+        outputs.append(adapter.read_e8_packets(cache, request, workspace=workspace, plane=plane))
+    for plane, (observed, reference) in enumerate(zip(outputs, refs)):
+        assert observed.data_ptr() == workspace.dense[plane].data_ptr()
+        assert torch.equal(observed.view(torch.int16), reference.view(torch.int16))
+
+
+def test_e8_q1_prompt_does_not_prepare_an_unmasked_reader():
+    plan = e8.prepare_batch(
+        torch.tensor([[1], [0]]),
+        torch.tensor([255, 255]),
+        torch.ones(2, dtype=torch.int32),
+        num_tokens=2,
+        num_blocks=2,
+        block_size=256,
+        num_kv_heads=1,
+        device=torch.device("cpu"),
+        use_reader=True,
+        is_prefilling=[True, False],
+    )
+    assert plan.requests[0].reader_offsets is None
+    assert plan.requests[1].reader_offsets is not None
+
+
+def test_q1_runner_prefill_is_eager_and_next_step_is_graph_decode():
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/model_runner_v1.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner")
+    methods = {"_has_swa_sink_prefill", "_build_attn_state", "_determine_batch_execution_and_padding"}
+    state = turboquant_v1.AscendAttentionState
+    modes = SimpleNamespace(NONE="eager", FULL="full")
+    namespace = {
+        "np": np,
+        "AscendAttentionState": state,
+        "CUDAGraphMode": modes,
+        "BatchDescriptor": lambda count: SimpleNamespace(num_tokens=count),
+        "enable_sp": lambda config: False,
+    }
+    module = ast.Module(
+        body=[
+            ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
+            ast.ClassDef(
+                name="Runner",
+                bases=[],
+                keywords=[],
+                decorator_list=[],
+                body=[m for m in node.body if isinstance(m, ast.FunctionDef) and m.name in methods],
+            ),
+        ],
+        type_ignores=[],
+    )
+    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
+    runner = namespace["Runner"]()
+    runner._swa_sink_prefill_enabled = True
+    runner.input_batch = SimpleNamespace(
+        num_computed_tokens_cpu=np.array([512, 700]),
+        num_prompt_tokens=np.array([513, 600]),
+        lora_id_to_lora_request={},
+    )
+    runner.speculative_config = None
+    runner.use_dcp = False
+    runner.model_config = SimpleNamespace(is_hybrid=False, is_encoder_decoder=False)
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        observability_config=SimpleNamespace(cudagraph_metrics=False),
+    )
+    runner.uniform_decode_query_len = 1
+    runner._pad_for_sequence_parallelism = lambda count: count
+    dispatch = Mock(side_effect=lambda **kw: (modes.FULL, SimpleNamespace(num_tokens=kw["num_tokens"])))
+    runner.cudagraph_dispatcher = SimpleNamespace(dispatch=dispatch)
+    for num_reqs in (1, 2):
+        scheduled = np.ones(num_reqs, dtype=np.int32)
+        assert runner._build_attn_state(num_reqs, scheduled, scheduled) == state.ChunkedPrefill
+        assert runner._determine_batch_execution_and_padding(num_reqs, num_reqs, scheduled, 1, False)[0] == modes.NONE
+    dispatch.assert_not_called()
+    assert (
+        runner._determine_batch_execution_and_padding(2, 2, scheduled, 1, False, force_uniform_decode=True)[0]
+        == modes.FULL
+    )
+    runner.input_batch.num_computed_tokens_cpu[0] += 1
+    assert runner._build_attn_state(2, scheduled, scheduled) == state.DecodeOnly
+    assert runner._determine_batch_execution_and_padding(2, 2, scheduled, 1, False)[0] == modes.FULL
+    assert dispatch.call_args.kwargs["uniform_decode"]
 
 
 def test_off_and_decode_keep_existing_dispatch():

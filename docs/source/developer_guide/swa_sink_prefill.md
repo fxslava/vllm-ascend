@@ -44,7 +44,9 @@ that policy retains exact BF16 sink/tail pages and still attends to compressed
 history. Its name does not describe the visibility mask implemented here.
 
 Prefill runs eagerly. Existing single-token decode graph support is retained.
-In mixed batches, requests classified as decodes retain full causal history.
+Prompt continuations, including one-token remainders after a cache hit, use
+SWA + sink visibility. Generation decodes retain full causal history, including
+in a mixed batch. A mixed batch containing prompt tokens runs eagerly.
 
 ## Boundaries and storage
 
@@ -71,9 +73,12 @@ cache. LM4 cache hits retain the existing gather/dequantization path; fresh
 LM4 prefill retains the original floating K/V inputs. E8 retains its packet
 dequantization, scales, query basis and inverse output rotation. Masked E8
 prefill uses dense FIA because the single-query E8 reader has no per-row mask
-operand. Existing codec/gather temporaries and FIA output/workspace behavior
-remain; only the added mask workspace is allocation-free during forward.
-This is a correctness implementation and makes no sparse-compute speedup claim.
+operand. LM4 reads only pages covering the live contexts. For single-request
+NZ reconstruction, a builder-owned workspace reuses packed pages, scales and
+dense BF16 staging up to 4096 context tokens. E8 reuses packet and search staging,
+with the same dense context cap. Both paths still use temporary codec and FIA
+tensors, and longer contexts use temporary dense staging. The mask remains
+dense, so this path makes no sparse-compute speedup claim.
 
 ## Validation
 

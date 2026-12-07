@@ -109,7 +109,14 @@ class SwaSinkPrefillBuffers:
         return (length + SWA_SINK_MASK_ALIGNMENT - 1) // SWA_SINK_MASK_ALIGNMENT * SWA_SINK_MASK_ALIGNMENT
 
     def build(
-        self, cumulative_queries: list[int], contexts: list[int], num_decodes: int, num_actual_tokens: int, causal: bool
+        self,
+        cumulative_queries: list[int],
+        contexts: list[int],
+        num_decodes: int,
+        num_actual_tokens: int,
+        causal: bool,
+        *,
+        is_prefilling: list[bool] | None = None,
     ) -> SwaSinkPrefillPlan:
         if not causal:
             raise ValueError("swa_sink_prefill requires causal decoder attention")
@@ -121,7 +128,8 @@ class SwaSinkPrefillBuffers:
             if end > start:
                 if not end - start <= context <= self.max_model_len:
                     raise ValueError("swa_sink_prefill query/context lengths exceed the initialized bounds")
-                requests.append(SwaSinkPrefillRequest(start, end, context, index >= num_decodes))
+                apply_window = is_prefilling[index] if is_prefilling is not None else index >= num_decodes
+                requests.append(SwaSinkPrefillRequest(start, end, context, apply_window))
             start = end
         if start != num_actual_tokens:
             raise ValueError("swa_sink_prefill metadata does not cover all live queries")

@@ -132,6 +132,7 @@ from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBui
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
 from vllm_ascend.attention.turboquant_config import turboquant_hybrid_enabled, turboquant_quant_mode
 from vllm_ascend.attention.turboquant_hybrid_cache import (
     SWA_SINK_BF16_BLOCKS,
@@ -437,6 +438,7 @@ class NPUModelRunner(GPUModelRunner):
 
         self.sampler = AscendSampler()
         self.attn_state: AscendAttentionState | None = None
+        self._swa_sink_prefill_enabled = SwaSinkPrefillConfig.from_vllm_config(vllm_config).enabled
 
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
@@ -1752,16 +1754,29 @@ class NPUModelRunner(GPUModelRunner):
         else:
             super().set_active_loras(input_batch, num_scheduled_tokens, num_sampled_tokens, mapping_type)
 
+    def _has_swa_sink_prefill(self, num_reqs: int) -> bool:
+        if not getattr(self, "_swa_sink_prefill_enabled", False):
+            return False
+        return bool(
+            np.any(
+                self.input_batch.num_computed_tokens_cpu[:num_reqs]
+                < self.input_batch.num_prompt_tokens[:num_reqs]
+            )
+        )
+
     def _build_attn_state(self, num_reqs, num_scheduled_tokens, num_valid_tokens):
         if np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] == 0):
             attn_state = AscendAttentionState.PrefillNoCache
-        # We assume it is the decode stage, where prefill occurs but only one token is not hit in cache.
         elif np.all(num_scheduled_tokens == 1):
-            attn_state = AscendAttentionState.DecodeOnly
-            if self.speculative_config and self.speculative_config.method == "mtp":
+            # A prompt remainder can have exactly the same shape as decode.
+            if self._has_swa_sink_prefill(num_reqs):
+                attn_state = AscendAttentionState.ChunkedPrefill
+            elif self.speculative_config and self.speculative_config.method == "mtp":
                 # SpecDecoding now supports seq_len=1 and seq_len=2
                 # In Prefilling Decoding Disaggregation scenario, SpecDecoding need to supports seq_len=1
                 attn_state = AscendAttentionState.SpecDecoding
+            else:
+                attn_state = AscendAttentionState.DecodeOnly
         # Speculative decoding.
         elif np.all(num_valid_tokens == 1):
             if self.speculative_config:
@@ -3394,6 +3409,9 @@ class NPUModelRunner(GPUModelRunner):
         force_num_active_loras: int | None = None,
         num_encoder_reqs: int = 0,
     ) -> tuple[CUDAGraphMode, BatchDescriptor, bool, torch.Tensor | None, CUDAGraphStat | None]:
+        if force_uniform_decode is None and self._has_swa_sink_prefill(num_reqs):
+            force_eager = True
+            force_uniform_decode = False
         num_tokens_padded = self._pad_for_sequence_parallelism(num_tokens)
         has_initial_state = np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] > 0)
         if self.use_dcp or self.model_config.is_hybrid:
@@ -3777,7 +3795,7 @@ class NPUModelRunner(GPUModelRunner):
             attn_group = self.attn_groups[kv_cache_gid][attn_gid]
             builder = attn_group.get_metadata_builder(ubid or 0)
             spec = attn_group.kv_cache_spec
-            if isinstance(spec, AscendTurboQuantAttentionSpec) and (spec.uses_e8 or spec.uses_swa_sink):
+            if isinstance(spec, AscendTurboQuantAttentionSpec):
                 block_table = self.input_batch.block_table[kv_cache_gid]
                 common_attn_metadata.turboquant_block_table_cpu = block_table.get_cpu_tensor()
                 common_attn_metadata.turboquant_num_blocks = self.kv_cache_config.num_blocks

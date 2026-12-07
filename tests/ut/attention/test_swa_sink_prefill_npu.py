@@ -18,7 +18,7 @@ from vllm_ascend.attention.turboquant_reference_cache import decode_e8_labels
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
 @pytest.mark.parametrize("mode", ["off", "only", "LM4", "E8"])
-@pytest.mark.parametrize("context,queries", [(7, 7), (129, 129), (513, 513), (513, 129)])
+@pytest.mark.parametrize("context,queries", [(7, 7), (129, 129), (513, 513), (513, 129), (513, 1)])
 def test_swa_sink_prefill_fia_accuracy(monkeypatch, mode, context, queries):
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4" if mode == "LM4" else "0")
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
@@ -44,7 +44,7 @@ def test_swa_sink_prefill_fia_accuracy(monkeypatch, mode, context, queries):
     expected = _attention(query, key, value, ~visible, width**-0.5)
     query, key, value = (plane.npu() for plane in (query, key, value))
     buffers = SwaSinkPrefillBuffers(SwaSinkPrefillConfig(True, 3, 33), context, query.device)
-    plan = buffers.build([queries], [context], int(mode == "off"), queries, True)
+    plan = buffers.build([queries], [context], int(queries == 1), queries, True, is_prefilling=[mode != "off"])
     output = torch.empty_like(query)
     for rows, mask in prefill_tiles(plan, plan.requests[0]):
         # Check the NPU out= mask operations themselves at exact precision.

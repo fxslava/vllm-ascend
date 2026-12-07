@@ -29,11 +29,14 @@ from vllm_ascend.attention.turboquant_layout import (
     TURBOQUANT_SCALE_DTYPE_SIZE,
     TURBOQUANT_VALUE_PLANE,
 )
+from vllm_ascend.attention.turboquant_prefill_workspace import (
+    E8_CODEBOOK_SIZE,
+    E8_SCORE_ROWS,
+    TurboQuantPrefillWorkspace,
+)
 
 E8_LATTICE_DIMENSIONS = 8
-E8_CODEBOOK_SIZE = 1 << 16
 _E8_GOLDEN_QUERY_CHUNK = 16
-_E8_DEVICE_QUERY_CHUNK = 128
 
 
 def e8_label_coordinates(labels: torch.Tensor) -> torch.Tensor:
@@ -132,7 +135,9 @@ def e8_encoder_codebook(device: torch.device) -> tuple[torch.Tensor, torch.Tenso
 
 
 def encode_e8_rotated_device(
-    rotated: torch.Tensor, codebook: tuple[torch.Tensor, torch.Tensor]
+    rotated: torch.Tensor,
+    codebook: tuple[torch.Tensor, torch.Tensor],
+    workspace: TurboQuantPrefillWorkspace | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Search the packet codebook on the activation device, with bounded scratch space."""
     # In D256 the unnormalized rotation has norm gain 16. Match the
@@ -151,12 +156,19 @@ def encode_e8_rotated_device(
     normalized = (values / scales).view(-1, E8_LATTICE_DIMENSIONS)
     points, negative_norms = codebook
     labels = torch.empty(normalized.shape[0], dtype=torch.int16, device=rotated.device)
-    for start in range(0, normalized.shape[0], _E8_DEVICE_QUERY_CHUNK):
-        queries = normalized[start : start + _E8_DEVICE_QUERY_CHUNK].to(points.dtype)
+    for start in range(0, normalized.shape[0], E8_SCORE_ROWS):
+        queries = normalized[start : start + E8_SCORE_ROWS].to(points.dtype)
         # Elide the query norm, which is constant across every candidate.
         # argmax resolves ties in ascending UINT16 label order.
-        scores = torch.addmm(negative_norms, queries, points, alpha=2.0)
-        labels[start : start + queries.shape[0]].copy_(scores.argmax(dim=-1))
+        if workspace is not None and workspace.scores.dtype == points.dtype:
+            rows = queries.shape[0]
+            scores = workspace.scores[:rows]
+            winners = workspace.winners[:rows]
+            torch.addmm(negative_norms, queries, points, alpha=2.0, out=scores)
+            torch.argmax(scores, dim=-1, out=winners)
+        else:
+            winners = torch.addmm(negative_norms, queries, points, alpha=2.0).argmax(dim=-1)
+        labels[start : start + queries.shape[0]].copy_(winners)
     return labels.view(*rotated.shape[:-1], E8_LABELS_PER_ROW), scales.view(rotated.shape[:-1])
 
 
@@ -482,6 +494,37 @@ def gather_pages_nz(
         read_plane(value_cache, "value"),
         flat_scales[records + num_kv_heads],
     )
+
+
+def reconstruct_live_nz(
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    scale_cache: torch.Tensor,
+    pages: torch.Tensor,
+    context: int,
+    emulator: TurboQuantEmulator,
+    workspace: TurboQuantPrefillWorkspace,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather physical NZ pages into reusable staging and decode their live rows."""
+    blocks, block_size, heads, packed_bytes = key_cache.shape
+    tile = TURBOQUANT_NZ_TILE_ROWS
+    c0 = TURBOQUANT_NZ_OPERAND_C0
+    packed = workspace.packed[: pages.numel()]
+    scales = workspace.scales[: pages.numel()]
+    torch.index_select(scale_cache.view(blocks, -1), 0, pages, out=scales)
+    scales = scales.view(-1, 2 * heads)[:context]
+    dense = workspace.dense[:, :context]
+    for plane, cache in enumerate((key_cache, value_cache)):
+        torch.index_select(cache.view(blocks, -1), 0, pages, out=packed)
+        # NZ pairs channels c and c+D/2. Unpack those halves directly
+        # instead of converting to adjacent pairing and unpacking again.
+        rows = packed.view(-1, heads, packed_bytes // c0, tile, c0).permute(0, 3, 1, 2, 4)
+        rows = rows.reshape(-1, heads, packed_bytes)[:context]
+        codes = torch.cat(((rows << 4) >> 4, rows >> 4), dim=-1)
+        lane = plane * heads
+        rotated = emulator.dequantize(codes, scales[:, lane : lane + heads])
+        dense[plane].copy_(emulator.inverse_rotate(rotated))
+    return dense[0].unsqueeze(0), dense[1].unsqueeze(0)
 
 
 def _flat_slot_view(cache: torch.Tensor) -> torch.Tensor:
