@@ -482,6 +482,13 @@ class NPUWorker(GPUWorker):
         self._refresh_recurrent_gate_biases()
 
     def shutdown(self) -> None:
+        telemetry = getattr(self, "_kv_importance_telemetry", None)
+        if telemetry is not None and telemetry.world.world_size == 1 and not telemetry.finalized:
+            if any(layer.token_count for layer in telemetry.layers.values()):
+                try:
+                    telemetry.finalize()
+                except Exception:
+                    logger.exception("Could not export KV importance telemetry during worker shutdown")
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
@@ -516,6 +523,11 @@ class NPUWorker(GPUWorker):
             self._release_static_kernel_runtime()
         if engram_error is not None:
             raise engram_error
+
+    def finalize_kv_importance(self) -> str | None:
+        """Export KV importance from all workers through collective_rpc."""
+        telemetry = getattr(self, "_kv_importance_telemetry", None)
+        return telemetry.finalize() if telemetry is not None else None
 
     def _release_static_kernel_runtime(self) -> None:
         world_group = get_world_group()
@@ -1360,6 +1372,12 @@ class NPUWorker(GPUWorker):
         # survive sleep/wake cycles.
         if should_init_kv_zeroer and hasattr(self.model_runner, "_init_kv_zero_meta"):
             self.model_runner._init_kv_zero_meta()
+
+        if output := envs_ascend.VLLM_ASCEND_KV_TELEMETRY_OUT:
+            # Load the optional instrumentation only in the worker that owns the tensors.
+            from vllm_ascend.attention.kv_importance_hooks import KVImportanceHooks  # noqa: PLC0415
+
+            self._kv_importance_telemetry = KVImportanceHooks(self, kv_cache_config, output)
 
     def profile(
         self,

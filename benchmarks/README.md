@@ -1,5 +1,37 @@
 # vLLM Ascend Benchmarks
 
+## KV attention-logit telemetry
+
+Set `VLLM_ASCEND_KV_TELEMETRY_OUT=/tmp/test_kv_importance.pt` before starting an
+unquantized BF16/FP16 evaluation with `--enforce-eager`. The research alias
+`KV_TELEMETRY_OUT` is also accepted. Use the same eager configuration for the
+baseline. Disable prefix caching if the study needs every prompt token counted.
+The count measures evaluated token rows, including prefill and decode.
+
+At the end of an offline evaluation, call
+`llm.collective_rpc("finalize_kv_importance")` before engine shutdown. Single-worker
+runs also export on orderly worker shutdown. Tensor and pipeline parallel runs
+use the explicit call to combine the worker statistics into one file. Use a
+colocated KV cache with data parallelism, context parallelism and speculative
+decoding disabled.
+
+GQA uses post-RoPE queries and keys. MLA uses the content latent after RMSNorm
+and queries projected into that latent space. The attention scale is applied to
+the queries, and the query moment sums over the query heads for each KV head.
+Sliding-window, sparse, recurrent and quantized KV layers are excluded.
+
+```bash
+python benchmarks/kv_rotation_prototype.py --telemetry /tmp/test_kv_importance.pt
+```
+
+The prototype validates the spectra and prints the cumulative-energy ranks and
+diagonal ratios. Use `load_kv_importance(path)` from
+`vllm_ascend.attention.kv_importance_telemetry` to obtain the per-layer tensors.
+Small files store all matrices directly. Larger files store the FP32 moment
+triangles and the eigenvalues, then reconstruct the bases and logit operator on load. The writer checks
+the 100 MB limit before replacing the output. The telemetry path stores aggregate
+statistics only.
+
 ## Introduction
 
 This document outlines the benchmarking methodology for vllm-ascend, aimed at evaluating the performance under a variety of workloads. The primary goal is to help developers assess whether their pull requests improve or degrade vllm-ascend's performance.

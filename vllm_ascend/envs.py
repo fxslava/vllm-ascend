@@ -90,6 +90,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Optional writable .pt path for full-attention KV importance statistics.
+    # Unset/empty disables collection. KV_TELEMETRY_OUT is the research alias.
+    # The value is a filesystem path and does not contain credentials.
+    "VLLM_ASCEND_KV_TELEMETRY_OUT": lambda: os.getenv("VLLM_ASCEND_KV_TELEMETRY_OUT", os.getenv("KV_TELEMETRY_OUT")),
 }
 
 # end-env-vars-definition
