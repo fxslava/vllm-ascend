@@ -101,7 +101,9 @@ def install() -> None:
     _module("torch_npu").__spec__ = importlib.machinery.ModuleSpec("torch_npu", loader=None)
 
     _module("vllm")
-    _module("vllm.logger").logger = logging.getLogger("vllm")
+    logger = logging.getLogger("vllm")
+    logger.info_once = logger.info
+    _module("vllm.logger").logger = logger
 
     _module("vllm.v1")
     _module("vllm.v1.attention")

@@ -77,6 +77,20 @@ when its padded size matches a decode bucket. PIECEWISE keys omit request
 count. Native FULL decode uses separate uniform keys. Explicit eager
 execution and unsupported graph sizes still use the same prefill visibility.
 
+## Activation logs
+
+Look for `SWA+sink prefill builder` at startup. This line reports the resolved
+setting, KV backend, cache-spec block size, and mask and position workspace
+bytes per attention metadata builder. When disabled, it indicates whether the
+setting was omitted or explicitly off. Unsupported configurations fail
+validation with the specific reason.
+
+`SWA+sink prefill mask dispatched` confirms that a real batch took the mask
+path. It reports the maximum context length among masked prompt rows. At or
+below `sink_tokens + swa_window`, the mask is causal-equivalent. The first
+batch that excludes older keys gets its own line. Startup profiling and decode
+rows do not count toward either message.
+
 ## Boundaries and storage
 
 For absolute request position `pos`, visible keys are the union of:

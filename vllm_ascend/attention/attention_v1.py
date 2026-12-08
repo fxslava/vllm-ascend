@@ -289,10 +289,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         scheduler_config = vllm_config.scheduler_config
         self.chunked_prefill_enabled = scheduler_config.enable_chunked_prefill
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
-        swa_sink = SwaSinkPrefillConfig.from_vllm_config(vllm_config)
-        self._swa_sink_prefill_buffers = (
-            SwaSinkPrefillBuffers(swa_sink, self.model_config.max_model_len, device) if swa_sink.enabled else None
-        )
+        self._swa_sink_prefill_buffers = SwaSinkPrefillBuffers.for_attention(vllm_config, kv_cache_spec, device)
 
     @classmethod
     def get_cudagraph_support(
@@ -430,6 +427,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
                 num_actual_tokens,
                 common_attn_metadata.causal,
                 is_prefilling=is_prefilling.tolist() if is_prefilling is not None else None,
+                is_dummy=getattr(common_attn_metadata, "offload_dummy", False),
             )
         attn_metadata = self.metadata_cls(
             num_actual_tokens=num_actual_tokens,
@@ -1323,6 +1321,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 )
                 output[rows].copy_(context.view(-1, self.num_heads, self.head_size))
         output[attn_metadata.num_actual_tokens :].zero_()
+        plan.log_execution(block_size=None if no_cache else block_size)
         return output
 
     def forward_impl(

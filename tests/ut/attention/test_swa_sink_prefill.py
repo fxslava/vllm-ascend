@@ -266,14 +266,15 @@ def test_prefill_outputs_all_modes_with_real_cache_codecs(monkeypatch, mode, con
     _check_prefill_outputs(monkeypatch, mode, context, queries)
 
 
-def _check_prefill_outputs(monkeypatch, mode, context, queries, *, make_output=None, run_attention=None):
+def _check_prefill_outputs(monkeypatch, mode, context, queries, *, make_output=None, run_attention=None, buffers=None):
     if mode == "LM4":
         monkeypatch.setattr(turboquant_codec, "TURBOQUANT_QUANT_MODE", 1)
     generator = torch.Generator().manual_seed(context + queries)
     heads, kv_heads, width = 4, 2, 256
     query = torch.randn(queries, heads, width, generator=generator).to(torch.bfloat16)
     key, value = (torch.randn(context, kv_heads, width, generator=generator).to(torch.bfloat16) for _ in range(2))
-    buffers = SwaSinkPrefillBuffers(SwaSinkPrefillConfig(True, 3, 33), context, torch.device("cpu"))
+    if buffers is None:
+        buffers = SwaSinkPrefillBuffers(SwaSinkPrefillConfig(True, 3, 33), context, torch.device("cpu"))
     plan = buffers.build([queries], [context], int(queries == 1), queries, True, is_prefilling=[True])
     no_cache = context == queries
     metadata = SimpleNamespace(
@@ -303,21 +304,32 @@ def _check_prefill_outputs(monkeypatch, mode, context, queries, *, make_output=N
 
     expected_query, expected_key, expected_value = query, key, value
     if mode == "E8":
-        packets = (context + 63) // 64
+        block_size = buffers.block_size or 128
+        blocks = (context + block_size - 1) // block_size
+        packets_per_block = block_size // 64
+        packets = blocks * packets_per_block
         planes, decoded = [], []
         for _ in range(2):
             labels = torch.randint(0, 65536, (packets * kv_heads, 64, 32), generator=generator).to(torch.uint16)
             scales = torch.linspace(0.25, 1.25, packets * kv_heads * 64).view(-1, 64)
-            planes.append(e8.pack_packets(labels, scales).view(1, packets, kv_heads, -1))
+            planes.append(e8.pack_packets(labels, scales).view(blocks, packets_per_block, kv_heads, -1))
             decoded.append(
                 decode_e8_labels(labels, scales)
                 .view(packets, kv_heads, 64, width)
                 .transpose(1, 2)
                 .flatten(0, 1)[:context]
             )
-        ids = torch.arange(packets * kv_heads).view(packets, kv_heads)
-        request = e8.E8RequestPlan(0, queries, context, ids, None)
-        metadata.turboquant_e8_batch = e8.E8BatchPlan((request,), 1, packets * 64, None)
+        metadata.turboquant_e8_batch = e8.prepare_batch(
+            torch.arange(blocks).view(1, -1),
+            torch.tensor([context]),
+            torch.tensor([queries]),
+            num_tokens=queries,
+            num_blocks=blocks,
+            block_size=block_size,
+            num_kv_heads=kv_heads,
+            device=query.device,
+            use_reader=False,
+        )
         backend.adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=2))
         backend.emulator = TurboQuantEmulator(width, torch.device("cpu"))
         expected_query = (backend.emulator.rotate(query) * backend.emulator.inv_sqrt_len).to(torch.bfloat16)
@@ -357,7 +369,11 @@ def _check_prefill_outputs(monkeypatch, mode, context, queries, *, make_output=N
         run(lambda: backend.forward_impl(query, key, value, (), metadata, output))
     visible = torch.zeros(queries, context, dtype=torch.bool)
     for row, position in enumerate(range(context - queries, context)):
-        positions = list(range(position + 1)) if mode == "off" else _visible_positions(position, 3, 33)
+        positions = (
+            list(range(position + 1))
+            if mode == "off"
+            else _visible_positions(position, buffers.config.sink_tokens, buffers.config.swa_window)
+        )
         visible[row, positions] = True
     expected = _attention(expected_query, expected_key, expected_value, ~visible, backend.scale)
     if mode == "E8":
@@ -365,8 +381,64 @@ def _check_prefill_outputs(monkeypatch, mode, context, queries, *, make_output=N
     torch.testing.assert_close(output[:queries], expected, rtol=0, atol=0)
     if mode != "off":
         assert not output[queries:].count_nonzero()
-    if mode != "off" and context == 513 and queries == 1:
+    if mode != "off" and context == 513 and queries == 1 and buffers.config == SwaSinkPrefillConfig(True, 3, 33):
         assert visible.sum() == 36
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_swa_sink_startup_logs_disabled_reason(caplog, configured):
+    config = _engine_config()
+    config.additional_config = {"swa_sink_prefill": {"enabled": False}} if configured else {}
+    with caplog.at_level("INFO"):
+        assert SwaSinkPrefillBuffers.for_attention(config, config.cache_config, torch.device("cpu")) is None
+    assert "enabled=false backend=BF16 sink_tokens=128 swa_window=256" in caplog.text
+    assert "mask_workspace_bytes=0" in caplog.text
+    assert ("reason=enabled=false" if configured else "reason=swa_sink_prefill absent") in caplog.text
+
+
+def test_qwen35_hybrid_e8_startup_and_prefill_logs(monkeypatch, caplog):
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setattr(turboquant_ops, "turboquant_e8_standalone_supported", lambda config=None: True)
+    config = _engine_config()
+    config.model_config.hf_config = SimpleNamespace(architectures=["Qwen3_5ForConditionalGeneration"])
+    config.model_config.is_hybrid = True
+    config.model_config.max_model_len = 65536
+    config.cache_config.block_size = 1024
+    config.additional_config = {"swa_sink_prefill": {"enabled": True, "sink_tokens": 128, "swa_window": 256}}
+    _platform_function("_validate_turboquant_config")(config)
+    spec = SimpleNamespace(block_size=1024, quant_mode=2)
+    with caplog.at_level("INFO"):
+        buffers = SwaSinkPrefillBuffers.for_attention(config, spec, torch.device("cpu"))
+        assert buffers is not None
+        assert "enabled=true backend=E8 sink_tokens=128 swa_window=256 block_size=1024" in caplog.text
+        assert "mask_workspace_bytes=25165824 position_workspace_bytes=263680" in caplog.text
+        # Neither startup profiling nor generation rows count as a prefill.
+        buffers.build([1], [385], 0, 1, True, is_dummy=True).log_execution()
+        buffers.build([1], [385], 1, 1, True).log_execution()
+        assert "prefill mask dispatched" not in caplog.text
+        for context, queries in ((384, 384), (32, 32), (385, 1), (1025, 1)):
+            _check_prefill_outputs(monkeypatch, "E8", context, queries, buffers=buffers)
+    dispatch = [record.getMessage() for record in caplog.records if "prefill mask dispatched" in record.message]
+    assert len(dispatch) == 2
+    assert all("backend=E8 sink_tokens=128 swa_window=256 block_size=1024" in line for line in dispatch)
+    assert "max_prefill_context=384 visibility=causal-equivalent" in dispatch[0]
+    assert "max_prefill_context=385 visibility=window excludes older keys" in dispatch[1]
+
+
+@pytest.mark.parametrize(("mode", "quant_mode", "label"), [("only", None, "BF16"), ("LM4", 1, "LM4")])
+def test_swa_sink_logs_floating_and_lm4_prefill_dispatch(monkeypatch, caplog, mode, quant_mode, label):
+    config = _engine_config()
+    config.additional_config = {"swa_sink_prefill": {"enabled": True, "sink_tokens": 3, "swa_window": 33}}
+    spec = SimpleNamespace(block_size=128, quant_mode=quant_mode)
+    with caplog.at_level("INFO"):
+        buffers = SwaSinkPrefillBuffers.for_attention(config, spec, torch.device("cpu"))
+        for _ in range(2):
+            _check_prefill_outputs(monkeypatch, mode, 37, 1, buffers=buffers)
+    assert f"prefill builder: enabled=true backend={label}" in caplog.text
+    assert caplog.text.count("prefill mask dispatched") == 1
+    assert f"backend={label} sink_tokens=3 swa_window=33 block_size=128" in caplog.text
 
 
 @pytest.mark.parametrize("context", [16, 17, 127, 128, 129, 257])

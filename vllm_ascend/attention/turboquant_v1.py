@@ -676,6 +676,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 output[rows].copy_(self._e8_dense_attention(request_query, kv_cache, request, attn_metadata.causal))
         output[:live_queries].copy_(emulator.inverse_rotate(output[:live_queries]))
         output[live_queries:].zero_()
+        if swa_plan is not None:
+            swa_plan.log_execution(block_size=plan.block_size)
         return output
 
     def _run_swa_sink_dense_prefill(
@@ -719,6 +721,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             request_value = value[rows] if no_cache else value[index, : request.context_length]
             self._run_swa_sink_dense_prefill(query, request_key, request_value, output, plan, request)
         output[attn_metadata.num_actual_tokens :].zero_()
+        key_cache = getattr(self, "key_cache", None)
+        plan.log_execution(block_size=key_cache.shape[1] if key_cache is not None else None)
         return output
 
     def _e8_fused_attention(
