@@ -106,11 +106,15 @@ def test_native_cache_spec_separates_exact_reserve_from_scheduler_page_size(quan
 
 
 @pytest.mark.parametrize("quant_mode", [0, turboquant_layout.TURBOQUANT_E8_QUANT_MODE])
-def test_private_qwen_layers_fit_worker_budget_and_bind_only_live_bf16_pages(quant_mode):
+@pytest.mark.parametrize("window", [0, 37, 128])
+def test_private_qwen_layers_fit_worker_budget_and_bind_only_live_bf16_pages(quant_mode, window):
     spec = _native_swa_sink_spec(quant_mode)
     max_requests = spec.swa_sink_checkpoint_pages
     reserve = spec.swa_sink_reserve_bytes(max_requests)
     common_page_size = reserve // (SWA_SINK_BF16_BLOCKS * max_requests + spec.swa_sink_checkpoint_pages)
+    if window:
+        spec = replace(spec, precision_window=window, swa_sink_checkpoint_pages=0)
+        reserve = spec.swa_sink_reserve_bytes(max_requests)
     spec = replace(spec, page_size_padded=common_page_size)
     num_blocks = 4
 
@@ -212,13 +216,13 @@ def test_private_qwen_layers_fit_worker_budget_and_bind_only_live_bf16_pages(qua
         cache[-2].shape
         == cache[-1].shape
         == (
-            SWA_SINK_BF16_BLOCKS * max_requests,
-            SWA_SINK_BLOCK_SIZE,
+            max_requests if window else SWA_SINK_BF16_BLOCKS * max_requests,
+            window or SWA_SINK_BLOCK_SIZE,
             spec.num_kv_heads,
             spec.head_size,
         )
     )
-    assert runner._turboquant_swa_sink_slots.has_checkpoints
+    assert runner._turboquant_swa_sink_slots.has_checkpoints == (window == 0)
     runner.kv_caches = [cache]
     assert all(plane.dtype != torch.bfloat16 for plane in runner._block_major_kv_caches()[0])
 
@@ -335,6 +339,18 @@ def scheduler_cache():
     blocks = [SimpleNamespace(block_id=i) for i in (1, 4, 6, 2)]
     manager.req_to_blocks["producer"] = blocks
     return manager, blocks
+
+
+def test_precision_ring_is_never_published_or_reused(scheduler_cache):
+    manager, blocks = scheduler_cache
+    manager.kv_cache_spec.precision_window = 128
+    request = SimpleNamespace(request_id="producer", num_computed_tokens=385, block_hashes=[0, 1, 2, 3])
+    manager.cache_blocks(request, 385, replay_boundaries=())
+    assert not manager.block_pool.hash_to_page
+    manager.block_pool.hash_to_page[0] = blocks[0]
+    assert manager.find_longest_cache_hit(
+        request.block_hashes, 384, [0], manager.block_pool, manager.kv_cache_spec, False, SWA_SINK_BLOCK_SIZE
+    ) == (([],), 0)
 
 
 def test_scheduler_publishes_only_retired_history_and_caps_prefix_at_exact_sink(scheduler_cache):

@@ -195,6 +195,29 @@ def write_e8_block(
         packets[..., E8_SCALE_OFFSET:].copy_(packet_scales.view(torch.uint8))
 
 
+def write_e8_device_slots(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    slots: torch.Tensor,
+    emulator: TurboQuantEmulator,
+    codebook: tuple[torch.Tensor, torch.Tensor],
+) -> None:
+    """Scatter scheduler-validated evictions without a host read or packet read-modify-write."""
+    labels, scales = encode_e8_rotated_device(emulator.rotate(torch.stack((key, value))), codebook)
+    heads = key_cache.shape[2]
+    slots = slots.long()
+    packet = (slots // E8_PACKET_ROWS)[:, None] * heads + torch.arange(heads, device=slots.device)
+    row = (slots % E8_PACKET_ROWS)[:, None]
+    for plane, codes, scale in zip((key_cache, value_cache), labels, scales):
+        packets = plane.view(-1, E8_PACKET_BYTES)
+        packets[:, :E8_SCALE_OFFSET].view(-1, E8_PACKET_ROWS, E8_LABEL_ROW_BYTES)[packet, row] = codes.view(torch.uint8)
+        packets[:, E8_SCALE_OFFSET:].view(-1, E8_PACKET_ROWS, TURBOQUANT_SCALE_DTYPE_SIZE)[packet, row] = (
+            scale.unsqueeze(-1).view(torch.uint8)
+        )
+
+
 def write_e8_slots(
     key: torch.Tensor,
     value: torch.Tensor,

@@ -133,7 +133,11 @@ from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBu
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
-from vllm_ascend.attention.turboquant_config import turboquant_hybrid_enabled, turboquant_quant_mode
+from vllm_ascend.attention.turboquant_config import (
+    turboquant_hybrid_enabled,
+    turboquant_precision_window,
+    turboquant_quant_mode,
+)
 from vllm_ascend.attention.turboquant_hybrid_cache import (
     SWA_SINK_BF16_BLOCKS,
     SWA_SINK_BLOCK_SIZE,
@@ -438,7 +442,9 @@ class NPUModelRunner(GPUModelRunner):
 
         self.sampler = AscendSampler()
         self.attn_state: AscendAttentionState | None = None
-        self._swa_sink_prefill_enabled = SwaSinkPrefillConfig.from_vllm_config(vllm_config).enabled
+        swa = SwaSinkPrefillConfig.from_vllm_config(vllm_config)
+        self._swa_sink_prefill_enabled = swa.enabled and not swa.precision
+        self._turboquant_prefill_enabled = turboquant_enabled()
 
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
@@ -1031,10 +1037,10 @@ class NPUModelRunner(GPUModelRunner):
             request = self.requests[request_id]
             if request.num_computed_tokens == 0:
                 slots.invalidate_checkpoints(request.block_ids)
-            elif request.num_computed_tokens == SWA_SINK_BLOCK_SIZE:
+            elif slots.has_checkpoints and request.num_computed_tokens == SWA_SINK_BLOCK_SIZE:
                 slots.restore_checkpoints(request_id, request.block_ids)
             else:
-                raise RuntimeError("TurboQuant cannot resume a prefix without its exact BF16 sink and tail")
+                raise RuntimeError("TurboQuant cannot resume a prefix without its exact KV state")
 
     def _publish_turboquant_swa_sink_checkpoints(self, scheduler_output: "SchedulerOutput") -> None:
         slots = self._turboquant_swa_sink_slots
@@ -1763,7 +1769,8 @@ class NPUModelRunner(GPUModelRunner):
         )
 
     def _has_swa_sink_prefill(self, num_reqs: int) -> bool:
-        return getattr(self, "_swa_sink_prefill_enabled", False) and self._has_prompt_tokens(num_reqs)
+        return (getattr(self, "_swa_sink_prefill_enabled", False) or
+                getattr(self, "_turboquant_prefill_enabled", False)) and self._has_prompt_tokens(num_reqs)
 
     def _build_attn_state(self, num_reqs, num_scheduled_tokens, num_valid_tokens):
         if np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] == 0):
@@ -4832,9 +4839,9 @@ class NPUModelRunner(GPUModelRunner):
 
         dense_page_size_bytes = spec.page_size_bytes
         uses_swa_sink = turboquant_hybrid_enabled(self.vllm_config)
-        checkpoint_pages = (
-            self.scheduler_config.max_num_seqs if uses_swa_sink and self.cache_config.enable_prefix_caching else 0
-        )
+        window = turboquant_precision_window(self.vllm_config) if uses_swa_sink else 0
+        checkpoints = uses_swa_sink and not window and self.cache_config.enable_prefix_caching
+        checkpoint_pages = self.scheduler_config.max_num_seqs if checkpoints else 0
         page_size_padded = dense_page_size_bytes if self.model_config.is_hybrid else None
         if uses_swa_sink and page_size_padded is not None:
             # The uniform-page planner can increase the block size to match
@@ -4847,6 +4854,7 @@ class NPUModelRunner(GPUModelRunner):
             quant_mode=turboquant_quant_mode(),
             uses_swa_sink=uses_swa_sink,
             swa_sink_checkpoint_pages=checkpoint_pages,
+            precision_window=window,
         )
         logger.debug(
             "[vllm-ascend/turboquant] %s: page %d B -> %d B (%d B payload + %d B scale plane%s)",
@@ -4923,6 +4931,11 @@ class NPUModelRunner(GPUModelRunner):
             )
             if not uses_swa_sink:
                 return packed
+            if spec.precision_window:
+                exact = buffer[packed_buffer.numel():].view(spec.dtype).view(
+                    2, self.max_num_reqs, spec.precision_window, spec.num_kv_heads, spec.head_size
+                )
+                return packed + (exact[0], exact[1])
             num_pages = SWA_SINK_BF16_BLOCKS * self.max_num_reqs + spec.swa_sink_checkpoint_pages
             return packed + swa_sink_bf16_plane_views(
                 buffer[packed_buffer.numel() :], num_pages, spec.num_kv_heads, spec.head_size
@@ -5804,8 +5817,9 @@ class NPUModelRunner(GPUModelRunner):
                         raise ValueError(f"{layer_name}: {error}") from error
                     if uses_swa_sink:
                         if kernel_block_size != SWA_SINK_BLOCK_SIZE:
-                            raise ValueError("TurboQuant sink/tail attention requires 128-token kernel blocks")
-                        exact_page_count = SWA_SINK_BF16_BLOCKS * self.max_num_reqs
+                            raise ValueError("TurboQuant exact KV cache requires 128-token kernel blocks")
+                        slots_per_request = 1 if current_kv_cache_spec.precision_window else SWA_SINK_BF16_BLOCKS
+                        exact_page_count = slots_per_request * self.max_num_reqs
                         exact = (raw_planes[-2][:exact_page_count], raw_planes[-1][:exact_page_count])
                         checkpoints = (raw_planes[-2][exact_page_count:], raw_planes[-1][exact_page_count:])
                         kv_caches[layer_name] = views + exact

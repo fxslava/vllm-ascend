@@ -1,4 +1,9 @@
-# TurboQuant BF16 sink and tail
+# Legacy TurboQuant BF16 sink and tail
+
+The `turboquant_hybrid:true` shorthand now selects
+[full attention with a sliding precision window](swa_sink_prefill.md).
+To retain the original fixed sink and page-based tail use the separate
+`turboquant_legacy_sink_tail` switch described below.
 
 For E8 without BF16 sink/tail storage, use the
 [standalone E8 packet path](turboquant_e8_standalone.md).
@@ -11,13 +16,13 @@ schemas and shared kernel sources are unchanged.
 ## Enable the backend
 
 Use the v1 runner, BF16 model dtype, 128-token blocks, and
-`--additional-config '{"turboquant_hybrid": true}'` with the existing TurboQuant
+`--additional-config '{"turboquant_legacy_sink_tail": true}'` with the existing TurboQuant
 configuration. For example, on a configured Ascend host:
 
 ```bash
 ENABLE_TURBOQUANT=1 VLLM_ASCEND_TURBOQUANT_QUANT_MODE=1 \
 vllm serve MODEL --dtype bfloat16 --block-size 128 --enforce-eager \
-  --additional-config '{"turboquant_hybrid": true}'
+  --additional-config '{"turboquant_legacy_sink_tail": true}'
 ```
 
 Mode `1` selects Lloyd-Max and mode `2` selects E8. Existing native LM4 stages

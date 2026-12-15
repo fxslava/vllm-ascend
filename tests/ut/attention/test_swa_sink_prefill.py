@@ -153,10 +153,10 @@ def test_incompatible_engines_fail(field, value, match):
         SwaSinkPrefillConfig.from_vllm_config(config)
 
 
-def test_legacy_cache_policy_is_not_silently_reinterpreted():
+def test_swa_and_hybrid_selectors_are_mutually_exclusive():
     config = _config(enabled=True)
     config.additional_config["turboquant_hybrid"] = True
-    with pytest.raises(ValueError, match="legacy turboquant_hybrid"):
+    with pytest.raises(ValueError, match="cannot be combined with turboquant_hybrid"):
         SwaSinkPrefillConfig.from_vllm_config(config)
     assert not SwaSinkPrefillConfig.from_vllm_config(SimpleNamespace(additional_config=None)).enabled
 
@@ -366,7 +366,10 @@ def _check_prefill_outputs(monkeypatch, mode, context, queries, *, make_output=N
             expected_key, expected_value = (
                 plane[0, :context] for plane in backend._gather_dense_kv(metadata, 1, query.dtype)
             )
-        run(lambda: backend.forward_impl(query, key, value, (), metadata, output))
+            expected_key[-queries:] = key[-queries:]
+            expected_value[-queries:] = value[-queries:]
+        backend.kv_sharing_target_layer_name = None
+        run(lambda: backend.forward_impl(query, key[-queries:], value[-queries:], (), metadata, output))
     visible = torch.zeros(queries, context, dtype=torch.bool)
     for row, position in enumerate(range(context - queries, context)):
         positions = (
@@ -406,7 +409,9 @@ def test_qwen35_hybrid_e8_startup_and_prefill_logs(monkeypatch, caplog):
     config.model_config.is_hybrid = True
     config.model_config.max_model_len = 65536
     config.cache_config.block_size = 1024
-    config.additional_config = {"swa_sink_prefill": {"enabled": True, "sink_tokens": 128, "swa_window": 256}}
+    config.additional_config = {
+        "swa_sink_prefill": {"enabled": True, "mode": "visibility", "sink_tokens": 128, "swa_window": 256}
+    }
     _platform_function("_validate_turboquant_config")(config)
     spec = SimpleNamespace(block_size=1024, quant_mode=2)
     with caplog.at_level("INFO"):
@@ -430,7 +435,9 @@ def test_qwen35_hybrid_e8_startup_and_prefill_logs(monkeypatch, caplog):
 @pytest.mark.parametrize(("mode", "quant_mode", "label"), [("only", None, "BF16"), ("LM4", 1, "LM4")])
 def test_swa_sink_logs_floating_and_lm4_prefill_dispatch(monkeypatch, caplog, mode, quant_mode, label):
     config = _engine_config()
-    config.additional_config = {"swa_sink_prefill": {"enabled": True, "sink_tokens": 3, "swa_window": 33}}
+    config.additional_config = {
+        "swa_sink_prefill": {"enabled": True, "mode": "visibility", "sink_tokens": 3, "swa_window": 33}
+    }
     spec = SimpleNamespace(block_size=128, quant_mode=quant_mode)
     with caplog.at_level("INFO"):
         buffers = SwaSinkPrefillBuffers.for_attention(config, spec, torch.device("cpu"))
@@ -526,7 +533,7 @@ def test_e8_q1_prompt_does_not_prepare_an_unmasked_reader():
     assert plan.requests[1].reader_offsets is not None
 
 
-@pytest.mark.parametrize("swa_sink", [False, True])
+@pytest.mark.parametrize("swa_sink", [False, True, "turboquant"])
 @pytest.mark.parametrize("piecewise", [False, True])
 def test_q1_prompt_dispatch_and_next_graph_decode(swa_sink, piecewise):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/model_runner_v1.py"
@@ -562,7 +569,8 @@ def test_q1_prompt_dispatch_and_next_graph_decode(swa_sink, piecewise):
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     runner = namespace["Runner"]()
-    runner._swa_sink_prefill_enabled = swa_sink
+    runner._swa_sink_prefill_enabled = swa_sink is True
+    runner._turboquant_prefill_enabled = swa_sink == "turboquant"
     runner.input_batch = SimpleNamespace(
         num_computed_tokens_cpu=np.array([512, 700]),
         num_prompt_tokens=np.array([513, 600]),

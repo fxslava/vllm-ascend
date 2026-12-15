@@ -690,7 +690,7 @@ class NPUWorker(WorkerBase):
         )
         if swa_sink_reserve > available_memory:
             raise ValueError(
-                f"TurboQuant needs {swa_sink_reserve} bytes for BF16 sink/tail pages and checkpoints, "
+                f"TurboQuant needs {swa_sink_reserve} bytes for exact KV rings and checkpoints, "
                 f"but the available KV cache budget is {available_memory} bytes"
             )
         available_memory -= swa_sink_reserve

@@ -155,7 +155,10 @@ def _decode(
         records[..., split, :head_size] = torch.einsum("thk,khd->thd", weights, value[start:end])
         records[..., split, head_size] = maximum
         records[..., split, head_size + TURBOQUANT_PARTIAL_SUM_LANE] = weights.sum(dim=-1)
-    output.copy_(emulator.inverse_rotate(torch.einsum("thk,khd->thd", scores.softmax(dim=-1), value)))
+    # Match the native tail descriptor even when the last page is only partly written.
+    output.copy_(
+        emulator.inverse_rotate(torch.einsum("thk,khd->thd", scores[..., :length].softmax(dim=-1), value[:length]))
+    )
 
 
 def _e8_reader(query, key, value, offsets, output, key_witness, value_witness, score_witness, tiles, last_rows, scale):
@@ -205,6 +208,9 @@ def turboquant_digital_twin() -> Iterator[Counter[str]]:
             patch.dict(os.environ, {TURBOQUANT_NAMESPACE_ENV: lm4_ns, TURBOQUANT_STAGES_ENV: "scatter,decode"})
         )
         stack.enter_context(patch.object(turboquant_codec, "TURBOQUANT_QUANT_MODE", turboquant_quant_mode()))
+        # The CPU UT fixture installs a truthy MagicMock for unknown NPU calls.
+        stack.enter_context(patch.object(turboquant_v1, "_stream_is_capturing", return_value=False))
+        stack.enter_context(patch.object(turboquant_ops, "_stream_is_capturing", return_value=False))
         stack.enter_context(patch.object(turboquant_ops, "_TURBOQUANT_EXTENSION_LOADED", True))
         stack.enter_context(patch.object(turboquant_ops, "turboquant_aic_capacity", lambda device, namespace: 32))
         libraries = [torch.library.Library(ns, "FRAGMENT") for ns in (lm4_ns, e8_ns, fia_ns)]
@@ -259,12 +265,12 @@ def turboquant_digital_twin() -> Iterator[Counter[str]]:
             stack.enter_context(patch.object(module, "_is_op_registered", check_operator))
 
         def fia_v1(query, key, value, *, atten_mask, input_layout, scale, softmax_lse_flag=False, **kwargs):
-            assert input_layout == "BSND" and softmax_lse_flag
+            assert input_layout == "BSND"
             calls["fia_v1"] += 1
             return getattr(torch.ops, fia_ns).score(query, key, value, atten_mask, scale)
 
         def fia_v2(query, key, value, *, atten_mask, input_layout, softmax_scale, return_softmax_lse=False, **kwargs):
-            assert input_layout == "BSND" and return_softmax_lse
+            assert input_layout == "BSND"
             calls["fia_v2"] += 1
             return getattr(torch.ops, fia_ns).score(query, key, value, atten_mask, softmax_scale)
 
@@ -301,7 +307,12 @@ def make_digital_twin_backend(num_heads: int, num_kv_heads: int, head_size: int)
 
 
 def make_digital_twin_metadata_builder(
-    backend: AscendTurboQuantBackendImpl, device: torch.device, *, max_reqs: int, max_len: int
+    backend: AscendTurboQuantBackendImpl,
+    device: torch.device,
+    *,
+    max_reqs: int,
+    max_len: int,
+    precision_window: int = 0,
 ) -> AscendTurboQuantMetadataBuilder:
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=max_reqs, max_num_batched_tokens=max_reqs * max_len),
@@ -312,10 +323,15 @@ def make_digital_twin_metadata_builder(
         num_kv_heads=backend.num_kv_heads,
         head_size=backend.head_size,
         block_size=TURBOQUANT_KERNEL_BLOCK_SIZE,
+        precision_window=precision_window,
         uses_swa_sink=True,
         uses_e8=backend._uses_e8,
     )
-    with patch.object(AscendAttentionMetadataBuilder, "__init__", lambda *args: None):
+
+    def init_builder(self, *args):
+        self.max_num_blocks_per_req = -(-max_len // TURBOQUANT_KERNEL_BLOCK_SIZE)
+
+    with patch.object(AscendAttentionMetadataBuilder, "__init__", init_builder):
         return AscendTurboQuantMetadataBuilder(spec, ["attention"], config, device)
 
 

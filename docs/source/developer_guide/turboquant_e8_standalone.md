@@ -4,7 +4,11 @@ Standalone E8 uses two packet planes without BF16 sink or tail storage.
 Enable both `scatter` and `decode` stages for live serving and full decode graph
 capture. The supported geometry uses head size 256, integer GQA groups and
 power-of-two block sizes from 64 through 1,024. Full graph capture applies to
-single-token decode; prefill keeps its existing path.
+single-token decode. Fresh prefill consumes original BF16 Q/K/V. Chunked
+prefill and prefix hits restore cached K/V in the original basis and append
+the current projections before causal attention. Changing chunk size may
+change results as earlier chunks can already be compressed. Cache ingestion
+runs on the attention stream.
 
 Use the v1 model runner, BF16 model dtype and an unsharded attention context.
 Speculative decoding/MTP and KV transfer are unsupported. Startup checks that

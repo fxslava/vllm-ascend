@@ -6,11 +6,21 @@ BF16 must match the dense FP64 oracle at 0 ULP. Quantized caches use their
 decoded K/V oracle with BF16 attention tolerance (rtol=atol=0.02).
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch_npu
 
+from tests.attention.turboquant_digital_twin import (
+    make_digital_twin_backend,
+    make_digital_twin_cache,
+    make_digital_twin_metadata_builder,
+)
 from tests.ut.attention.test_swa_sink_prefill import _attention, _visible_positions
+from tests.ut.attention.test_turboquant_digital_twin import _recover_history
+from tests.ut.attention.test_turboquant_precision import _oracle
+from vllm_ascend.attention import turboquant_codec
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillBuffers, SwaSinkPrefillConfig, prefill_tiles
 from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
 from vllm_ascend.attention.turboquant_reference_cache import decode_e8_labels
@@ -65,3 +75,53 @@ def test_swa_sink_prefill_fia_accuracy(monkeypatch, mode, context, queries):
         output[rows].copy_(context_out)
     tolerance = 0.02 if mode in ("LM4", "E8") else 0
     torch.testing.assert_close(output.cpu(), expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
+@pytest.mark.parametrize("codec", [1, 2])
+def test_precision_window_fia_on_device(monkeypatch, codec):
+    """Use real FIA and device cache operations, with only the engine configuration stubbed."""
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", str(codec))
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    monkeypatch.setattr(turboquant_codec, "TURBOQUANT_QUANT_MODE", codec)
+    window, length, heads, kv_heads, width = 128, 135, 4, 1, 256
+    generator = torch.Generator().manual_seed(7)
+    query, key, value = (
+        torch.randn(length, h, width, generator=generator).bfloat16() for h in (heads, kv_heads, kv_heads)
+    )
+    device = torch.device("npu")
+    backend = make_digital_twin_backend(heads, kv_heads, width)
+    builder = make_digital_twin_metadata_builder(backend, device, max_reqs=1, max_len=length, precision_window=window)
+    cache = make_digital_twin_cache(backend, 3, 1, device)[:-2] + tuple(
+        torch.empty((1, window, kv_heads, width), device=device, dtype=query.dtype) for _ in range(2)
+    )
+    pages = torch.tensor([[2, 1]], dtype=torch.int32)
+    table = pages.to(device)
+    common = SimpleNamespace(
+        num_reqs=1,
+        turboquant_block_table_cpu=pages,
+        turboquant_bf16_slots_cpu=torch.tensor([0]),
+        turboquant_num_blocks=3,
+    )
+    output = torch.empty_like(query, device=device)
+    layer = SimpleNamespace()
+    start = 0
+    for end in (127, 134, 135):
+        count = end - start
+        common.num_actual_tokens = count
+        fields = builder._build_backend_metadata(
+            common,
+            block_table=table,
+            query_lens=torch.tensor([count]),
+            seq_lens=torch.tensor([end]),
+            num_decodes=int(count == 1),
+            num_prefills=int(count > 1),
+        )
+        meta = SimpleNamespace(num_actual_tokens=count, causal=True, **fields)
+        inputs = (plane[start:end].to(device) for plane in (query, key, value))
+        backend.forward(layer, *inputs, cache, meta, output=output[start:end])
+        start = end
+    cold = _recover_history(backend, cache, pages[0, :1], length - window, device)
+    expected = _oracle(query, key, value, tuple(plane.cpu() for plane in cold), window, (127, 134, 135))
+    torch.testing.assert_close(output.cpu().float(), expected, rtol=0.02, atol=0.02)

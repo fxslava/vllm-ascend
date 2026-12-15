@@ -11,6 +11,7 @@ from typing import Any, Final
 import torch
 
 from vllm_ascend import envs
+from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
 from vllm_ascend.attention.turboquant_layout import TURBOQUANT_E8_QUANT_MODE as TURBOQUANT_E8_QUANT_MODE
 
 TURBOQUANT_PI_SEED: Final[int] = 0x5F3759DF
@@ -108,11 +109,7 @@ TURBOQUANT_HYBRID_CONFIG_KEY: Final[str] = "turboquant_hybrid"
 
 
 def turboquant_hybrid_enabled(vllm_config: Any) -> bool:
-    """Opt into the BF16 sink/tail cache through ``--additional-config``.
-
-    This is an engine configuration rather than a process-wide environment
-    switch, so separate engines can use different cache representations.
-    """
+    """Whether the worker needs request-private exact KV storage."""
     additional_config = getattr(vllm_config, "additional_config", None)
     if additional_config is None:
         return False
@@ -121,7 +118,19 @@ def turboquant_hybrid_enabled(vllm_config: Any) -> bool:
     enabled = additional_config.get(TURBOQUANT_HYBRID_CONFIG_KEY, False)
     if not isinstance(enabled, bool):
         raise TypeError("additional_config.turboquant_hybrid must be a boolean")
-    return enabled
+    legacy = additional_config.get("turboquant_legacy_sink_tail", False)
+    if type(legacy) is not bool or (legacy and enabled):
+        raise ValueError("turboquant_legacy_sink_tail must be boolean and cannot accompany turboquant_hybrid")
+    return enabled or legacy or SwaSinkPrefillConfig.from_vllm_config(vllm_config).precision
+
+
+def turboquant_precision_window(vllm_config: Any) -> int:
+    """Resolve the live ring size, clipping the allocation to the context limit."""
+    if not turboquant_hybrid_enabled(vllm_config) or vllm_config.additional_config.get("turboquant_legacy_sink_tail"):
+        return 0
+    policy = SwaSinkPrefillConfig.from_vllm_config(vllm_config)
+    window = policy.swa_window if policy.enabled else SwaSinkPrefillConfig().swa_window
+    return min(window, getattr(vllm_config.model_config, "max_model_len", window))
 
 
 class TurboQuantKernelStage(str, Enum):

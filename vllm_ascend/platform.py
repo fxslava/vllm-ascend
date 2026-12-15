@@ -1309,6 +1309,7 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
         TURBOQUANT_E8_QUANT_MODE,
         TURBOQUANT_KERNEL_BLOCK_SIZE,
         turboquant_hybrid_enabled,
+        turboquant_precision_window,
         turboquant_mode_name,
         turboquant_quant_mode,
     )
@@ -1325,20 +1326,21 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
             raise ValueError("TURBOQUANT_QUANT_MODE selects a TurboQuant codebook; also export ENABLE_TURBOQUANT=1")
         return
 
+    window = turboquant_precision_window(vllm_config)
     if hybrid:
         if getattr(vllm_config, "use_v2_model_runner", False):
-            raise ValueError("TurboQuant BF16 sink/tail requires the v1 model runner; unset VLLM_USE_V2_MODEL_RUNNER")
+            raise ValueError("TurboQuant exact KV cache requires the v1 model runner; unset VLLM_USE_V2_MODEL_RUNNER")
         if getattr(vllm_config, "speculative_config", None) is not None:
-            raise ValueError("TurboQuant BF16 sink/tail does not support speculative decoding or MTP")
+            raise ValueError("TurboQuant exact KV cache does not support speculative decoding or MTP")
         configured_block_size = vllm_config.cache_config.block_size
         if configured_block_size is not None and configured_block_size != TURBOQUANT_KERNEL_BLOCK_SIZE:
-            raise ValueError(f"TurboQuant BF16 sink/tail requires block_size={TURBOQUANT_KERNEL_BLOCK_SIZE}")
+            raise ValueError(f"TurboQuant exact KV cache requires block_size={TURBOQUANT_KERNEL_BLOCK_SIZE}")
         parallel = vllm_config.parallel_config
         if (
             getattr(parallel, "decode_context_parallel_size", 1) != 1
             or getattr(parallel, "prefill_context_parallel_size", 1) != 1
         ):
-            raise ValueError("TurboQuant BF16 sink/tail requires an unsharded context")
+            raise ValueError("TurboQuant exact KV cache requires an unsharded context")
 
     uses_e8 = mode == TURBOQUANT_E8_QUANT_MODE
     if uses_e8 and getattr(vllm_config, "use_v2_model_runner", False):
@@ -1364,8 +1366,8 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
 
     model_config = vllm_config.model_config
     head_size = model_config.get_head_size()
-    if hybrid and model_config.dtype != torch.bfloat16:
-        raise ValueError("TurboQuant BF16 sink/tail requires a BF16 model; pass --dtype bfloat16")
+    if hybrid and model_config.dtype != torch.bfloat16 and not (window and model_config.dtype == torch.float16):
+        raise ValueError("TurboQuant exact KV cache requires a BF16 model; pass --dtype bfloat16")
     if uses_e8 and (head_size != E8_HEAD_SIZE or model_config.dtype != torch.bfloat16):
         raise ValueError(f"TurboQuant E8 requires D={E8_HEAD_SIZE} and a BF16 model")
     if uses_e8 and (
@@ -1402,7 +1404,15 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
         )
 
     logger.info("TurboQuant backend selected: %s; kv-cache-dtype=auto", turboquant_mode_name(mode))
-    if hybrid:
+    if window:
+        logger.info(
+            "TurboQuant sliding precision window active: full causal attention, latest %d tokens in %s, "
+            "older KV in %s, eager attention, prefix reuse disabled",
+            window,
+            model_config.dtype,
+            turboquant_mode_name(mode),
+        )
+    elif hybrid:
         logger.info(
             "TurboQuant BF16 sink-tail SWA backend active: 128-token sink + two 128-token tail blocks; "
             "%s compressed history; eager attention, v1 runner, speculative decoding/MTP disabled",
@@ -1483,6 +1493,10 @@ def _apply_turboquant_graph_mode(vllm_config: VllmConfig) -> None:
         downgraded = CUDAGraphMode.PIECEWISE
     else:
         downgraded = CUDAGraphMode.NONE
+    if turboquant_hybrid_enabled(vllm_config):
+        logger.warning("TurboQuant exact KV rings require eager attention. Using %s.", downgraded.name)
+        compilation_config.cudagraph_mode = downgraded
+        return
     logger.warning(
         "TurboQuant full graph capture requires the scatter and decode kernel stages and registered "
         "scatter, fused decode and decode tiling operators. Falling back from %s to %s.%s",

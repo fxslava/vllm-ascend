@@ -184,9 +184,10 @@ selected. This audit found no whole-cache repack in the ordinary serving path.
 
 ## Separate check for BF16 sink and tail
 
-The model being hybrid does **not** enable `additional_config.turboquant_hybrid`.
-`attention/turboquant_config.py:110` checks that explicit option. With it off,
-the sink/tail code below is unreachable. With it on, `platform.py:1326`
+The model being hybrid does **not** enable private exact KV storage.
+The sink/tail analysis below applies to `turboquant_legacy_sink_tail:true`.
+For `turboquant_hybrid:true` see the [sliding precision window](swa_sink_prefill.md).
+With either policy enabled, the platform
 rejects MTP/speculation, metadata reports no full attention graph support, and
 the backend requires eager attention. The MTP suffix in a model directory name
 alone does not enable speculative decoding. Ordinary TQ also rejects a

@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Codec-independent causal sink + sliding-window prefill metadata.
-
-Window length includes the current token. This changes prefill visibility,
-not the cache representation or single-token decode policy.
-"""
+"""Resolve experimental SWA policy and build masks for explicit restricted visibility."""
 
 from __future__ import annotations
 
@@ -14,7 +10,7 @@ from typing import Any
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.attention.turboquant_layout import TURBOQUANT_E8_QUANT_MODE
+from vllm_ascend.attention.turboquant_layout import TURBOQUANT_E8_QUANT_MODE, turboquant_enabled
 
 SWA_SINK_PREFILL_CONFIG_KEY = "swa_sink_prefill"
 SWA_SINK_PREFILL_TILE_ROWS = 128
@@ -28,11 +24,18 @@ SWA_SINK_MAX_POSITION = (1 << 31) - 1
 class SwaSinkPrefillConfig:
     enabled: bool = False
     sink_tokens: int = 128
-    swa_window: int = 256
+    swa_window: int = 128
+    mode: str = "auto"
+
+    @property
+    def precision(self) -> bool:
+        return self.enabled and (self.mode == "precision" or (self.mode == "auto" and turboquant_enabled()))
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
             raise TypeError("swa_sink_prefill.enabled must be a boolean")
+        if self.mode not in ("auto", "precision", "visibility"):
+            raise ValueError("swa_sink_prefill.mode must be auto, precision or visibility")
         for name, minimum in (("sink_tokens", 0), ("swa_window", 1)):
             value = getattr(self, name)
             if type(value) is not int or not minimum <= value <= SWA_SINK_MAX_POSITION:
@@ -48,14 +51,17 @@ class SwaSinkPrefillConfig:
         raw = additional.get(SWA_SINK_PREFILL_CONFIG_KEY, {})
         if not isinstance(raw, dict):
             raise TypeError("additional_config.swa_sink_prefill must be a dictionary")
-        unknown = raw.keys() - {"enabled", "sink_tokens", "swa_window"}
+        unknown = raw.keys() - {"enabled", "sink_tokens", "swa_window", "mode"}
         if unknown:
             raise ValueError(f"Unknown swa_sink_prefill parameters: {sorted(unknown)}")
         result = cls(**raw)
+        # Keep the original default for floating and explicitly masked prefill.
+        if "swa_window" not in raw and not result.precision:
+            result = cls(**raw, swa_window=256)
         if result.enabled:
-            if additional.get("turboquant_hybrid", False):
+            if additional.get("turboquant_hybrid", False) or additional.get("turboquant_legacy_sink_tail", False):
                 raise ValueError(
-                    "swa_sink_prefill cannot be combined with the legacy turboquant_hybrid sink/tail cache"
+                    "swa_sink_prefill cannot be combined with turboquant_hybrid or turboquant_legacy_sink_tail"
                 )
             parallel = config.parallel_config
             if any(
@@ -128,6 +134,8 @@ class SwaSinkPrefillBuffers:
     def for_attention(cls, vllm_config: Any, kv_cache_spec: Any, device: torch.device) -> SwaSinkPrefillBuffers | None:
         """Allocate and describe the workspace for a full-attention builder."""
         config = SwaSinkPrefillConfig.from_vllm_config(vllm_config)
+        if config.precision or getattr(kv_cache_spec, "precision_window", 0):
+            return None
         quant_mode = getattr(kv_cache_spec, "quant_mode", None)
         floating_backend = "FP16" if getattr(kv_cache_spec, "dtype", None) == torch.float16 else "BF16"
         backend = {0: "INT4", 1: "LM4", TURBOQUANT_E8_QUANT_MODE: "E8"}.get(quant_mode, floating_backend)

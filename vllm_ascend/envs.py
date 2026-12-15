@@ -145,7 +145,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     # settings are errors. Use --kv-cache-dtype auto and ENABLE_TURBOQUANT=1;
     # standalone live E8 requires registered packet scatter/decode operators
     # and TURBOQUANT_KERNEL_STAGES=scatter,decode. The optional
-    # additional_config.turboquant_hybrid enables BF16 sink/tail storage.
+    # additional_config.turboquant_hybrid enables full attention with a sliding precision window.
     "TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
     "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
     # Log each TurboQuant dispatch with tensor shape, stride, dtype, device and

@@ -45,6 +45,7 @@ from vllm_ascend.attention.turboquant_ops import (
     turboquant_decode_graph_supported,
     turboquant_e8_standalone_supported,
 )
+from vllm_ascend.attention.turboquant_precision import PrecisionPlanner, PrecisionRequest
 from vllm_ascend.attention.turboquant_prefill_workspace import TurboQuantPrefillWorkspace
 from vllm_ascend.attention.turboquant_telemetry import (
     DispatchImplementation,
@@ -78,6 +79,8 @@ class AscendTurboQuantMetadata(AscendMetadata):
     # Each 32-byte demotion row starts with query index, BF16 source page,
     # and compressed destination page. Remaining words are reserved.
     turboquant_hybrid_demotion_descriptors: torch.Tensor | None = None
+    precision_requests: tuple[PrecisionRequest, ...] | None = None
+    precision_positions: torch.Tensor | None = None
     turboquant_hybrid_chunks: tuple[TurboQuantHybridChunk, ...] | None = None
     turboquant_hybrid_e8_reader_buffers: E8ReaderBuffers | None = None
 
@@ -131,17 +134,23 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         if self._uses_swa_sink:
             if kv_cache_spec.block_size != TURBOQUANT_KERNEL_BLOCK_SIZE:
                 raise ValueError(f"TurboQuant hybrid attention requires block size {TURBOQUANT_KERNEL_BLOCK_SIZE}")
-            self._hybrid_metadata = TurboQuantHybridMetadataBuffers(
-                max_num_reqs=self._max_num_reqs,
-                max_num_tokens=(
-                    vllm_config.scheduler_config.max_num_batched_tokens
-                    + getattr(vllm_config.parallel_config, "tensor_parallel_size", 1)
-                    - 1
-                ),
-                max_model_len=vllm_config.model_config.max_model_len,
-                device=device,
-            )
-            return
+            if window := getattr(kv_cache_spec, "precision_window", 0):
+                self._precision = PrecisionPlanner(
+                    window, self._max_num_reqs, vllm_config.model_config.max_model_len, device
+                )
+                return
+            else:
+                self._hybrid_metadata = TurboQuantHybridMetadataBuffers(
+                    max_num_reqs=self._max_num_reqs,
+                    max_num_tokens=(
+                        vllm_config.scheduler_config.max_num_batched_tokens
+                        + getattr(vllm_config.parallel_config, "tensor_parallel_size", 1)
+                        - 1
+                    ),
+                    max_model_len=vllm_config.model_config.max_model_len,
+                    device=device,
+                )
+                return
         if self._uses_e8:
             self._block_size = kv_cache_spec.block_size
             self._e8_device = device
@@ -149,6 +158,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         max_model_len = getattr(vllm_config.model_config, "max_model_len", 0)
         if (
             max_model_len
+            and not self._uses_swa_sink
             and (not self._uses_e8 or self._standalone_e8)
             and not getattr(vllm_config.parallel_config, "enable_dbo", False)
         ):
@@ -273,6 +283,17 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 getattr(common_attn_metadata, "num_input_tokens", 0) or common_attn_metadata.num_actual_tokens
             )
             dummy = getattr(common_attn_metadata, "offload_dummy", False)
+            if hasattr(self, "_precision"):
+                fields = self._precision.build(
+                    common_attn_metadata,
+                    block_table,
+                    seq_lens,
+                    query_lens,
+                    self._num_kv_heads,
+                    self._uses_e8,
+                    False,
+                )
+                return fields
             use_e8_reader = (
                 self._e8_reader_enabled
                 and not dummy
@@ -401,7 +422,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             self._e8_reader_enabled and load_turboquant_extension() and _is_op_registered(E8_OPS_NAMESPACE, "reader")
         )
         is_prefilling = getattr(common, "is_prefilling", None)
-        masked_prefill = getattr(self, "_swa_sink_prefill_buffers", None) is not None
         return prepare_batch(
             host_blocks,
             seq_lens,
@@ -412,7 +432,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             num_kv_heads=self._num_kv_heads,
             device=self._e8_device,
             use_reader=use_reader,
-            is_prefilling=is_prefilling.tolist() if masked_prefill and is_prefilling is not None else None,
+            is_prefilling=is_prefilling.tolist() if is_prefilling is not None else None,
         )
 
     def _validate_slot_mapping(

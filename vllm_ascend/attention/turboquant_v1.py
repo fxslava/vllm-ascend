@@ -91,6 +91,7 @@ from vllm_ascend.attention.turboquant_config import (
     turboquant_decode_tiling_words,
     turboquant_decode_workspace_floats,
     turboquant_mode_name,
+    turboquant_precision_window,
     turboquant_quant_mode,
     turboquant_tiling_upper_bound_words,
 )
@@ -127,6 +128,7 @@ from vllm_ascend.attention.turboquant_ops import (
     load_turboquant_extension,
     turboquant_decode_graph_supported,
 )
+from vllm_ascend.attention.turboquant_precision import PrecisionRequest, chronological, commit_ring
 from vllm_ascend.attention.turboquant_telemetry import (
     TURBOQUANT_PROFILE_ENV,
     TURBOQUANT_PROFILE_NOTICE,
@@ -327,6 +329,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             sinks=sinks,
             **kwargs,
         )
+        if logits_soft_cap and turboquant_precision_window(self.vllm_config):
+            raise ValueError("Precision window does not support logits soft caps")
         self.requested_kv_cache_dtype: str = kv_cache_dtype
         self.model_dtype: torch.dtype = self.kv_cache_dtype
         self.kv_cache_dtype = torch.int8
@@ -481,6 +485,133 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         """Physical page views for the runner's cache copy and zeroing paths."""
         return self.adapter.block_major_cache_views(kv_cache)
 
+    def _forward_precision(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        cache: tuple[torch.Tensor, ...],
+        metadata: AscendTurboQuantMetadata,
+        output: torch.Tensor,
+        requests: tuple[PrecisionRequest, ...],
+    ) -> torch.Tensor:
+        if not requests:
+            return output.zero_()
+        if not metadata.causal or key is None or value is None or self.kv_sharing_target_layer_name is not None:
+            raise ValueError("Precision window requires causal attention with per-layer KV")
+        if len(cache) != (4 if self._uses_e8 else 5):
+            raise ValueError("Missing precision window cache planes")
+        compressed, rings = cache[:-2], cache[-2:]
+        if rings[0].shape != rings[1].shape or any(r.dtype != query.dtype for r in rings):
+            raise ValueError("Precision window requires matching original-precision KV rings")
+        emulator = self.emulator
+        assert emulator is not None
+        size = rings[0].shape[1]
+        for request in requests:
+            rows, start = request.rows, request.start
+            q = query[rows]
+            incoming = (key[rows], value[rows])
+            ring = (rings[0][request.slot], rings[1][request.slot])
+            count = request.destinations.numel()
+            if request.prefill:
+                # The exact suffix still belongs to the previous step. Consume
+                # it and the entire new chunk before changing cache ownership.
+                source = tuple(chronological(plane, start, new) for plane, new in zip(ring, incoming))
+                history = request.history_length
+                context = source
+                if history:
+                    if self._uses_e8:
+                        prefix = self._e8_prefix(compressed, request.e8_request, history, q.dtype)
+                    else:
+                        pages = -(-history // TURBOQUANT_KERNEL_BLOCK_SIZE)
+                        packed = self.adapter.gather(
+                            *compressed, request.tq_history_block_table[:, :pages], validate=False
+                        )
+                        prefix = tuple(
+                            self.adapter.dequantize_cache(data[:, :history], scales[:, :history], emulator, q.dtype)[0]
+                            for data, scales in (packed[:2], packed[2:])
+                        )
+                    context = tuple(torch.cat(pair) for pair in zip(prefix, source))
+                self._prefill_rows(q, *context, output[rows], metadata.precision_positions)
+            # A single query needs no chronological reorder. Read its outgoing
+            # row before overwriting the same address on the attention stream.
+            if count:
+                if not request.prefill:
+                    pivot = start % size
+                    source = tuple(plane[pivot : pivot + 1] for plane in ring)
+                outgoing = (source[0][:count], source[1][:count])
+                if self._uses_e8:
+                    self.adapter.write_e8_slots(
+                        *outgoing, *compressed, request.destinations, emulator, trusted_evictions=True
+                    )
+                else:
+                    self.adapter.reshape_scatter_decode(
+                        outgoing[0].contiguous(),
+                        outgoing[1].contiguous(),
+                        *compressed,
+                        request.destinations,
+                        emulator,
+                        validate_slots=False,
+                    )
+            for plane, new in zip(ring, incoming):
+                commit_ring(plane, start, new)
+
+            if request.prefill:
+                continue
+            source = tuple(plane[: min(start + 1, size)] for plane in ring)
+            if not count:
+                self._prefill_rows(q, *source, output[rows], metadata.precision_positions)
+            else:
+                history = self._hybrid_history_attention(q, compressed, request, metadata, emulator)
+                recent = self._hybrid_fia_with_lse(q, *source)
+                output[rows].copy_(self._merge_precision(history, recent))
+        notify_kv_cache_written()
+        output[metadata.num_actual_tokens :].zero_()
+        return output
+
+    @staticmethod
+    def _merge_precision(history, recent):
+        # sigmoid(log Z_h - log Z_r) = Z_h / (Z_h + Z_r)
+        weight = torch.sigmoid(history[1].float() - recent[1].float()).unsqueeze(-1)
+        return torch.lerp(recent[0].float(), history[0].float(), weight)
+
+    def _prefill_rows(self, query, key, value, output, positions=None, causal=True):
+        """One softmax over the old prefix and original projections, with bounded mask storage."""
+        prefix = len(key) - len(query)
+        if positions is None and causal and len(query) > 1:
+            positions = torch.arange(len(key), dtype=torch.int32, device=query.device)
+        key, value = key.contiguous(), value.contiguous()
+        for begin in range(0, len(query), TURBOQUANT_KERNEL_BLOCK_SIZE):
+            end = min(begin + TURBOQUANT_KERNEL_BLOCK_SIZE, len(query))
+            right = prefix + end if causal else len(key)
+            mask = None
+            if causal and end - begin > 1:
+                mask = (positions[:right] > positions[prefix + begin : right, None])[None, None]
+            output[begin:end].copy_(
+                self._run_dense_attention(
+                    query=query[begin:end].unsqueeze(0).contiguous(),
+                    key=key[:right].unsqueeze(0),
+                    value=value[:right].unsqueeze(0),
+                    input_layout="BSND",
+                    actual_seq_lengths=[end - begin],
+                    actual_seq_lengths_kv=[right],
+                    atten_mask=mask,
+                    sparse_mode=0,
+                ).squeeze(0)
+            )
+
+    def _e8_prefix(self, cache, request, length, dtype, workspace=None):
+        # Both cached planes are in the rotated basis. Restore only live
+        # prefix rows, including a possible partial final packet.
+        tiles = -(-length // E8_PACKET_ROWS)
+        prefix = turboquant_e8.E8RequestPlan(0, 1, length, request.packet_ids[:tiles], None)
+        return tuple(
+            self.emulator.inverse_rotate(
+                self.adapter.read_e8_packets(plane, prefix, workspace=workspace, plane=i)[:length]
+            ).to(dtype)
+            for i, plane in enumerate(cache)
+        )
+
     def _forward_hybrid(
         self,
         query: torch.Tensor,
@@ -557,10 +688,11 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, mask: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         rows = query.shape[0]
+        dtype = torch.float16 if query.dtype == torch.float16 else torch.bfloat16
         context, lse = self._run_dense_attention(
-            query=query.to(torch.bfloat16).unsqueeze(0).contiguous(),
-            key=key.to(torch.bfloat16).unsqueeze(0).contiguous(),
-            value=value.to(torch.bfloat16).unsqueeze(0).contiguous(),
+            query=query.to(dtype).unsqueeze(0).contiguous(),
+            key=key.to(dtype).unsqueeze(0).contiguous(),
+            value=value.to(dtype).unsqueeze(0).contiguous(),
             input_layout="BSND",
             actual_seq_lengths=[rows],
             actual_seq_lengths_kv=[key.shape[0]],
@@ -574,7 +706,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         self,
         query: torch.Tensor,
         compressed: tuple[torch.Tensor, ...],
-        chunk: TurboQuantHybridChunk,
+        chunk: TurboQuantHybridChunk | PrecisionRequest,
         attn_metadata: AscendTurboQuantMetadata,
         emulator: TurboQuantEmulator,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -582,12 +714,17 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         if history_length == 0:
             return empty_attention(query)
 
+        def attend(rotated, key, value):
+            if isinstance(chunk, PrecisionRequest):
+                rotated = rotated.to(query.dtype)
+            return self._hybrid_fia_with_lse(rotated, key[:history_length], value[:history_length])
+
         if self._uses_e8:
             request = chunk.e8_request
             if request is None:
                 raise RuntimeError("TurboQuant hybrid E8 history has no packet metadata")
             rotated = emulator.rotate(query) * emulator.inv_sqrt_len
-            buffers = attn_metadata.turboquant_hybrid_e8_reader_buffers
+            buffers = getattr(attn_metadata, "turboquant_hybrid_e8_reader_buffers", None)
             if request.reader_offsets is not None and buffers is not None:
                 context = torch.empty_like(query)
                 lse = torch.empty_like(query[..., 0], dtype=torch.float32)
@@ -597,10 +734,11 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                     )
             else:
                 key, value = (self.adapter.read_e8_packets(plane, request) for plane in compressed)
-                context, lse = self._hybrid_fia_with_lse(rotated, key, value)
+                context, lse = attend(rotated, key, value)
             return emulator.inverse_rotate(context), lse
 
-        block_table = chunk.tq_history_block_table[:, : history_length // TURBOQUANT_KERNEL_BLOCK_SIZE]
+        pages = -(-history_length // TURBOQUANT_KERNEL_BLOCK_SIZE)
+        block_table = chunk.tq_history_block_table[:, :pages]
         fused = self.adapter.fused_decode_with_lse(
             query, *compressed, block_table, history_length, emulator, self.num_kv_heads, self.scale
         )
@@ -610,7 +748,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         rotated = self.adapter.rotate(query, emulator) * emulator.inv_sqrt_len
         dense_key = self.adapter.unpack_and_dequantize(key[0], key_scales[0], emulator)
         dense_value = self.adapter.unpack_and_dequantize(value[0], value_scales[0], emulator)
-        context, lse = self._hybrid_fia_with_lse(rotated, dense_key, dense_value)
+        context, lse = attend(rotated, dense_key, dense_value)
         return self.adapter.inverse_rotate(context, emulator), lse
 
     def _forward_e8(
@@ -640,7 +778,14 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         emulator = self.emulator
         assert emulator is not None
         workspace = getattr(attn_metadata, "turboquant_prefill_workspace", None)
-        if key is not None and self.kv_sharing_target_layer_name is None:
+        ingest = key is not None and self.kv_sharing_target_layer_name is None
+        state = getattr(attn_metadata, "attn_state", None)
+        direct = ingest and state != AscendAttentionState.DecodeOnly
+        swa_plan = getattr(attn_metadata, "swa_sink_prefill", None)
+        if direct:
+            self._e8_projected_prefill(query, key, value, kv_cache, attn_metadata, output, plan, swa_plan, workspace)
+            output[live_queries:].zero_()
+        if ingest:
             num_tokens = attn_metadata.num_actual_tokens
             self.adapter.write_e8_slots(
                 key[:num_tokens],
@@ -651,8 +796,9 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 workspace=workspace,
             )
             notify_kv_cache_written()
+        if direct:
+            return output
         rotated_query = emulator.rotate(query[:live_queries]) * emulator.inv_sqrt_len
-        swa_plan = getattr(attn_metadata, "swa_sink_prefill", None)
         for index, request in enumerate(plan.requests):
             rows = slice(request.query_start, request.query_end)
             request_query = rotated_query[rows]
@@ -679,6 +825,24 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         if swa_plan is not None:
             swa_plan.log_execution(block_size=plan.block_size)
         return output
+
+    def _e8_projected_prefill(self, query, key, value, cache, metadata, output, plan, swa_plan, workspace):
+        if swa_plan is None and getattr(metadata, "attn_state", None) == AscendAttentionState.PrefillNoCache:
+            self._forward_prefill_no_cache(query, key, value, metadata, output)
+            return
+        for index, request in enumerate(plan.requests):
+            rows = slice(request.query_start, request.query_end)
+            length = request.context_length - (rows.stop - rows.start)
+            context = key[rows], value[rows]
+            if length:
+                prefix = self._e8_prefix(cache, request, length, query.dtype, workspace)
+                context = tuple(torch.cat(pair) for pair in zip(prefix, context))
+            if swa_plan is not None and swa_plan.requests[index].apply_window:
+                self._run_swa_sink_dense_prefill(query, *context, output, swa_plan, swa_plan.requests[index])
+            else:
+                self._prefill_rows(query[rows], *context, output[rows], causal=metadata.causal)
+        if swa_plan is not None:
+            swa_plan.log_execution(block_size=plan.block_size)
 
     def _run_swa_sink_dense_prefill(
         self,
@@ -942,7 +1106,13 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         return TurboQuantIngestionPhase.DECODE
 
     def _gather_dense_kv(
-        self, attn_metadata: AscendMetadata, batch_size: int, dtype: torch.dtype
+        self,
+        attn_metadata: AscendMetadata,
+        batch_size: int,
+        dtype: torch.dtype,
+        *,
+        row: int = 0,
+        prefix: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.scale_cache is None:
             raise RuntimeError(
@@ -954,10 +1124,10 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         # The builder publishes CPU lengths. Slice columns without looking at
         # device data and retain physical IDs and the allocator's scale layout.
         block_size = self.key_cache.shape[1]
-        contexts = attn_metadata.seq_lens_list[:batch_size]
+        contexts = [prefix] if prefix is not None else attn_metadata.seq_lens_list[:batch_size]
         live_context = max(contexts)
         live_pages = (live_context + block_size - 1) // block_size
-        block_tables = attn_metadata.block_tables[:batch_size, :live_pages]
+        block_tables = attn_metadata.block_tables[row : row + batch_size, :live_pages]
         if block_tables.shape != (batch_size, live_pages):
             raise ValueError("TurboQuant block table does not cover the cached context")
         trusted = (
@@ -1294,6 +1464,33 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
     ) -> torch.Tensor:
+        if (
+            attn_metadata.attn_state not in (AscendAttentionState.DecodeOnly, AscendAttentionState.PrefillNoCache)
+            and key is not None
+            and value is not None
+            and self.kv_sharing_target_layer_name is None
+        ):
+            plan = getattr(attn_metadata, "swa_sink_prefill", None)
+            start = 0
+            for index, end in enumerate(attn_metadata.actual_seq_lengths_q):
+                end = min(end, attn_metadata.num_actual_tokens)
+                if start == end:
+                    continue
+                rows = slice(start, end)
+                length = attn_metadata.seq_lens_list[index] - (end - start)
+                context = key[rows], value[rows]
+                if length:
+                    prefix = self._gather_dense_kv(attn_metadata, 1, query.dtype, row=index, prefix=length)
+                    context = tuple(torch.cat((old[0], new)) for old, new in zip(prefix, context))
+                if plan is not None:
+                    self._run_swa_sink_dense_prefill(query, *context, output, plan, plan.requests[index])
+                else:
+                    self._prefill_rows(query[rows], *context, output[rows], causal=attn_metadata.causal)
+                start = end
+            if plan is not None:
+                plan.log_execution(block_size=self.key_cache.shape[1])
+            output[start:].zero_()
+            return output
         if getattr(attn_metadata, "swa_sink_prefill", None) is not None:
             return self._forward_turboquant_swa_sink_prefill(query, key, value, attn_metadata, output)
         if attn_metadata.attn_state == AscendAttentionState.PrefillNoCache:
@@ -1315,13 +1512,16 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         chunks = getattr(attn_metadata, "turboquant_hybrid_chunks", None)
-        if chunks is not None:
+        requests = getattr(attn_metadata, "precision_requests", None)
+        if chunks is not None or requests is not None:
             assert output is not None
             if output_scale is not None or output_block_scale is not None:
                 raise NotImplementedError("TurboQuant hybrid does not support fused output quantization")
             if _stream_is_capturing():
                 raise RuntimeError("TurboQuant hybrid launch planning requires eager attention")
             self._bind_codec_constants(layer, query.device)
+            if requests is not None:
+                return self._forward_precision(query, key, value, kv_cache, attn_metadata, output, requests)
             return self._forward_hybrid(query, key, value, kv_cache, attn_metadata, output, chunks)
         if self._uses_e8:
             assert output is not None

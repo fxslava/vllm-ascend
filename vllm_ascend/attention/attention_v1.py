@@ -614,7 +614,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
         self.sinks = sinks
         swa_sink = SwaSinkPrefillConfig.from_vllm_config(self.vllm_config)
-        if swa_sink.enabled:
+        if swa_sink.enabled and not swa_sink.precision:
             if attn_type != AttentionType.DECODER:
                 raise ValueError("swa_sink_prefill requires causal decoder attention")
             if alibi_slopes is not None or sliding_window is not None or sinks is not None or logits_soft_cap:

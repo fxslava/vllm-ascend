@@ -371,12 +371,18 @@ class TurboQuantOpsAdapter:
         aic_capacity: int | None = None,
         *,
         workspace: TurboQuantPrefillWorkspace | None = None,
+        trusted_evictions: bool = False,
     ) -> None:
-        """Encode on device and scatter complete labels/scales into packet rows."""
-        if not self.standalone_e8:
+        """Scatter packet rows. Only the precision planner guarantees unique, live evictions."""
+        if not self.standalone_e8 and not trusted_evictions:
             turboquant_reference_cache.write_e8_slots(key, value, key_cache, value_cache, slot_mapping, emulator)
             return
         self.prepare_e8_encoder(key.device)
+        if not self.standalone_e8:
+            turboquant_reference_cache.write_e8_device_slots(
+                key, value, key_cache, value_cache, slot_mapping, emulator, self._e8_encoder_codebook
+            )
+            return
         if aic_capacity is None:
             if self._aic_capacity is None:
                 self._aic_capacity = turboquant_aic_capacity(key.device, self.config.ops_namespace)

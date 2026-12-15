@@ -26,7 +26,7 @@ def swa_sink_bf16_plane_views(buffer: torch.Tensor, num_pages: int, num_kv_heads
 
 
 class TurboQuantSwaSinkSlots:
-    """Own three exact pages per request independently of worker batch order."""
+    """Own exact KV slots independently of batch order. Only legacy sinks use checkpoints."""
 
     def __init__(self, max_requests: int) -> None:
         self._free_slots = list(reversed(range(max_requests)))
@@ -46,7 +46,7 @@ class TurboQuantSwaSinkSlots:
         slot = self._request_slots.get(request_id)
         if slot is None:
             if not self._free_slots:
-                raise RuntimeError("TurboQuant BF16 request slot capacity exhausted")
+                raise RuntimeError("TurboQuant exact KV request slot capacity exhausted")
             slot = self._free_slots.pop()
             self._request_slots[request_id] = slot
         return slot

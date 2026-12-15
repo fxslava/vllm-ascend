@@ -463,6 +463,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
     quant_mode: int = 0
     uses_swa_sink: bool = False
     swa_sink_checkpoint_pages: int = 0
+    precision_window: int = 0
 
     @property
     def uses_e8(self) -> bool:
@@ -479,10 +480,19 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
             raise ValueError(f"TurboQuant requires num_planes={TURBOQUANT_PLANES}, got {self.num_planes!r}")
         if self.scale_dtype is not TURBOQUANT_SCALE_DTYPE:
             raise ValueError(f"TurboQuant requires scale_dtype={TURBOQUANT_SCALE_DTYPE}, got {self.scale_dtype!r}")
-        if self.uses_swa_sink and (
-            self.block_size != SWA_SINK_BLOCK_SIZE or self.dtype != torch.bfloat16 or self.head_size_v != self.head_size
+        if self.precision_window and (
+            self.precision_window < 0 or not self.uses_swa_sink or self.swa_sink_checkpoint_pages
         ):
-            raise ValueError("TurboQuant sink/tail caching requires 128-token blocks and matching BF16 K/V sizes")
+            raise ValueError("Precision windows require private exact slots without sink checkpoints")
+        allowed_dtypes = (
+            (torch.bfloat16, torch.float16) if self.precision_window and not self.uses_e8 else (torch.bfloat16,)
+        )
+        if self.uses_swa_sink and (
+            self.block_size != SWA_SINK_BLOCK_SIZE
+            or self.dtype not in allowed_dtypes
+            or self.head_size_v != self.head_size
+        ):
+            raise ValueError("TurboQuant exact caching requires 128-token blocks and compatible floating K/V sizes")
         if self.swa_sink_checkpoint_pages < 0 or (self.swa_sink_checkpoint_pages and not self.uses_swa_sink):
             raise ValueError("TurboQuant sink checkpoints require a sink/tail cache")
         if self.uses_e8:
@@ -521,6 +531,15 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
         """Worker KV budget reserved before sizing the scheduler's compressed pages."""
         if not self.uses_swa_sink:
             return 0
+        if self.precision_window:
+            return (
+                2
+                * max_num_reqs
+                * self.precision_window
+                * self.num_kv_heads
+                * self.head_size
+                * get_dtype_size(self.dtype)
+            )
         num_pages = SWA_SINK_BF16_BLOCKS * max_num_reqs + self.swa_sink_checkpoint_pages
         return 2 * num_pages * self.block_size * self.num_kv_heads * self.head_size * get_dtype_size(torch.bfloat16)
 
@@ -550,6 +569,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
                 spec.quant_mode,
                 spec.uses_swa_sink,
                 spec.swa_sink_checkpoint_pages,
+                spec.precision_window,
             )
             == (
                 first.pack_factor,
@@ -558,6 +578,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
                 first.quant_mode,
                 first.uses_swa_sink,
                 first.swa_sink_checkpoint_pages,
+                first.precision_window,
             )
             for spec in specs
         ), "All TurboQuant layers in the same KV cache group must use the same packing."
@@ -570,6 +591,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
             quant_mode=first.quant_mode,
             uses_swa_sink=first.uses_swa_sink,
             swa_sink_checkpoint_pages=first.swa_sink_checkpoint_pages,
+            precision_window=first.precision_window,
         )
 
 
@@ -580,6 +602,7 @@ def turboquant_cache_spec(
     quant_mode: int = 0,
     uses_swa_sink: bool = False,
     swa_sink_checkpoint_pages: int = 0,
+    precision_window: int = 0,
 ) -> AscendTurboQuantAttentionSpec:
     """Re-describe a dense full-attention layer for the configured TurboQuant cache.
 
@@ -592,6 +615,7 @@ def turboquant_cache_spec(
     spec_fields = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
     spec_fields["quant_mode"] = quant_mode
     spec_fields["pack_factor"] = E8_PACK_FACTOR if quant_mode == TURBOQUANT_E8_QUANT_MODE else TURBOQUANT_PACK_FACTOR
+    spec_fields["precision_window"] = precision_window
     spec_fields["uses_swa_sink"] = uses_swa_sink
     spec_fields["swa_sink_checkpoint_pages"] = swa_sink_checkpoint_pages
     converted = AscendTurboQuantAttentionSpec(**spec_fields)

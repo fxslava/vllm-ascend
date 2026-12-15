@@ -1,53 +1,128 @@
-# Independent SWA + sink prefill (v0.30.0)
+# Full attention with a sliding precision window
 
-`swa_sink_prefill` selects prefill visibility independently of the KV cache
-codec. It defaults to off and does not change single-token decode visibility,
-cache allocation, packet/scaling formats, or cache ingestion. The v0.34.0 port
-is deferred.
+With TurboQuant enabled, the experimental `swa_sink_prefill` option now keeps
+**all causal keys visible** during prefill, chunked prefill and generation.
+The most recent 128 positions, including the current position, retain the
+model's KV dtype. Earlier positions use the selected TurboQuant codec.
+The feature remains opt-in. Omitting both SWA and hybrid options leaves the
+ordinary TurboQuant backend unchanged.
+
+## Enable and configure
 
 ```bash
---additional-config '{"swa_sink_prefill":{"enabled":true,"sink_tokens":128,"swa_window":256}}'
+ENABLE_TURBOQUANT=1 TURBOQUANT_QUANT_MODE=LM4 \
+vllm serve MODEL --dtype bfloat16 --kv-cache-dtype auto --block-size 128 \
+  --additional-config '{"swa_sink_prefill":{"enabled":true,"swa_window":128}}'
 ```
 
-| Mode | TurboQuant selection | Prefill selection |
+| Field in `swa_sink_prefill` | Default | Effect |
 | --- | --- | --- |
-| Off | Existing BF16, E8, or LM4 configuration | Omit `swa_sink_prefill`, or set `enabled:false` |
-| SWA + sink only | Leave `ENABLE_TURBOQUANT` unset/disabled and the quantizer selectors unset | `enabled:true` |
-| SWA + sink + E8 | Keep the existing standalone E8 flags: `ENABLE_TURBOQUANT=1`, `TURBOQUANT_QUANT_MODE=E8`, `TURBOQUANT_KERNEL_STAGES=scatter,decode` | `enabled:true` |
-| SWA + sink + LM4 | `ENABLE_TURBOQUANT=1`, `TURBOQUANT_QUANT_MODE=LM4`, with the existing LM4 stage selection | `enabled:true` |
+| `enabled` | `false` | Boolean, enables this policy |
+| `mode` | `"auto"` | Selects `precision` with TurboQuant and `visibility` with floating-only KV |
+| `swa_window` | 128 for precision, 256 for visibility | Positive integer through INT32_MAX, includes the query token |
+| `sink_tokens` | 128 | Integer from zero through INT32_MAX, used only in visibility mode |
 
-E8 retains its existing Ascend950 extension, BF16/D=256 and packet-alignment
-requirements. `TURBOQUANT_QUANT_MODE=0` means uniform INT4, not unquantized KV.
-Do not set a quantizer selector to `none` to request BF16; disable TurboQuant
-instead. No environment variable is introduced by this option.
+Use `"mode":"precision"` to require TurboQuant explicitly. The shorthand
+`--additional-config '{"turboquant_hybrid":true}'` selects the default
+128-token precision window. Use one selector at a time. Existing TurboQuant
+commands with explicit `swa_window` keep their chosen length. The old
+`sink_tokens` argument is accepted for migration and reserves no exact prefix.
+For the earlier page-based policy see [legacy sink and tail](turboquant_hybrid.md).
 
-## Parameters and supported combinations
+## Causal boundaries and storage
 
-The engine-local dictionary accepts exactly these fields:
+For persistent cache ownership after a query at zero-based position `p`, let `L = p + 1` and
+`H = max(0, L - N)`. Compressed positions are `[0, H)` and original-precision
+positions are `[H, L)`. At N = 128 the first transition is as follows.
 
-| Field | Default | Valid values |
+| L | Quantized positions | Original precision positions |
 | --- | --- | --- |
-| `enabled` | `false` | Boolean |
-| `sink_tokens` | `128` | Integer from 0 to INT32_MAX |
-| `swa_window` | `256` | Integer from 1 to INT32_MAX; includes the current token |
+| 127 | None | 0â€“126 |
+| 128 | None | 0â€“127 |
+| 129 | 0 | 1â€“128 |
+| 130 | 0â€“1 | 2â€“129 |
 
-Types, ranges and unknown keys are checked even when disabled. Zero sink
-tokens selects ordinary causal SWA. Sink/window lengths may exceed a short
-request; they are naturally clipped by causality.
+Each live request owns a circular buffer indexed by position modulo N.
+At a step from length A to B, only positions in
+`[max(0, A-N), max(0, B-N))` are encoded. The scheduler's block table maps
+these absolute positions to packed slots. The writer consumes outgoing KV
+before ring reuse on the same stream. A long chunk can supply rows directly
+from its input. Only its surviving suffix needs a ring write.
 
-The initial implementation supports causal GQA/MHA prefill using the v1 model
-runner and an unsharded context, including prefix-cache hits and chunked/mixed
-prefill. It rejects speculative decoding/MTP, ALiBi, model-provided sliding
-windows, learnable softmax sinks and logits soft caps. The legacy
-`turboquant_hybrid:true` cache policy is rejected together with this option:
-that policy retains exact BF16 sink/tail pages and still attends to compressed
-history. Its name does not describe the visibility mask implemented here.
+LM4 and E8 prefill use the original Q/K/V throughout the current operation.
+For a chunk starting at A, ordinary attention reconstructs only positions
+before A. With a precision window it reconstructs only the already compressed
+prefix before max(0, A-N), retaining the original ring suffix and new rows.
+E8 cached K/V return to the original basis before concatenation. A single
+causal softmax covers these disjoint ranges. Cache ingestion runs on the
+same stream and supplies future steps. **Chunk size can change numerical
+results** because a later chunk can see compressed versions of rows that a
+single fresh prefill would see in original precision.
 
-Prompt continuations, including one-token remainders after a cache hit, use
-SWA + sink visibility. Generation decodes retain full causal history, including
-in a mixed batch.
+During decode, eviction precedes attention. For each head
+the two attention results are combined in the original value basis using
+FP32 log-sum-exp statistics. The compressed weight is
+`sigmoid(log Z_history - log Z_recent)`, equivalent to normalizing all scores
+together. Rows without history use a single causal attention result.
 
-## ACLGraph on the v1 runner
+The worker reserves `2 * max_num_seqs * min(N, max_model_len) * local_kv_heads * head_size * sizeof(dtype)`
+bytes per layer for the exact rings. The scheduler still reserves packed page
+capacity for the full context. Recent rows have no live packed copy. The
+implementation shares eviction metadata across layers, uses the resident
+block table, and tiles prefill masks in groups of up to 128 queries. Dense
+fallbacks reconstruct the live history once per request and layer. This
+can require substantial temporary memory. Full attention retains quadratic
+prefill compute.
+
+## Compatibility and diagnostics
+
+Use causal decoder full-attention layers with the v1 runner, unsharded
+contexts, and 128-token cache blocks. Model-native sliding-window layers
+are outside this policy. Speculative decoding, MTP, KV transfer, ALiBi,
+learnable sinks and soft caps are unsupported. E8 requires BF16 and head
+size 256. FP16 uses the portable INT4/LM4 path with native stages disabled.
+Native stages retain their existing dtype and geometry requirements.
+E8 uses packet scatter when available and device codebook search with
+row writes otherwise. Both regions run eagerly, with optional PIECEWISE
+compilation around attention. Full graph capture is unsupported.
+
+Prefix reuse misses deliberately for these layers. A compressed prefix alone
+cannot reconstruct its original-precision suffix. Preempted requests recompute
+on readmission and slot ownership survives batch reordering.
+
+Look for `TurboQuant sliding precision window active` at startup for the
+effective size, dtype and codec. `TurboQuant sliding precision window dispatched`
+reports live batch planning, including the first batch with compressed
+history. Dummy steps produce no activation message.
+
+## Verification
+
+```bash
+python tests/ut/attention/run_turboquant_device_free.py -q
+pytest -sv tests/ut/attention/test_swa_sink_prefill_npu.py -k precision
+```
+
+The host suite compares every causal prefix to a dense single-softmax oracle
+using the decoded history and original suffix. It also checks noncontiguous
+pages, ring reuse, FP16, E8 packets, LM4 scales and scheduler ownership.
+Host results alone cannot establish
+device accuracy or throughput.
+
+## Explicit restricted visibility
+
+The remaining sections describe the optional prompt mask. Select it with
+TurboQuant using the following argument.
+
+```bash
+--additional-config '{"swa_sink_prefill":{"enabled":true,"mode":"visibility","sink_tokens":128,"swa_window":256}}'
+```
+
+This preserves the original SWA plus sink prefill mask, including one-token
+prompt continuations. Generation retains full visibility. Without TurboQuant,
+`auto` retains this floating-only behavior. Do not combine this option with
+either private ring selector.
+
+### ACLGraph on the v1 runner
 
 Use `PIECEWISE` with `VLLM_COMPILE` for prefill model graphs, or
 `FULL_AND_PIECEWISE` to also use FULL graphs for supported uniform
@@ -77,7 +152,7 @@ when its padded size matches a decode bucket. PIECEWISE keys omit request
 count. Native FULL decode uses separate uniform keys. Explicit eager
 execution and unsupported graph sizes still use the same prefill visibility.
 
-## Activation logs
+### Activation logs
 
 Look for `SWA+sink prefill builder` at startup. This line reports the resolved
 setting, KV backend, cache-spec block size, and mask and position workspace
@@ -91,7 +166,7 @@ below `sink_tokens + swa_window`, the mask is causal-equivalent. The first
 batch that excludes older keys gets its own line. Startup profiling and decode
 rows do not count toward either message.
 
-## Boundaries and storage
+### Boundaries and storage
 
 For absolute request position `pos`, visible keys are the union of:
 
@@ -112,18 +187,17 @@ operations ordered on the attention stream. Mask storage costs approximately
 `3 * 128 * round_up(max_model_len, 32)` bytes per metadata builder.
 
 BF16 cache hits use the existing paged FIA view without reconstructing the
-cache. LM4 cache hits retain the existing gather/dequantization path; fresh
-LM4 prefill retains the original floating K/V inputs. E8 retains its packet
-dequantization, scales, query basis and inverse output rotation. Masked E8
-prefill uses dense FIA because the single-query E8 reader has no per-row mask
-operand. LM4 reads only pages covering the live contexts. For single-request
+cache. LM4 and E8 reconstruct previously cached rows and consume fresh
+projections directly. With only prepacked E8 packets available, masked
+attention uses the rotated query and inverse-rotates the output.
+For single-requestFor single-request
 NZ reconstruction, a builder-owned workspace reuses packed pages, scales and
 dense BF16 staging up to 4096 context tokens. E8 reuses packet and search staging,
 with the same dense context cap. Both paths still use temporary codec and FIA
 tensors, and longer contexts use temporary dense staging. The mask remains
 dense, so this path makes no sparse-compute speedup claim.
 
-## Validation
+### Visibility tests
 
 ```bash
 python tests/ut/attention/run_turboquant_device_free.py -q -k swa_sink_prefill
@@ -141,24 +215,3 @@ The separate hardware gate checks actual NPU mask arithmetic and FIA outputs:
 quantized attention. Run it on the target hardware before review/merging.
 Kernel sources, tiling and synchronization are unchanged by this option.
 When running compiler/simulator checks, serialize bisheng and CAModel jobs.
-
-### Local verification on 2026-12-04
-
-| Check | Result |
-| --- | --- |
-| Full device-free suite in the v0.30.0-a5 image | 1002 passed, 4 skipped |
-| Affected suite after preserving the mixed-batch E8 decode reader | 257 passed |
-| All four visibility modes against the host oracle | Passed; 0 BF16 ULP on decoded-cache references |
-| CANN 9.2.1 strict host/device syntax gates | 12 passed |
-| Additional host build/source-policy tests | 14 passed, 16 SDK-path-dependent tests skipped |
-| Ruff, formatting and Markdown checks | Passed |
-| Physical NPU / CAModel accuracy | Not executed; hardware acceptance remains pending |
-
-The system-default CANN 9.2.0-beta.2 SDK fails existing strict syntax checks;
-the checks above use `/home/dmin/Ascend-9.2.1/cann-9.2.1` instead. No C++ kernel
-source differs from the starting commit after normalizing checkout line endings.
-Raw AKA analysis still reports pre-existing fatal findings (33 in batch ingress,
-173 in scatter, 2978 in native decode, 39 in E8 decode). Native decode also has
-macro-related parse gaps. These are not a zero-fatal analyzer sign-off and do
-not verify the new Python/FIA mask path. No diagnostic suppression or kernel
-tiling/pipeline optimization was introduced.

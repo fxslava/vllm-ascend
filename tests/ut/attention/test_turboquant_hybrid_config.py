@@ -92,7 +92,7 @@ def test_mode_selection_cannot_silently_leave_backend_disabled(monkeypatch, mode
 
 @pytest.mark.usefixtures("clean_mode_env")
 @pytest.mark.parametrize("mode,hybrid", [("LM4", False), ("LM4", True), ("E8", True)])
-def test_startup_logs_codebook_and_sink_tail_activation(monkeypatch, caplog, mode, hybrid):
+def test_startup_logs_codebook_and_precision_activation(monkeypatch, caplog, mode, hybrid):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", mode)
     config = _engine_config()
@@ -101,7 +101,7 @@ def test_startup_logs_codebook_and_sink_tail_activation(monkeypatch, caplog, mod
     with caplog.at_level(logging.INFO):
         _platform_function("_validate_turboquant_config")(config)
     assert mode in caplog.text
-    assert ("BF16 sink-tail SWA backend active" in caplog.text) == hybrid
+    assert ("sliding precision window active" in caplog.text) == hybrid
     assert ("two E8 packet planes" in caplog.text) == (mode == "E8")
     assert not any(record.levelno >= logging.WARNING for record in caplog.records)
 

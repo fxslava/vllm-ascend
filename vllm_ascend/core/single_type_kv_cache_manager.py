@@ -64,6 +64,9 @@ class AscendTurboQuantAttentionManager(FullAttentionManager):
         if not self.kv_cache_spec.uses_swa_sink:
             super().cache_blocks(request, num_tokens, retention_interval, replay_boundaries=replay_boundaries)
             return
+        if getattr(self.kv_cache_spec, "precision_window", 0):
+            # The exact suffix belongs to a live request, never a shared prefix.
+            return
         self._pending_publications[request.request_id] = (request, num_tokens)
         self._publish_retired_blocks(request, num_tokens)
 
@@ -117,6 +120,8 @@ class AscendTurboQuantAttentionManager(FullAttentionManager):
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        if getattr(kv_cache_spec, "precision_window", 0):
+            return tuple([] for _ in kv_cache_group_ids), 0
         if kv_cache_spec.uses_swa_sink:
             # A fresh request can restore the full exact sink. A longer hit
             # would also need exact tail pages at its own restart position,
