@@ -65,6 +65,11 @@ constexpr ScratchLayout scratch_layout(const DecodeLaunch& c) {
     return layout;
 }
 
+constexpr std::uint64_t stats_scratch_bytes(const ScratchLayout& layout) {
+    return layout.bytes + layout.lanes * layout.groups * e8_decode::kHeads *
+        e8_decode::kStatStride * sizeof(float);
+}
+
 struct ScatterLaunch {
     std::uint32_t tokens, kv_heads, block_size, num_blocks, aic_core_count;
 };
@@ -79,3 +84,6 @@ extern "C" void launch_e8_serving_decode(void* stream, const e8_serving::DecodeL
                                          const e8_serving::DecodeBuffers* buffers);
 extern "C" void launch_e8_scatter(void* stream, const e8_serving::ScatterLaunch* launch,
                                   const e8_serving::ScatterBuffers* buffers);
+
+extern "C" void launch_e8_serving_decode_stats(void* stream, const e8_serving::DecodeLaunch* launch,
+                                               const e8_serving::DecodeBuffers* buffers, void* stats);

@@ -84,6 +84,10 @@ void decode(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
              at::Tensor&, at::Tensor&, std::int64_t, std::int64_t, std::int64_t, double);
 void decode_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
                   at::Tensor&, at::Tensor&, std::int64_t, std::int64_t, std::int64_t, double);
+void decode_with_stats(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+             at::Tensor&, at::Tensor&, at::Tensor&, std::int64_t, std::int64_t, std::int64_t, double);
+void decode_with_stats_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+                  at::Tensor&, at::Tensor&, at::Tensor&, std::int64_t, std::int64_t, std::int64_t, double);
 void reader(at::Tensor& query, at::Tensor& key_packets, at::Tensor& value_packets, at::Tensor& packet_offsets,
             at::Tensor& output, at::Tensor& key_witness, at::Tensor& value_witness, at::Tensor& score_witness,
             std::int64_t tiles, std::int64_t last_rows, double scale);

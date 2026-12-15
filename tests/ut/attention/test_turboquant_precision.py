@@ -23,6 +23,7 @@ from tests.ut.attention.test_turboquant_hybrid_config import _engine_config, _pl
 from tests.ut.attention.test_turboquant_swa_sink_ownership import _native_swa_sink_spec
 from vllm_ascend.attention import (
     turboquant_e8,
+    turboquant_metadata,
     turboquant_ops,
     turboquant_precision,
     turboquant_reference_cache,
@@ -314,3 +315,146 @@ def _cached_rows(cache, pages, length):
         decoded = turboquant_reference_cache.decode_e8_labels(*turboquant_e8.unpack_packets(packets))
         result.append(decoded.view(-1, plane.shape[2], 64, 256).transpose(1, 2).flatten(0, 1)[:length])
     return result
+
+
+def _stats_reference(query, key, value, tables, lengths, scratch, output, stats, block, splits, capacity, scale):
+    for i, length in enumerate(lengths.tolist()):
+        if not length:
+            output[i].zero_()
+            stats[i, :, 0].fill_(torch.finfo(torch.float32).min)
+            stats[i, :, 1].zero_()
+            continue
+        k, v = (
+            p.repeat_interleave(query.shape[1] // key.shape[2], dim=1).float()
+            for p in _cached_rows((key, value), tables[i], length)
+        )
+        scores = torch.einsum("hd,thd->ht", query[i], k) * scale
+        maximum = scores.amax(-1)
+        stats[i, :, 0] = maximum
+        stats[i, :, 1] = (scores - maximum[:, None]).exp().sum(-1)
+        output[i].copy_(torch.einsum("ht,thd->hd", scores.softmax(-1), v))
+
+
+def check_precision_serving(monkeypatch, device, histories, splits):
+    # Poison every inactive scale with NaN, including each eviction target.
+    # Labels in the inactive tail are random.
+    window, heads, kv_heads = 3, 16, 2
+    batch = len(histories)
+    generator = torch.Generator().manual_seed(127)
+    pages = torch.randperm(batch * 3, generator=generator, dtype=torch.int32).view(batch, 3)
+    table = pages.to(device)
+    backend = make_digital_twin_backend(heads, kv_heads, 256)
+    builder = make_digital_twin_metadata_builder(backend, device, max_reqs=batch, max_len=384, precision_window=window)
+    assert builder._standalone_e8
+    if device.type == "npu":
+        assert backend.adapter.standalone_e8
+    compressed = make_digital_twin_cache(backend, batch * 3, batch, device)[:-2]
+    for plane in compressed:
+        labels = torch.randint(65536, (batch * 3 * 2 * kv_heads, 64, 32), generator=generator).to(torch.uint16)
+        scales = torch.full(labels.shape[:2], torch.nan)
+        for i, h in enumerate(histories):
+            for pos in range(h - 1):
+                packet = (int(pages[i, pos // 128]) * 2 + pos % 128 // 64) * kv_heads
+                scales[packet : packet + kv_heads, pos % 64] = 0.5
+        plane.copy_(turboquant_e8.pack_packets(labels, scales).view_as(plane))
+    rings = tuple(
+        torch.randn(batch, window, kv_heads, 256, generator=generator).bfloat16().to(device) for _ in range(2)
+    )
+    q, k, v = (
+        torch.randn(batch, n, 256, generator=generator).bfloat16().to(device) for n in (heads, kv_heads, kv_heads)
+    )
+    common = SimpleNamespace(
+        num_reqs=batch,
+        num_actual_tokens=batch,
+        turboquant_block_table_cpu=pages,
+        turboquant_bf16_slots_cpu=torch.arange(batch),
+        turboquant_num_blocks=batch * 3,
+    )
+    fields = builder._build_backend_metadata(
+        common,
+        block_table=table,
+        query_lens=torch.ones(batch, dtype=torch.int32),
+        seq_lens=torch.tensor(histories, dtype=torch.int32) + window,
+        num_decodes=batch,
+        num_prefills=0,
+    )
+    assert fields["turboquant_context_lens"].tolist() == histories
+    assert fields["tq_history_block_table"].data_ptr() == table.data_ptr()
+    assert fields["turboquant_workspace"] is builder._workspace
+    assert all(r.e8_request is None for r in fields["precision_requests"])
+    plan = fields["turboquant_decode_plan"]
+    assert splits <= plan.num_splits
+    fields["turboquant_decode_plan"] = replace(plan, num_splits=splits)
+    meta = SimpleNamespace(num_actual_tokens=batch, causal=True, **fields)
+    decode = Mock(wraps=turboquant_e8.decode_with_stats)
+    monkeypatch.setattr(turboquant_e8, "decode_with_stats", decode)
+    monkeypatch.setattr(turboquant_e8, "reader", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(backend.adapter, "read_e8_packets", Mock(side_effect=AssertionError))
+    out = backend.forward(SimpleNamespace(), q, k, v, compressed + rings, meta, output=torch.empty_like(q))
+    decode.assert_called_once()
+    stats = meta.precision_decode_stats.cpu()
+    for i, h in enumerate(histories):
+        cold = _cached_rows(compressed, pages[i], h)
+        key, value = (
+            torch.cat((backend.emulator.inverse_rotate(old.to(device)).cpu() if h else old, ring[i].cpu().float()))
+            .repeat_interleave(heads // kv_heads, dim=1)
+            .double()
+            for old, ring in zip(cold, rings)
+        )
+        scores = torch.einsum("hd,thd->ht", q[i].cpu().double(), key) * backend.scale
+        expected = torch.einsum("ht,thd->hd", scores.softmax(-1), value)
+        torch.testing.assert_close(out[i].cpu().float(), expected.float(), atol=0.012, rtol=0.02)
+        actual_lse = stats[i, :, 0] + stats[i, :, 1].log()
+        torch.testing.assert_close(actual_lse, scores[:, :h].logsumexp(-1).float(), atol=0.002, rtol=0.002)
+
+
+@pytest.mark.parametrize("histories,splits", [([0, 1, 63, 64], 1), ([65, 127, 128, 129], 3), ([193, 255, 256, 257], 4)])
+def test_batched_precision_contract(monkeypatch, histories, splits):
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "2")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    with turboquant_digital_twin():
+        monkeypatch.setattr(turboquant_metadata, "turboquant_e8_standalone_supported", lambda config: True)
+        monkeypatch.setattr(turboquant_metadata, "_is_op_registered", lambda *args: True)
+        monkeypatch.setattr(turboquant_metadata, "turboquant_aic_capacity", lambda *args: 32)
+        monkeypatch.setattr(turboquant_e8, "scratch_bytes", lambda *args: 4096)
+        monkeypatch.setattr(turboquant_e8, "decode_with_stats", _stats_reference)
+        check_precision_serving(monkeypatch, CPU, histories, splits)
+
+
+def test_native_mixed_prompt_decode_metadata(monkeypatch):
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "2")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    with turboquant_digital_twin():
+        backend = make_digital_twin_backend(8, 2, 256)
+        monkeypatch.setattr(turboquant_metadata, "turboquant_e8_standalone_supported", lambda config: True)
+        monkeypatch.setattr(turboquant_metadata, "_is_op_registered", lambda *args: False)
+        with pytest.raises(RuntimeError, match="decode_with_stats"):
+            make_digital_twin_metadata_builder(backend, CPU, max_reqs=4, max_len=256, precision_window=7)
+        monkeypatch.setattr(turboquant_metadata, "_is_op_registered", lambda *args: True)
+        monkeypatch.setattr(turboquant_metadata, "turboquant_aic_capacity", lambda *args: 28)
+        monkeypatch.setattr(turboquant_e8, "scratch_bytes", lambda *args: 4096)
+        builder = make_digital_twin_metadata_builder(backend, CPU, max_reqs=4, max_len=256, precision_window=7)
+        table = torch.tensor([[5, 2], [4, 1], [0, 6], [3, 7]], dtype=torch.int32)
+        common = SimpleNamespace(
+            num_reqs=4,
+            num_actual_tokens=6,
+            turboquant_block_table_cpu=table,
+            turboquant_bf16_slots_cpu=torch.arange(4),
+            turboquant_num_blocks=8,
+            is_prefilling=torch.tensor([True, False, True, False]),
+        )
+        fields = builder._build_backend_metadata(
+            common,
+            block_table=table,
+            query_lens=torch.tensor([1, 1, 3, 1]),
+            seq_lens=torch.tensor([136, 136, 8, 7]),
+            num_decodes=2,
+            num_prefills=2,
+        )
+        assert fields["precision_decode_rows"].tolist() == [1, 5]
+        assert fields["turboquant_context_lens"].tolist() == [129, 0]
+        assert torch.equal(fields["tq_history_block_table"], table[[1, 3]])
+        prompt, decode, chunk, empty = fields["precision_requests"]
+        assert prompt.e8_request.context_length == 128
+        assert chunk.history_length == 0
+        assert decode.e8_request is empty.e8_request is None

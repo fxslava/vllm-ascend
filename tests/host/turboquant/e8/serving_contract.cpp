@@ -38,6 +38,8 @@ void geometry() {
             require(layout.output == layout.query + lanes * groups * 16 * 256 * 4, "scratch padded query size differs");
             require(layout.workspace == layout.output + lanes * groups * 6 * 256 * 2,
                     "scratch padded output size differs");
+            require(e8_serving::stats_scratch_bytes(layout) == layout.bytes + lanes * groups * 6 * 64,
+                    "padded stats must follow the unchanged serving scratch");
             const auto partials = splits == 1 ? 0 : lanes * groups * 6 * splits * 272 * 4;
             require(layout.bytes == layout.workspace + partials, "split workspace size differs");
             for (const auto offset :

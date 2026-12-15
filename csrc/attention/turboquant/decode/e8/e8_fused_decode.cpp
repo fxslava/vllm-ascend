@@ -380,7 +380,7 @@ __aicore__ inline void CubeTile(__ca__ float* l0a, __cb__ float* l0b, __cc__ flo
 }
 __aicore__ inline void ReaderTask(GM_ADDR gm_keys, GM_ADDR gm_values, GM_ADDR gm_offsets,
     GM_ADDR gm_query, GM_ADDR gm_output, GM_ADDR gm_key_witness, GM_ADDR gm_value_witness,
-    GM_ADDR gm_score_witness, GM_ADDR gm_workspace, std::uint64_t tiles, unsigned last_rows,
+    GM_ADDR gm_score_witness, GM_ADDR gm_workspace, GM_ADDR gm_stats, std::uint64_t tiles, unsigned last_rows,
     float scale, unsigned split, unsigned splits, std::uint64_t first_head, std::uint32_t ub_base) {
     if ASCEND_IS_AIC {
         if (!tiles) return;
@@ -455,6 +455,15 @@ __aicore__ inline void ReaderTask(GM_ADDR gm_keys, GM_ADDR gm_values, GM_ADDR gm
         AscendC::GlobalTensor<bfloat16_t> destination;
         destination.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gm_output) + owner * 3 * 256);
         AscendC::DataCopy(destination, b.output, 3 * 256);
+        if (gm_stats) {
+            AscendC::GlobalTensor<float> stats;
+            stats.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gm_stats) +
+                (first_head + owner * kLocalHeads) * kStatStride);
+            for (unsigned head = 0; head < kLocalHeads; ++head) {
+                AscendC::DataCopy(stats[head * kStatStride], b.maximum[head * kStatBlock], kStatBlock);
+                AscendC::DataCopy(stats[head * kStatStride + kStatBlock], b.sum[head * kStatBlock], kStatBlock);
+            }
+        }
         Sync<AscendC::HardEvent::MTE3_S>();
         if (tiles) AscendC::CrossCoreSetFlag<2, PIPE_MTE3>(8);
     }
@@ -467,7 +476,7 @@ __aicore__ inline void ReaderTask(GM_ADDR gm_keys, GM_ADDR gm_values, GM_ADDR gm
 
 extern "C" __global__ __aicore__ void e8_fused_decode_fp32(
     GM_ADDR keys, GM_ADDR values, GM_ADDR offsets, GM_ADDR query, GM_ADDR output,
-    GM_ADDR key_witness, GM_ADDR value_witness, GM_ADDR score_witness, GM_ADDR tasks, GM_ADDR workspace,
+    GM_ADDR key_witness, GM_ADDR value_witness, GM_ADDR score_witness, GM_ADDR tasks, GM_ADDR workspace, GM_ADDR stats,
     uint64_t tiles, uint32_t last_rows, uint32_t groups, uint32_t splits, uint64_t context_tiles,
     uint64_t task_count, uint32_t grid, uint32_t single_pass, float scale) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -504,12 +513,12 @@ extern "C" __global__ __aicore__ void e8_fused_decode_fp32(
                 key_witness ? key_witness + task.witness_tile * kRows * kChannels * sizeof(bfloat16_t) : nullptr,
                 value_witness ? value_witness + task.witness_tile * kRows * kChannels * sizeof(bfloat16_t) : nullptr,
                 score_witness ? score_witness + (task.score_tile + std::uint64_t{group} * context_tiles) * kHeads * kRows * sizeof(float) : nullptr,
-                single_pass ? nullptr : workspace, task.tiles, task.last_rows, scale, split, splits, job * kHeads, ub_base);
+                single_pass ? nullptr : workspace, stats, task.tiles, task.last_rows, scale, split, splits, job * kHeads, ub_base);
         }
     }
 }
 
-extern "C" __global__ __aicore__ void e8_splitk_reduce_fp32(GM_ADDR workspace, GM_ADDR output,
+extern "C" __global__ __aicore__ void e8_splitk_reduce_fp32(GM_ADDR workspace, GM_ADDR output, GM_ADDR stats,
                                                             uint64_t heads, uint32_t splits, uint32_t grid) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     AscendC::InitSocState();
@@ -546,6 +555,11 @@ extern "C" __global__ __aicore__ void e8_splitk_reduce_fp32(GM_ADDR workspace, G
         AscendC::GlobalTensor<bfloat16_t> destination;
         destination.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(output) + std::uint64_t{head} * 256);
         AscendC::DataCopy(destination, result, 256);
+        if (stats) {
+            AscendC::GlobalTensor<float> merged;
+            merged.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(stats) + head * kStatStride);
+            AscendC::DataCopy(merged, state, kStatStride);
+        }
         Sync<AscendC::HardEvent::MTE3_S>();
     }
 }
@@ -556,11 +570,15 @@ extern "C" __global__ __aicore__ void e8_splitk_reduce_fp32(GM_ADDR workspace, G
 #include <algorithm>
 #include <stdexcept>
 extern "C" __global__ __aicore__ void e8_fused_decode_fp32(
-    GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR,
+    GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR,
     uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, float);
-extern "C" __global__ __aicore__ void e8_splitk_reduce_fp32(GM_ADDR, GM_ADDR, uint64_t, uint32_t, uint32_t);
+extern "C" __global__ __aicore__ void e8_splitk_reduce_fp32(GM_ADDR, GM_ADDR, GM_ADDR, uint64_t, uint32_t, uint32_t);
 extern "C" void launch_e8_fused_decode_fp32(void* stream, const e8_decode::Launch* c,
                                             const e8_decode::Buffers* b) {
+    launch_e8_fused_decode_stats(stream, c, b, nullptr);
+}
+extern "C" void launch_e8_fused_decode_stats(void* stream, const e8_decode::Launch* c,
+                                             const e8_decode::Buffers* b, void* stats) {
     if (!c || !b || !e8_decode::valid_launch(*c, *b))
         throw std::invalid_argument("invalid E8 batched Split-K launch");
     std::int32_t device = 0;
@@ -575,14 +593,14 @@ extern "C" void launch_e8_fused_decode_fp32(void* stream, const e8_decode::Launc
         static_cast<std::uint8_t*>(b->output), static_cast<std::uint8_t*>(b->key_witness),
         static_cast<std::uint8_t*>(b->value_witness), static_cast<std::uint8_t*>(b->score_witness),
         static_cast<std::uint8_t*>(b->tasks), static_cast<std::uint8_t*>(b->workspace),
-        c->tiles, c->last_rows, c->groups, c->splits, c->context_tiles,
+        static_cast<std::uint8_t*>(stats), c->tiles, c->last_rows, c->groups, c->splits, c->context_tiles,
         e8_decode::task_count(*c), reader_grid, static_cast<uint32_t>(c->single_pass), c->attention_scale);
     if (c->splits > 1 && !c->single_pass) {
         const auto heads = e8_decode::head_count(*c);
         const auto grid = e8_decode::launch_grid(heads, capacity);
         e8_splitk_reduce_fp32<<<grid, nullptr, stream>>>(
             static_cast<std::uint8_t*>(b->workspace), static_cast<std::uint8_t*>(b->output),
-            heads, c->splits, grid);
+            static_cast<std::uint8_t*>(stats), heads, c->splits, grid);
     }
 }
 #endif

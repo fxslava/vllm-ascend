@@ -8,7 +8,8 @@ single-token decode. Fresh prefill consumes original BF16 Q/K/V. Chunked
 prefill and prefix hits restore cached K/V in the original basis and append
 the current projections before causal attention. Changing chunk size may
 change results as earlier chunks can already be compressed. Cache ingestion
-runs on the attention stream.
+runs on the attention stream. See [precision-window decode](swa_sink_prefill.md#e8-precision-decode)
+for the optional mixed-precision policy.
 
 Use the v1 model runner, BF16 model dtype and an unsharded attention context.
 Speculative decoding/MTP and KV transfer are unsupported. Startup checks that

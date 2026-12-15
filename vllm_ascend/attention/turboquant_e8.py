@@ -89,6 +89,43 @@ def decode(
     )
 
 
+def stats_bytes(tokens: int, heads: int, kv_heads: int) -> int:
+    """Extra scratch for two 32-byte DMA blocks per padded serving head."""
+    groups = -(-(heads // kv_heads) // E8_READER_HEADS)
+    return tokens * kv_heads * groups * E8_READER_HEADS * 64
+
+
+def decode_with_stats(
+    query: torch.Tensor,
+    key_packets: torch.Tensor,
+    value_packets: torch.Tensor,
+    block_tables: torch.Tensor,
+    context_lens: torch.Tensor,
+    scratch: torch.Tensor,
+    output: torch.Tensor,
+    stats: torch.Tensor,
+    block_size: int,
+    splits: int,
+    aic_core_count: int,
+    scale: float,
+) -> None:
+    """Return normalized BF16 context and FP32 (maximum, denominator) per logical head."""
+    torch.ops.turboquant_e8_ops.decode_with_stats(
+        query,
+        key_packets,
+        value_packets,
+        block_tables,
+        context_lens,
+        scratch,
+        output,
+        stats,
+        block_size,
+        splits,
+        aic_core_count,
+        scale,
+    )
+
+
 @dataclass(frozen=True)
 class E8RequestPlan:
     query_start: int

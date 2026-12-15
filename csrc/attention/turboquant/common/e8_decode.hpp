@@ -14,6 +14,8 @@ constexpr std::uint32_t kRows = 64, kHalfRows = 32, kChannels = 256;
 constexpr std::uint32_t kHeads = 6, kLocalHeads = 3, kPaddedHeads = 16;
 constexpr std::uint32_t kRing = 2, kOffsetCacheTiles = 256, kPacketBytes = e8_packet_abi::kPacketBytes;
 constexpr std::uint32_t kPartialTail = ascend_micro::gemm_reduce::kPartialTail;
+// Two DMA blocks per padded head, matching the Split-K maximum/sum layout.
+constexpr std::uint32_t kStatBlock = 8, kStatStride = 2 * kStatBlock;
 constexpr std::uint32_t kPartialStride = ascend_micro::gemm_reduce::kPartialStride;
 static_assert(kChannels == ascend_micro::gemm_reduce::kHeadSize);
 constexpr std::uint32_t kMaxGrid = 65535;
@@ -128,3 +130,6 @@ constexpr bool valid_launch(const Launch& c, const Buffers& b) {
 }
 extern "C" void launch_e8_fused_decode_fp32(void* stream, const e8_decode::Launch* launch,
                                             const e8_decode::Buffers* buffers);
+
+extern "C" void launch_e8_fused_decode_stats(void* stream, const e8_decode::Launch* launch,
+                                             const e8_decode::Buffers* buffers, void* stats);

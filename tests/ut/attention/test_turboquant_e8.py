@@ -73,7 +73,15 @@ def test_e8_refuses_native_nibble_buffers(fn, args):
 def test_e8_schema_call_order_mutation_and_meta_registration():
     text = _source("turboquant_e8_ops")
     schemas = _schemas("turboquant_e8_ops")
-    assert set(schemas) == {"reader", "dequant", "dequant_packet", "scatter", "decode", "scratch_bytes"}
+    assert set(schemas) == {
+        "reader",
+        "dequant",
+        "dequant_packet",
+        "scatter",
+        "decode",
+        "decode_with_stats",
+        "scratch_bytes",
+    }
     for name, schema in schemas.items():
         if name == "scratch_bytes":
             assert [str(result.type) for result in schema.returns] == ["int"]
@@ -93,13 +101,17 @@ def test_e8_schema_call_order_mutation_and_meta_registration():
     for name in ("dequant", "dequant_packet"):
         writes = {a.name for a in schemas[name].arguments if a.alias_info and a.alias_info.is_write}
         assert writes == {"bf16", "int8"}
-    for name, expected in (("scatter", {"key_packets", "value_packets"}), ("decode", {"scratch", "output"})):
+    for name, expected in (
+        ("scatter", {"key_packets", "value_packets"}),
+        ("decode", {"scratch", "output"}),
+        ("decode_with_stats", {"scratch", "output", "stats"}),
+    ):
         writes = {a.name for a in schemas[name].arguments if a.alias_info and a.alias_info.is_write}
         assert writes == expected
 
 
 def test_e8_runtime_wrappers_do_not_allocate_or_copy():
-    for fn in (e8.reader, e8.dequant, e8.dequant_packet, e8.scatter, e8.decode):
+    for fn in (e8.reader, e8.dequant, e8.dequant_packet, e8.scatter, e8.decode, e8.decode_with_stats):
         source = inspect.getsource(fn)
         assert not re.search(r"\.(empty|zeros|tensor|to|cpu|clone|contiguous)\(", source)
 

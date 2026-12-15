@@ -37,10 +37,10 @@ positions are `[H, L)`. At N = 128 the first transition is as follows.
 
 | L | Quantized positions | Original precision positions |
 | --- | --- | --- |
-| 127 | None | 0â€“126 |
-| 128 | None | 0â€“127 |
-| 129 | 0 | 1â€“128 |
-| 130 | 0â€“1 | 2â€“129 |
+| 127 | None | 0–126 |
+| 128 | None | 0–127 |
+| 129 | 0 | 1–128 |
+| 130 | 0–1 | 2–129 |
 
 Each live request owns a circular buffer indexed by position modulo N.
 At a step from length A to B, only positions in
@@ -95,6 +95,27 @@ effective size, dtype and codec. `TurboQuant sliding precision window dispatched
 reports live batch planning, including the first batch with compressed
 history. Dummy steps produce no activation message.
 
+## E8 precision decode
+
+Enable `TURBOQUANT_KERNEL_STAGES=scatter,decode` with the rebuilt extension.
+The builder logs `batched native decode_with_stats` when selected. The
+ordinary `decode` operator and its scratch contract remain available.
+An older serving extension missing `decode_with_stats` raises an error.
+When standalone scatter/decode is disabled or unavailable, the builder
+warns that it selected reference decode, which reconstructs the prefix.
+
+The native path reuses the device block table and passes H as an unrounded
+token count. A single batch can include empty histories and partial packets.
+An all-empty batch skips compressed attention. The serving kernel writes
+FP32 maxima and denominators from online softmax or the final Split-K merge.
+The output gather removes padded heads for both context and statistics.
+For each head, `log Z = maximum + log(denominator)`. Zero denominator gives
+negative infinity and zero history weight. Only the history context needs
+inverse rotation before merging with the exact window. No score witnesses
+are needed. The builder reserves 64 additional scratch bytes per padded
+head plus two FP32 values per logical head. Eviction and exact-window FIA
+still run per request on the current stream.
+
 ## Verification
 
 ```bash
@@ -105,7 +126,8 @@ pytest -sv tests/ut/attention/test_swa_sink_prefill_npu.py -k precision
 The host suite compares every causal prefix to a dense single-softmax oracle
 using the decoded history and original suffix. It also checks noncontiguous
 pages, ring reuse, FP16, E8 packets, LM4 scales and scheduler ownership.
-Host results alone cannot establish
+The native NPU tests require E8 scatter and decode with statistics, and
+check FIA, poisoned packet tails, padded GQA heads and both split modes. Host results alone cannot establish
 device accuracy or throughput.
 
 ## Explicit restricted visibility

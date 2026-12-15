@@ -709,6 +709,41 @@ void decode_meta(at::Tensor& query, at::Tensor& key_packets, at::Tensor& value_p
                             output, block_size, splits, aic_core_count, scale);
 }
 
+static void decode_stats_impl(at::Tensor& query, at::Tensor& key, at::Tensor& value,
+                              at::Tensor& tables, at::Tensor& lengths, at::Tensor& scratch,
+                              at::Tensor& output, at::Tensor& stats, std::int64_t block_size,
+                              std::int64_t splits, std::int64_t cores, double scale, bool meta) {
+    const auto launch = validate_serving_decode(query, key, value, tables, lengths, scratch, output,
+                                                block_size, splits, cores, scale);
+    TORCH_CHECK(stats.dim() == 3 && stats.size(0) == query.size(0) && stats.size(1) == query.size(1) &&
+                    stats.size(2) == 2, "E8 stats must be [tokens, heads, 2]");
+    tensor(stats, at::kFloat, stats.numel(), query, "stats");
+    TORCH_CHECK(static_cast<std::uint64_t>(scratch.numel()) >=
+                    e8_serving::stats_scratch_bytes(e8_serving::scratch_layout(launch)),
+                "E8 scratch does not cover the padded softmax statistics");
+    const at::Tensor* const operands[] = {&query, &key, &value, &tables, &lengths, &scratch, &output, &stats};
+    disjoint_outputs(operands, 7);
+    if (meta) return;
+    const e8_serving::DecodeBuffers buffers{query.data_ptr(), key.data_ptr(), value.data_ptr(),
+                                            tables.data_ptr(), lengths.data_ptr(), scratch.data_ptr(),
+                                            output.data_ptr()};
+    launch_e8_serving_decode_stats(c10_npu::getCurrentNPUStream(query.get_device()).stream(),
+                                   &launch, &buffers, stats.data_ptr());
+}
+
+void decode_with_stats(at::Tensor& query, at::Tensor& key, at::Tensor& value, at::Tensor& tables,
+                       at::Tensor& lengths, at::Tensor& scratch, at::Tensor& output, at::Tensor& stats,
+                       std::int64_t block_size, std::int64_t splits, std::int64_t cores, double scale) {
+    const c10::DeviceGuard device_guard(query.device());
+    decode_stats_impl(query, key, value, tables, lengths, scratch, output, stats, block_size, splits, cores, scale, false);
+}
+
+void decode_with_stats_meta(at::Tensor& query, at::Tensor& key, at::Tensor& value, at::Tensor& tables,
+                            at::Tensor& lengths, at::Tensor& scratch, at::Tensor& output, at::Tensor& stats,
+                            std::int64_t block_size, std::int64_t splits, std::int64_t cores, double scale) {
+    decode_stats_impl(query, key, value, tables, lengths, scratch, output, stats, block_size, splits, cores, scale, true);
+}
+
 static void validate_reader(const at::Tensor& query, const at::Tensor& key_packets,
                             const at::Tensor& value_packets, const at::Tensor& packet_offsets,
                             const at::Tensor& output, const at::Tensor& key_witness,

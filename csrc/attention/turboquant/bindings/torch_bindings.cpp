@@ -61,6 +61,11 @@ TORCH_LIBRARY_FRAGMENT(turboquant_e8_ops, ops) {
             "int aic_core_count, float scale) -> ()");
     ops.impl("decode", c10::kPrivateUse1, &vllm_ascend::turboquant_e8::decode);
     ops.impl("decode", c10::kMeta, &vllm_ascend::turboquant_e8::decode_meta);
+    ops.def("decode_with_stats(Tensor query, Tensor key_packets, Tensor value_packets, Tensor block_tables, "
+            "Tensor context_lens, Tensor! scratch, Tensor! output, Tensor! stats, int block_size, int splits, "
+            "int aic_core_count, float scale) -> ()");
+    ops.impl("decode_with_stats", c10::kPrivateUse1, &vllm_ascend::turboquant_e8::decode_with_stats);
+    ops.impl("decode_with_stats", c10::kMeta, &vllm_ascend::turboquant_e8::decode_with_stats_meta);
     ops.def(
         "reader(Tensor query, Tensor key_packets, Tensor value_packets, Tensor packet_offsets, "
         "Tensor! output, Tensor! key_witness, Tensor! value_witness, Tensor! score_witness, "

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionCGSupport
 
 from vllm_ascend import envs
@@ -81,6 +82,8 @@ class AscendTurboQuantMetadata(AscendMetadata):
     turboquant_hybrid_demotion_descriptors: torch.Tensor | None = None
     precision_requests: tuple[PrecisionRequest, ...] | None = None
     precision_positions: torch.Tensor | None = None
+    precision_decode_rows: slice | torch.Tensor | None = None
+    precision_decode_stats: torch.Tensor | None = None
     turboquant_hybrid_chunks: tuple[TurboQuantHybridChunk, ...] | None = None
     turboquant_hybrid_e8_reader_buffers: E8ReaderBuffers | None = None
 
@@ -138,7 +141,16 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 self._precision = PrecisionPlanner(
                     window, self._max_num_reqs, vllm_config.model_config.max_model_len, device
                 )
-                return
+                if not self._standalone_e8:
+                    if self._uses_e8:
+                        logger.warning(
+                            "TurboQuant precision E8 reference decode selected. "
+                            "Native scatter/decode unavailable or disabled."
+                        )
+                    return
+                if not _is_op_registered(E8_OPS_NAMESPACE, "decode_with_stats"):
+                    raise RuntimeError("TurboQuant precision E8 needs decode_with_stats. Rebuild the native extension.")
+                logger.info_once("TurboQuant precision E8 uses batched native decode_with_stats")
             else:
                 self._hybrid_metadata = TurboQuantHybridMetadataBuffers(
                     max_num_reqs=self._max_num_reqs,
@@ -210,6 +222,11 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                     self._aic_core_count,
                 )
                 for plan in self._decode_plans[1:]
+            )
+        if self._uses_swa_sink:
+            workspace_floats += turboquant_e8.stats_bytes(self._max_num_reqs, self._num_heads, self._num_kv_heads)
+            self._precision_stats = torch.empty(
+                (self._max_num_reqs, self._num_heads, 2), dtype=torch.float32, device=device
             )
         self._tiling = torch.zeros(
             tiling_words,
@@ -291,8 +308,10 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                     query_lens,
                     self._num_kv_heads,
                     self._uses_e8,
-                    False,
+                    self._standalone_e8,
                 )
+                if self._standalone_e8:
+                    self._prepare_precision_decode(fields, common_attn_metadata, block_table, seq_lens)
                 return fields
             use_e8_reader = (
                 self._e8_reader_enabled
@@ -390,6 +409,33 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             if trusted_prefill_slots
             else None,
         }
+
+    def _prepare_precision_decode(self, fields, common, table, lengths):
+        decode = [r for r in fields["precision_requests"] if not r.prefill]
+        if not any(r.history_length for r in decode):
+            return
+        tokens = len(decode)
+        # Reordered batches normally place decode first. Only interleaved
+        # chunks require a compact table and a query index vector.
+        rows = [r.rows.start for r in decode]
+        indices = [r.table_index for r in decode]
+        if indices == list(range(tokens)):
+            tables = table[:tokens]
+            history = lengths[:tokens]
+        else:
+            tables = table.index_select(0, torch.tensor(indices, device=table.device))
+            history = lengths[indices]
+        context, _ = self._refresh_context_lens(common, (history - self._precision.window).clamp_min(0))
+        fields.update(
+            precision_decode_rows=slice(0, tokens)
+            if rows == list(range(tokens))
+            else torch.tensor(rows, device=table.device),
+            precision_decode_stats=self._precision_stats[:tokens],
+            tq_history_block_table=tables,
+            turboquant_context_lens=context,
+            turboquant_workspace=self._workspace,
+            turboquant_decode_plan=self._decode_plans[tokens],
+        )
 
     def _prefill_slots_from_host(
         self, pages: torch.Tensor, query_lens: torch.Tensor, seq_lens: torch.Tensor, live_tokens: int

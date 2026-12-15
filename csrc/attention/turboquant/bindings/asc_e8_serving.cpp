@@ -7,7 +7,7 @@ extern "C" __global__ __aicore__ void e8_prepare_serving(
     GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
     std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t) {}
 extern "C" __global__ __aicore__ void e8_gather_serving(
-    GM_ADDR, GM_ADDR, std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t) {}
+    GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t) {}
 extern "C" __global__ __aicore__ void e8_scatter_packets(
     GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {}
 #pragma clang diagnostic pop

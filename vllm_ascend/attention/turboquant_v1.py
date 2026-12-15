@@ -507,6 +507,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         emulator = self.emulator
         assert emulator is not None
         size = rings[0].shape[1]
+        native = getattr(metadata, "precision_decode_stats", None) is not None
+        recent_batch = []
         for request in requests:
             rows, start = request.rows, request.start
             q = query[rows]
@@ -559,12 +561,18 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             if request.prefill:
                 continue
             source = tuple(plane[: min(start + 1, size)] for plane in ring)
-            if not count:
+            if native:
+                recent_batch.append(self._hybrid_fia_with_lse(q, *source))
+            elif not count:
                 self._prefill_rows(q, *source, output[rows], metadata.precision_positions)
             else:
+                if self._uses_e8 and self._standalone_e8:
+                    raise RuntimeError("Missing native E8 precision decode metadata")
                 history = self._hybrid_history_attention(q, compressed, request, metadata, emulator)
                 recent = self._hybrid_fia_with_lse(q, *source)
                 output[rows].copy_(self._merge_precision(history, recent))
+        if native:
+            self._precision_e8_decode(query, compressed, metadata, recent_batch, output)
         notify_kv_cache_written()
         output[metadata.num_actual_tokens :].zero_()
         return output
@@ -574,6 +582,40 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         # sigmoid(log Z_h - log Z_r) = Z_h / (Z_h + Z_r)
         weight = torch.sigmoid(history[1].float() - recent[1].float()).unsqueeze(-1)
         return torch.lerp(recent[0].float(), history[0].float(), weight)
+
+    def _precision_e8_decode(self, query, compressed, metadata, recent_batch, output):
+        """One serving launch for all decode rows after their evictions are visible."""
+        plan = metadata.turboquant_decode_plan
+        rows = metadata.precision_decode_rows
+        stats = metadata.precision_decode_stats
+        emulator = self.emulator
+        rotated = emulator.rotate(query[rows]) * emulator.inv_sqrt_len
+        # Reuse the output slice on the usual contiguous decode batch.
+        context = (
+            output[rows]
+            if isinstance(rows, slice) and output.is_contiguous()
+            else torch.empty(rotated.shape, dtype=torch.bfloat16, device=query.device)
+        )
+        turboquant_e8.decode_with_stats(
+            rotated,
+            *compressed,
+            metadata.tq_history_block_table,
+            metadata.turboquant_context_lens,
+            metadata.turboquant_workspace,
+            context,
+            stats,
+            compressed[0].shape[1] * E8_PACKET_ROWS,
+            plan.num_splits,
+            plan.aic_capacity,
+            self.scale,
+        )
+        # An empty prefix has zero context and denominator, hence log Z = -inf.
+        history_lse = stats[..., 0] + stats[..., 1].log()
+        recent, recent_lse = (
+            recent_batch[0] if len(recent_batch) == 1 else (torch.cat(values) for values in zip(*recent_batch))
+        )
+        result = self._merge_precision((emulator.inverse_rotate(context), history_lse), (recent, recent_lse))
+        output[rows] = result.to(output.dtype)
 
     def _prefill_rows(self, query, key, value, output, positions=None, causal=True):
         """One softmax over the old prefix and original projections, with bounded mask storage."""

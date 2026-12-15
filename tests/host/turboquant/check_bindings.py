@@ -215,7 +215,11 @@ def check_serving_dispatch(torch) -> None:
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     native = torch.ops.turboquant_e8_ops
-    for name, outputs in (("scatter", {"key_packets", "value_packets"}), ("decode", {"scratch", "output"})):
+    for name, outputs in (
+        ("scatter", {"key_packets", "value_packets"}),
+        ("decode", {"scratch", "output"}),
+        ("decode_with_stats", {"scratch", "output", "stats"}),
+    ):
         schema_name = f"turboquant_e8_ops::{name}"
         schema = torch._C._get_schema(schema_name, "")
         assert not schema.returns
@@ -248,6 +252,16 @@ def check_serving_dispatch(torch) -> None:
 
         meta = operands("meta")
         assert native.decode(*meta, 64, splits, cores, 0.0625) is None
+        stats = torch.empty((batch, heads, 2), device="meta")
+        extended = operands("meta", scratch_bytes=scratch_bytes + lanes * groups * 6 * 64)
+        assert native.decode_with_stats(*extended, stats, 64, splits, cores, 0.0625) is None
+        for inputs, invalid in ((meta, stats), (extended, stats.bfloat16()), (extended, stats[..., :1])):
+            try:
+                native.decode_with_stats(*inputs, invalid, 64, splits, cores, 0.0625)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("invalid stats or short scratch accepted")
         for index, replacement in ((4, meta[4][:-1]), (5, meta[5][:-1]), (6, meta[6].float())):
             malformed = list(meta)
             malformed[index] = replacement

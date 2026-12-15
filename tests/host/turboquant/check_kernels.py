@@ -33,7 +33,11 @@ def main() -> None:
     if args.core:
         sources += [root / "decode/e8/e8_fused_decode.cpp", root / "decode/e8/parallel_component.cpp"]
     else:
-        sources += [root / "bindings/asc_e8_reader.cpp", root / "bindings/asc_e8_component.cpp"]
+        sources += [
+            root / "bindings/asc_e8_reader.cpp",
+            root / "bindings/asc_e8_serving.cpp",
+            root / "bindings/asc_e8_component.cpp",
+        ]
     if args.strip:
         if not args.core:
             parser.error("--strip requires --core")
