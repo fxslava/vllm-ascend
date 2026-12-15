@@ -123,6 +123,7 @@ def test_encoder_initialization_is_rejected_during_capture(monkeypatch):
 
 @pytest.mark.parametrize("warmup_device", ["cpu", "cpu:0"])
 def test_encoder_warmup_reuses_actual_tensor_device_during_capture(monkeypatch, warmup_device):
+    monkeypatch.setattr(turboquant_ops, "_stream_is_capturing", lambda: False)
     values = torch.empty((2, 256), device=warmup_device)
     adapter = turboquant_ops.TurboQuantOpsAdapter()
     with patch.object(
@@ -141,6 +142,7 @@ def test_encoder_warmup_reuses_actual_tensor_device_during_capture(monkeypatch, 
 
 
 def test_warmed_raw_encoder_cpu_fullgraph_has_no_host_tensor_reads(monkeypatch):
+    monkeypatch.setattr(turboquant_ops, "_stream_is_capturing", lambda: False)
     channels = torch.arange(256)
     values = torch.stack((torch.zeros(256), ((channels * 29 + 3) % 227 - 113).float() / 8)).to(torch.bfloat16)
     codec = TurboQuantEmulator(256, values.device)

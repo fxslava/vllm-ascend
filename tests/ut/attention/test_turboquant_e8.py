@@ -272,6 +272,7 @@ def test_e8_metadata_skips_sequence_parallel_dummy_row(monkeypatch):
 
 @pytest.mark.parametrize("gqa,heads", [(1, 1), (4, 4), (6, 4), (8, 8), (16, 1)])
 def test_e8_host_packed_forward_fused_and_ragged_reference(monkeypatch, gqa, heads):
+    monkeypatch.setattr(turboquant_v1, "_stream_is_capturing", lambda: False)
     adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=2))
     backend = object.__new__(turboquant_v1.AscendTurboQuantBackendImpl)
     backend.adapter = adapter

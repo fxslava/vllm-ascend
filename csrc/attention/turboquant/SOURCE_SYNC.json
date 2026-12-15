@@ -16,7 +16,7 @@
       }
     },
     "common/e8_decode.hpp": {
-      "sha256": "b1c8b55f66935a009e2235a1c37244e992f41c3173549d2a1b1aa39d2ea09d9b",
+      "sha256": "68c6dd137f7a53ea56abc9de136f7a36199ac86cda29d90410b851a0cbfd6caf",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/e8/e8_decode.hpp",
         "sha256": "5e890555adcb5e64a962519bbfd749bfbeb3ee5208a044060887f3f2df95c1ac"
@@ -181,7 +181,7 @@
       }
     },
     "decode/e8/e8_fused_decode.cpp": {
-      "sha256": "3a58fc56b2f900ba5eec387b62a44ec4ca4f1636585ea030849d32a1bc30188e",
+      "sha256": "685f19f2fab6241aa3a196beeb1da3a92f8277f5f55ba6df6dd4ee281b568ad4",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/e8/e8_fused_decode.cpp",
         "sha256": "e5fdf887471664c8930079fb891303094b91486adc8334b050a5648a3b407a38"
@@ -395,11 +395,11 @@
     },
     "common/e8_serving.hpp": {
       "origin": "Standalone E8 serving adapter",
-      "sha256": "c391c3f3739028228a761da754ec48e4d806d09e935c0447ceb2eadf45b0307a"
+      "sha256": "8277a872d169c9ad03ce29822b0c495fc5c9329226fe4c6c87fc6782cec84699"
     },
     "decode/e8/e8_serving.cpp": {
       "origin": "Standalone E8 serving adapter",
-      "sha256": "90279a6d1640d0fd7e1fb8c4cd005cbae08a1ea674adbf5ab96f48fdb26e3178"
+      "sha256": "1ac7f66aa877af877a4e2ac68757336d589d9c48e40959e5bfb98fafbffdb86a"
     }
   },
   "plugin_only": {
@@ -407,22 +407,22 @@
       "sha256": "7307100d1606b192dd524ff3678c328d7f08e0932c867924f97de8b8d9225f0f"
     },
     "bindings/asc_e8_reader.cpp": {
-      "sha256": "4cbaf8b25499dc251389c5c515e796e9a904cc86f24d8b837b8846e0c9d0d16a"
+      "sha256": "cf5dfa455362cf55bf50ff446cfd691b50e661030ecb4e305e32c7a19f168981"
     },
     "bindings/torch_bindings.cpp": {
-      "sha256": "7b5861368e4a04a4b589b74b56066805362baa2ad46da609e6f9aed2a4af3f03"
+      "sha256": "7bbb5dfc3e7d207b83d051084216de3785aef5dc14ea32107c36425857028e61"
     },
     "bindings/torch_bindings_internal.h": {
-      "sha256": "408d92ef8c6219d88f74b5be82716da2861825b5927346e9b448ec3331e90937"
+      "sha256": "c84335ccea407064fde54bd69091a52f4dee337b473ed0405b5ddee5391fd4b8"
     },
     "bindings/torch_decode.cpp": {
-      "sha256": "5dc69c19fa0b2748867182f44e086bf92b3af5653845e772155ca2884eff0286"
+      "sha256": "84c2200f361da709f0fa2b15d7e53bddc4aa6975ad42cc8d3143df4fbfa2c783"
     },
     "bindings/torch_ingress.cpp": {
       "sha256": "12643a46f4b0f9ed678c1cf7021dfffa6f7d7ad58c898f408a3f938920d2b565"
     },
     "bindings/asc_e8_serving.cpp": {
-      "sha256": "41efccfedeeaf10a40569539c7a5b91837c67adc83e92f829b5017a857e86462"
+      "sha256": "61e11872f55bc7f062402fe4bddc0307b7e08deb875ea057615ccc169a5b02e5"
     }
   },
   "core_only": {

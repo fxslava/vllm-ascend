@@ -507,13 +507,14 @@ extern "C" __global__ __aicore__ void e8_fused_decode_fp32(
             (task.tiles && !task.last_rows) || task.lane != lane) continue;
         for (unsigned group = 0; group < groups; ++group) {
             const std::uint64_t job = std::uint64_t{lane} * groups + group;
+            const auto output_job = single_pass ? job * splits + split : job;
             ReaderTask(keys, values, offsets + task.offsets_index * sizeof(std::uint64_t),
                 query + job * kPaddedHeads * kChannels * sizeof(float),
-                output + (single_pass ? job * splits + split : job) * kHeads * kChannels * sizeof(bfloat16_t),
+                output + output_job * kHeads * kChannels * sizeof(bfloat16_t),
                 key_witness ? key_witness + task.witness_tile * kRows * kChannels * sizeof(bfloat16_t) : nullptr,
                 value_witness ? value_witness + task.witness_tile * kRows * kChannels * sizeof(bfloat16_t) : nullptr,
                 score_witness ? score_witness + (task.score_tile + std::uint64_t{group} * context_tiles) * kHeads * kRows * sizeof(float) : nullptr,
-                single_pass ? nullptr : workspace, stats, task.tiles, task.last_rows, scale, split, splits, job * kHeads, ub_base);
+                single_pass ? nullptr : workspace, stats, task.tiles, task.last_rows, scale, split, splits, output_job * kHeads, ub_base);
         }
     }
 }

@@ -109,27 +109,20 @@ __simt_vf__ __launch_bounds__(256) inline void Gather(
     __gm__ const float* padded_stats, __gm__ float* stats,
     std::uint32_t tokens, std::uint32_t heads, std::uint32_t kv_heads, std::uint64_t groups,
     std::uint32_t block, std::uint32_t grid) {
-    const DecodeLaunch launch{tokens, heads, kv_heads, 0, 0, 0, 0, 0, 0};
-    const ScratchLayout layout{0, 0, 0, 0, 0, 0, 0, groups, 0, 0};
-    const std::uint64_t thread = std::uint64_t{block} * kThreads + threadIdx.x;
-    const std::uint64_t stride = std::uint64_t{grid} * kThreads;
-    const auto group_heads = launch.heads / launch.kv_heads;
-    const auto elements = std::uint64_t{launch.tokens} * launch.heads * e8_decode::kChannels;
-    for (auto index = thread; index < elements; index += stride) {
-        const auto channel = index % e8_decode::kChannels;
-        const auto head = index / e8_decode::kChannels;
-        const auto token = head / launch.heads;
-        const auto query_head = head % launch.heads;
-        const auto lane = token * launch.kv_heads + query_head / group_heads;
-        const auto local_head = query_head % group_heads;
-        const auto padded_head = (lane * layout.groups + local_head / e8_decode::kHeads) *
-            e8_decode::kHeads + local_head % e8_decode::kHeads;
-        if (stats && channel == 0) {
-            const auto offset = padded_head * e8_decode::kStatStride;
-            asc_stcg(stats + head * 2, ReadGlobal(padded_stats + offset));
-            asc_stcg(stats + head * 2 + 1, ReadGlobal(padded_stats + offset + e8_decode::kStatBlock));
+    static_assert(kThreads == e8_decode::kChannels);
+    const auto channel = threadIdx.x;
+    const auto group_heads = heads / kv_heads;
+    const auto count = std::uint64_t{tokens} * heads;
+    for (std::uint64_t head = block; head < count; head += grid) {
+        const auto logical = static_cast<std::uint32_t>(head);
+        const auto lane = logical / group_heads;
+        const auto padded_head = lane * groups * e8_decode::kHeads + logical % group_heads;
+        if (stats && channel < 2) {
+            const auto offset = padded_head * e8_decode::kStatStride + channel * e8_decode::kStatBlock;
+            asc_stcg(stats + head * 2 + channel, ReadGlobal(padded_stats + offset));
         }
-        asc_stcg(output + index, ReadGlobal(padded + padded_head * e8_decode::kChannels + channel));
+        asc_stcg(output + head * e8_decode::kChannels + channel,
+            ReadGlobal(padded + padded_head * e8_decode::kChannels + channel));
     }
     asc_threadfence();
 }
