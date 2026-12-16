@@ -17,7 +17,18 @@ from vllm_ascend.attention.turboquant_config import (
     turboquant_quant_mode,
 )
 from vllm_ascend.attention.turboquant_layout import turboquant_enabled
-from vllm_ascend.turboquant.config import current_engine, freeze_launch, is_turboquant, resolve_launch
+from vllm_ascend.turboquant.config import LaunchConfig, current_engine, freeze_launch, is_turboquant, resolve_launch
+
+
+@dataclass(frozen=True)
+class _LaunchView:
+    """Expose one launch to legacy readers without copying or mutating the engine."""
+
+    engine: Any
+    _ascend_turboquant_launch: LaunchConfig
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.engine, name)
 
 
 class GQACodec(IntEnum):
@@ -103,6 +114,8 @@ class TurboQuantPlan:
         """Specialize execution geometry to the actual packed cache."""
         exact = getattr(spec, "uses_swa_sink", self.gqa.uses_exact_cache)
         window = getattr(spec, "precision_window", self.gqa.precision_window) if exact else 0
+        if window < 0 or (not exact and getattr(spec, "precision_window", 0)):
+            raise ValueError("TurboQuant precision window requires exact retention")
         codec = GQACodec(getattr(spec, "quant_mode", self.ops.quant_mode))
         if getattr(spec, "uses_e8", codec is GQACodec.E8):
             if hasattr(spec, "quant_mode") and codec is not GQACodec.E8:
@@ -124,6 +137,13 @@ class TurboQuantPlan:
         ops = self.ops if codec == self.gqa.codec else replace(self.ops, quant_mode=codec.value)
         return replace(self, gqa=policy, ops=ops, block_size=block)
 
+    def validate_dispatch(self, *, precision: bool, sink_tail: bool) -> None:
+        """Reject incompatible metadata before any cache write, including empty batches."""
+        if precision != (self.gqa.retention is Retention.PRECISION) or sink_tail != (
+            self.gqa.retention is Retention.SINK_TAIL
+        ):
+            raise ValueError("TurboQuant metadata disagrees with the resolved retention policy")
+
     def native_e8(self, probe: Callable[[TurboQuantOpsConfig], bool]) -> bool:
         return self.ops.uses_e8 and probe(self.ops)
 
@@ -139,14 +159,26 @@ def resolve_plan(config: Any) -> TurboQuantPlan:
     if isinstance(bound, TurboQuantPlan):
         return bound
     launch = resolve_launch(config)
+    snapshot = _LaunchView(config, launch)
     return TurboQuantPlan(
-        gqa=resolve_gqa(config),
+        gqa=resolve_gqa(snapshot),
         latent_cache=is_turboquant(config),
-        ops=TurboQuantOpsConfig.from_env(config),
+        ops=TurboQuantOpsConfig.from_launch(launch),
         validate_slots=launch.validate_slots,
         fia_version=launch.fia_version,
-        prefill=SwaSinkPrefillConfig.from_vllm_config(config),
+        prefill=SwaSinkPrefillConfig.from_vllm_config(snapshot),
     )
+
+
+def runtime_plan(config: Any, explicit: TurboQuantPlan | None = None) -> TurboQuantPlan:
+    """Respect explicit standalone injection while protecting bound engines."""
+    engine = current_engine(config)
+    bound = getattr(engine, "_ascend_turboquant_plan", None)
+    if explicit is None:
+        return resolve_plan(engine)
+    if isinstance(bound, TurboQuantPlan) and bound != explicit:
+        raise ValueError("TurboQuant runtime plan disagrees with bound engine")
+    return explicit
 
 
 def bind_plan(config: Any) -> TurboQuantPlan:
