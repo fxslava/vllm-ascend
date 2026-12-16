@@ -43,6 +43,8 @@ def test_engine_retention_controls_metadata(legacy):
 
 def test_conflicting_cache_modes():
     config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="turboquant_4bit_nc"))
-    with patch.dict(os.environ, {"ENABLE_TURBOQUANT": "1"}, clear=True):
-        with pytest.raises(ValueError, match="cache-dtype auto"):
-            bind_plan(config)
+    with (
+        patch.dict(os.environ, {"ENABLE_TURBOQUANT": "1"}, clear=True),
+        pytest.raises(ValueError, match="cache-dtype auto"),
+    ):
+        bind_plan(config)

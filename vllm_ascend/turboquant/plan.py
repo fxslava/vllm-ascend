@@ -37,7 +37,7 @@ class GQACodec(IntEnum):
     E8 = TURBOQUANT_E8_QUANT_MODE
 
 
-class Retention(str, Enum):
+class Retention(str, Enum):  # noqa: UP042 - Python 3.10 compatibility
     FULL = "full"
     PRECISION = "precision"
     SINK_TAIL = "sink_tail"
