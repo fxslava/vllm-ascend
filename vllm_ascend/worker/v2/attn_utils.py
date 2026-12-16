@@ -91,7 +91,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, group_layers
-from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import aligned_bytes
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import aligned_bytes as _align_up
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import resolve_plan
 from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import TurboQuantRuntime, allocate_pages, state_views
 from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
@@ -216,7 +216,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             checkpoints = policy.uses_exact_cache and not policy.precision_window and cache.enable_prefix_caching
             padding = spec.page_size_bytes if vllm_config.model_config.is_hybrid else None
             if padding and policy.uses_exact_cache:
-                padding = aligned_bytes(max(padding, cache.mamba_page_size_padded or 0))
+                padding = _align_up(max(padding, cache.mamba_page_size_padded or 0))
             spec = turboquant_cache_spec(
                 spec,
                 page_size_padded=padding,
@@ -251,7 +251,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             _align_hybrid_attention_page_sizes(kv_cache_spec)
             common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
             if any(isinstance(s, AscendTurboQuantAttentionSpec) for s in kv_cache_spec.values()):
-                common_page_size = aligned_bytes(common_page_size)
+                common_page_size = _align_up(common_page_size)
             for layer_name in attention_layer_names:
                 spec = kv_cache_spec[layer_name]
                 page_size_padded = (
@@ -771,7 +771,7 @@ def _allocate_sparse_c8_indexer_tensors(
 
     scale_dtype_size = torch.empty((), dtype=scale_dtype).element_size()
 
-    scale_offset = aligned_bytes(dsa_k_tensor_size, scale_dtype_size)
+    scale_offset = _align_up(dsa_k_tensor_size, scale_dtype_size)
     total_raw_size = scale_offset + dsa_k_scale_tensor_size
 
     sparse_c8_raw_tensor = _allocate_int8_cache_tensor(
