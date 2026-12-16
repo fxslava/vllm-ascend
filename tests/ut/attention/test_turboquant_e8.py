@@ -390,3 +390,74 @@ def test_e8_ops_fake_tensor_and_dynamo_fullgraph(monkeypatch):
     out, bf16, packet_bf16, packet_i8 = torch.compile(decode, backend="eager", fullgraph=True)(*args)
     assert torch.all(out == 5) and torch.all(bf16 == 7)
     assert torch.all(packet_bf16 == 9) and torch.all(packet_i8 == 11)
+
+
+@pytest.mark.parametrize("block_size", [0, 32, 192, 896, 2048])
+def test_e8_layout_and_prefill_reject_non_native_blocks(block_size):
+    with pytest.raises(ValueError, match="block size"):
+        e8_cache_shape(1, block_size, 2, 256)
+    with pytest.raises(ValueError, match="block size"):
+        e8.prepare_batch(
+            torch.tensor([[0]]),
+            torch.tensor([1]),
+            torch.tensor([1]),
+            num_tokens=1,
+            num_blocks=1,
+            block_size=block_size,
+            num_kv_heads=2,
+            device=torch.device("cpu"),
+            use_reader=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "lengths,prefill,match",
+    [
+        (torch.tensor([1.5]), [True], "integer vectors"),
+        (torch.tensor([[1]]), [False], "integer vectors"),
+        (torch.tensor([1]), [], "prefill flag"),
+    ],
+)
+def test_e8_metadata_rejects_malformed_live_rows(lengths, prefill, match):
+    with pytest.raises(ValueError, match=match):
+        e8.prepare_batch(
+            torch.tensor([[0]]),
+            lengths,
+            torch.tensor([1]),
+            num_tokens=1,
+            num_blocks=1,
+            block_size=128,
+            num_kv_heads=2,
+            device=torch.device("cpu"),
+            use_reader=True,
+            is_prefilling=prefill,
+        )
+
+
+def test_e8_encoder_validates_lut_and_handles_empty_prefill():
+    values = torch.empty(2, 0, 2, 256)
+    points, norms = turboquant_reference_cache.e8_encoder_codebook(values.device)
+    encode = turboquant_reference_cache.encode_e8_rotated_device
+    with pytest.raises(ValueError, match="codebook"):
+        encode(values, (points[:, :-1], norms[:-1]))
+    with pytest.raises(ValueError, match="codebook"):
+        encode(values, (points, norms.half()))
+    with pytest.raises(ValueError, match="D=256"):
+        encode(values[..., :128], (points, norms))
+    labels, scales = encode(values, (points, norms))
+    assert labels.shape == (2, 0, 2, 32)
+    assert scales.shape == (2, 0, 2)
+    assert scales.dtype == torch.float32
+
+
+def test_e8_decode_rejects_broadcast_scales_and_nibble_labels():
+    labels = torch.zeros(2, 32, dtype=torch.int16)
+    decode = turboquant_reference_cache.decode_e8_labels
+    with pytest.raises(ValueError, match="scale per row"):
+        decode(labels, torch.ones(1))
+    with pytest.raises(ValueError, match="FP32"):
+        decode(labels, torch.ones(2, dtype=torch.float16))
+    with pytest.raises(ValueError, match="16-bit labels"):
+        decode(labels.to(torch.int8), torch.ones(2))
+    with pytest.raises(ValueError, match="16-bit labels"):
+        decode(labels[:, :16], torch.ones(2))

@@ -80,6 +80,10 @@ def decode_e8_labels(
     labels: torch.Tensor, scales: torch.Tensor, *, dtype: torch.dtype = torch.bfloat16
 ) -> torch.Tensor:
     """Decode packet rows in cache basis using the SIMT component's rounding."""
+    if labels.dtype not in (torch.int16, torch.uint16) or labels.shape[-1:] != (E8_LABELS_PER_ROW,):
+        raise ValueError("E8 decoding requires 32 packed 16-bit labels per row")
+    if scales.dtype != torch.float32 or scales.shape != labels.shape[:-1] or scales.device != labels.device:
+        raise ValueError("E8 decoding requires one FP32 scale per row on the labels device")
     labels = labels.view(torch.int16) if labels.dtype == torch.uint16 else labels
     coordinates = e8_label_coordinates(labels).flatten(-2)
     values = (coordinates.to(torch.float32) * 0.5) * scales.unsqueeze(-1)
@@ -136,9 +140,21 @@ def encode_e8_rotated_device(
     workspace: TurboQuantPrefillWorkspace | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Search the packet codebook on the activation device, with bounded scratch space."""
+    if rotated.shape[-1:] != (E8_HEAD_SIZE,):
+        raise ValueError(f"E8 encoding requires D={E8_HEAD_SIZE} rotated rows")
+    points, negative_norms = codebook
+    if (
+        points.shape != (E8_LATTICE_DIMENSIONS, E8_CODEBOOK_SIZE)
+        or negative_norms.shape != (E8_CODEBOOK_SIZE,)
+        or points.device != rotated.device
+        or negative_norms.device != rotated.device
+        or points.dtype not in (torch.float32, torch.float64)
+        or negative_norms.dtype != points.dtype
+    ):
+        raise ValueError("E8 encoding requires a complete floating-point codebook on the activation device")
     inv_sqrt_head_size = E8_HEAD_SIZE**-0.5
     values = rotated.float().reshape(-1, E8_HEAD_SIZE) * inv_sqrt_head_size
-    groups = values.square().view(values.shape[0], 2, -1, E8_LATTICE_DIMENSIONS).unbind(2)
+    groups = values.square().view(values.shape[0], 2, E8_LABELS_PER_ROW // 2, E8_LATTICE_DIMENSIONS).unbind(2)
     squared_sum = groups[0]
     for group in groups[1:]:
         squared_sum = squared_sum + group
@@ -148,7 +164,6 @@ def encode_e8_rotated_device(
     scales = (squared_sum / E8_HEAD_SIZE).sqrt()
     scales = torch.where(scales == 0, 1.0, scales)
     normalized = (values / scales).view(-1, E8_LATTICE_DIMENSIONS)
-    points, negative_norms = codebook
     labels = torch.empty(normalized.shape[0], dtype=torch.int16, device=rotated.device)
     for start in range(0, normalized.shape[0], E8_SCORE_ROWS):
         queries = normalized[start : start + E8_SCORE_ROWS].to(points.dtype)

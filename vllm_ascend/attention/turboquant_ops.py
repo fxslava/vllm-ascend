@@ -349,10 +349,10 @@ class TurboQuantOpsAdapter:
         emulator: TurboQuantEmulator,
     ) -> None:
         """Demote a complete BF16 page using the device-resident E8 reference encoder."""
-        codebook = self._e8_encoder_codebook
-        if codebook is None or codebook[0].device != key.device:
-            codebook = self._e8_encoder_codebook = turboquant_reference_cache.e8_encoder_codebook(key.device)
-        turboquant_reference_cache.write_e8_block(key, value, key_cache, value_cache, destination, emulator, codebook)
+        self.prepare_e8_encoder(key.device)
+        turboquant_reference_cache.write_e8_block(
+            key, value, key_cache, value_cache, destination, emulator, self._e8_encoder_codebook
+        )
 
     def prepare_e8_encoder(self, device: torch.device) -> None:
         """Materialize the search codebook during warmup, before graph capture."""

@@ -456,6 +456,16 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 f"refused rather than attempted."
             )
 
+        if decode_enabled and TURBOQUANT_PLANES * self.num_kv_heads % TURBOQUANT_NZ_FP32_PER_BLOCK:
+            raise ValueError("TurboQuant fused decode requires aligned NZ scale slots. Use four KV heads per rank.")
+
+        if (
+            decode_enabled
+            and self.adapter.has_kernel(TURBOQUANT_OP_FUSED_DECODE)
+            and self.adapter.value_layout() is not TurboQuantValueLayout.NZ_TILED
+        ):
+            raise RuntimeError("TurboQuant fused decode requires a registered NZ writer for the packed cache")
+
     def _bind_codec_constants(self, layer: AttentionLayer, device: torch.device) -> TurboQuantEmulator:
         emulator = self.adapter.get_or_create_emulator(self.head_size, device)
         if self.emulator is not emulator:

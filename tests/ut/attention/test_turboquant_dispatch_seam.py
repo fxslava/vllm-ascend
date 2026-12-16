@@ -1299,8 +1299,9 @@ def test_a_reference_run_is_not_constrained_by_the_kernels(stages: tuple[TurboQu
         TurboQuantKernelStage.DECODE,
     ],
 )
-def test_every_kernel_pins_the_head_size(stage: TurboQuantKernelStage) -> None:
+def test_every_kernel_pins_the_head_size(stage: TurboQuantKernelStage, monkeypatch) -> None:
     """``kHeadSize`` in both writers, ``dim != kHeadSize`` in ``valid_launch``."""
+    monkeypatch.setattr(TurboQuantOpsAdapter, "has_kernel", lambda *args: False)
     _check(_geometry(stage))
     with pytest.raises(ValueError, match=r"head_size 256"):
         _check(_geometry(stage, head_size=128))
@@ -1317,10 +1318,20 @@ def test_both_writers_need_exactly_four_kv_heads(stage: TurboQuantKernelStage, n
         _check(_geometry(stage, num_kv_heads=num_kv_heads))
 
 
-@pytest.mark.parametrize("num_kv_heads", [1, 2, 3, 4, 8])
-def test_the_decode_tolerates_fewer_kv_heads_than_the_writers_need(num_kv_heads: int) -> None:
-    """``valid_launch`` refuses more than four, not fewer."""
-    _check(_geometry(TurboQuantKernelStage.DECODE, num_kv_heads=num_kv_heads))
+@pytest.mark.parametrize("num_kv_heads", [1, 2, 3, 5, 6, 7])
+def test_decode_rejects_unaligned_scale_slots(num_kv_heads: int) -> None:
+    with pytest.raises(ValueError, match="aligned NZ scale slots"):
+        _check(_geometry(TurboQuantKernelStage.DECODE, num_kv_heads=num_kv_heads))
+
+
+def test_fused_decode_requires_a_registered_nz_writer(monkeypatch):
+    state = _geometry(TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)
+    available = {TURBOQUANT_OP_FUSED_DECODE}
+    monkeypatch.setattr(state.adapter, "has_kernel", available.__contains__)
+    with pytest.raises(RuntimeError, match="registered NZ writer"):
+        _check(state)
+    available.add(TURBOQUANT_OP_RESHAPE_SCATTER)
+    _check(state)
 
 
 @pytest.mark.parametrize("num_kv_heads", [0, 9, 16])

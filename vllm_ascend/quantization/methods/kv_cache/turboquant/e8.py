@@ -17,6 +17,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_HEAD_SIZE,
     E8_LABELS_PER_ROW,
     E8_PACKET_ROWS,
+    e8_cache_shape,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import E8_PACKET_BYTES as E8_PACKET_BYTES
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import E8_SCALE_OFFSET as E8_SCALE_OFFSET
@@ -167,11 +168,13 @@ def prepare_batch(
     """Prepare valid physical packet IDs and aligned reader offsets from the scheduler's CPU mirrors."""
     if any(x.device.type != "cpu" for x in (block_table, seq_lens, query_lens)):
         raise ValueError("E8 metadata requires CPU block-table and length mirrors")
-    if block_size <= 0 or block_size % E8_PACKET_ROWS or num_blocks <= 0 or num_kv_heads <= 0 or num_tokens < 0:
+    if num_blocks <= 0 or num_tokens < 0:
         raise ValueError("Invalid E8 cache geometry")
     if block_table.ndim != 2 or block_table.dtype not in (torch.int32, torch.int64):
         raise ValueError("E8 block tables must be two-dimensional integer tensors")
-    tiles_per_block = block_size // E8_PACKET_ROWS
+    if any(x.ndim != 1 or x.dtype not in (torch.int32, torch.int64) for x in (seq_lens, query_lens)):
+        raise ValueError("E8 sequence and query lengths must be integer vectors")
+    _, tiles_per_block, _, _ = e8_cache_shape(num_blocks, block_size, num_kv_heads, E8_HEAD_SIZE)
     if num_blocks * tiles_per_block * num_kv_heads * E8_PACKET_BYTES > torch.iinfo(torch.int64).max:
         raise ValueError("E8 cache byte offsets exceed INT64 capacity")
     tile_capacity = block_table.size(1) * tiles_per_block
@@ -205,6 +208,8 @@ def prepare_batch(
         chunks.append(packet_ids.reshape(-1))
         uploaded_words += packet_ids.numel()
         offset_width = 0
+        if is_prefilling is not None and request >= len(is_prefilling):
+            raise ValueError(f"E8 live request {request} requires a prefill flag")
         masked_prefill = is_prefilling is not None and is_prefilling[request]
         if use_reader and not masked_prefill and query_end - query_start == 1 and reader_supports_tiles(tiles):
             max_reader_tiles = max(tiles, max_reader_tiles)
