@@ -16,7 +16,7 @@ from vllm_ascend.compilation.acl_graph import (
     weak_ref_workspaces,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import AscendTurboQuantAttentionSpec, is_circular_kv_cache_spec
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
@@ -57,6 +57,8 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 if layer_name in runner_only_attn_layers:
                     continue
                 kv_cache = static_forward_context[layer_name].kv_cache
+                if isinstance(group.kv_cache_spec, AscendTurboQuantAttentionSpec):
+                    kv_cache = static_forward_context[layer_name].impl.get_kv_cache_block_views(kv_cache)
                 if cache_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
                     kv_cache = kv_cache[:3]
                 layer_caches[layer_name] = kv_cache

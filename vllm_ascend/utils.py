@@ -46,6 +46,8 @@ from vllm_ascend.device.device_config import (  # noqa: F401
     is_950,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
+from vllm_ascend.turboquant.config import TURBOQUANT_KV_CACHE_DTYPE as TURBOQUANT_KV_CACHE_DTYPE
+from vllm_ascend.turboquant.config import turboquant_enabled as turboquant_enabled
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -257,6 +259,28 @@ def model_uses_kpool_indexer(model_config: Any | None) -> bool:
     independent of the LightningIndexer layout used by other SFA models.
     """
     return any(hasattr(getattr(model_config, attr, None), "index_kpool") for attr in ("hf_text_config", "hf_config"))
+
+
+def get_sparse_index_kpool(model_config: Any | None) -> int | None:
+    """Return the active sparse index-kpool ratio, if configured.
+
+    Public twin of ``patch_mamba_config._get_sparse_index_kpool``: the
+    platform's TurboQuant block-size rounding
+    (:meth:`NPUPlatform.update_block_size_for_backend`) needs the ratio without
+    importing the patch module -- importing it registers the mamba-config
+    override as a side effect, which the 310P hardware profile must not see.
+    """
+    for config_name in ("hf_text_config", "hf_config"):
+        config = getattr(model_config, config_name, None)
+        if config is None or getattr(config, "index_topk", None) is None:
+            continue
+        if not hasattr(config, "index_kpool"):
+            continue
+        index_kpool = config.index_kpool
+        if not isinstance(index_kpool, int) or index_kpool <= 1:
+            raise ValueError("Sparse index-kpool models require index_kpool to be an integer greater than 1.")
+        return index_kpool
+    return None
 
 
 def model_uses_sfa_sparse(model_config: Any | None) -> bool:
@@ -2064,3 +2088,8 @@ def _is_glm_model(model_config) -> bool:
     hf_text_config = getattr(model_config, "hf_text_config", None)
     model_type = getattr(hf_text_config, "model_type", "") or ""
     return "glm" in str(model_type).lower()
+
+
+# The C++ adapter requires block_size % 16 == 0: 16 is the kernel's strip
+# height (the DaVinci M0 fractal), so a page must be a whole number of strips.
+TURBOQUANT_BLOCK_SIZE_MULTIPLE = 16

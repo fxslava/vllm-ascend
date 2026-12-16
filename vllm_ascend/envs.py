@@ -48,6 +48,13 @@ def _bool_env(name: str, default: bool) -> bool:
 # begin-env-vars-definition
 
 
+def _strict_binary_env(name: str, default: str = "0") -> bool:
+    value = os.getenv(name, default)
+    if value not in {"0", "1"}:
+        raise ValueError(f"{name} must be either '0' or '1', got {value!r}")
+    return value == "1"
+
+
 def _turboquant_quant_mode() -> int:
     """Resolve the serving spelling and its legacy alias without hiding conflicts."""
     modes = {"0": 0, "UNIFORM": 0, "1": 1, "INT4": 1, "LM4": 1, "2": 2, "E8": 2}
@@ -110,20 +117,80 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
-    # Non-sensitive TurboQuant launch options. Disabled by default (1 enables GQA).
+    # Size the full-attention KV cache for the TurboQuant 4-bit layout: three
+    # planes out of one page budget (packed keys, packed values, burst-aligned
+    # fp32 scales) instead of two unpacked activation-dtype planes. 0 (default):
+    # off. 1: on. On a hybrid model this also keeps the full-attention layers
+    # out of the Mamba shared KVCacheTensor -- see
+    # vllm_ascend/patch/platform/patch_mamba_config.py. The ingestion operators
+    # (torch.ops.turboquant_ops.npu_turboquant_reshape_and_cache_a8 and
+    # ..._reshape_scatter_aiv) exist only in an Ascend 950 build; this flag does
+    # not conjure them on other hardware, and the backend falls back to
+    # its PyTorch golden model when they are absent.
     "ENABLE_TURBOQUANT": lambda: os.getenv("ENABLE_TURBOQUANT", "0") == "1",
-    # Uniform (0, default), LM4 (1), or E8 (2). Both spellings must agree.
+    # Check every slot the TurboQuant writer is handed before the launch: that
+    # each 16-token strip starts on a 16-aligned slot and is consecutive, which
+    # is what lets the kernel derive a strip's page and in-page offset from its
+    # first slot alone. 0 (default): off. 1: on. The values live on the device,
+    # so the check costs a device-to-host copy and a synchronisation on every
+    # cache write of every layer -- diagnostic only, never a serving default.
+    # Also checks live write slots against request positions and block tables
+    # in the TurboQuant metadata builder, before length/tiling uploads. A
+    # mismatch reports its request, position and expected/actual physical slot.
+    # C++ validate_slots() additionally checks the batch writer's strip layout.
+    "VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS": lambda: bool(int(os.getenv("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS", "0"))),
+    # The codebook the TurboQuant writers quantise on and the fused decode
+    # reconstructs with. 0 (default): the uniform mid-rise grid. 1: the
+    # 16-level Lloyd-Max codebook of a unit Gaussian (each centroid rounded to
+    # fp8 e4m3), quantised at each row's own RMS -- the writers' quant_mode 1
+    # and the fused decode's DecodeUnpack::kLloydMaxLut. The two sides must
+    # agree: a cache written at one quant_mode and decoded at the other
+    # produces plausible-looking wrong numbers. 2: E8 with 64-row packets
+    # containing UINT16 labels and embedded FP32 scales. E8 device writes use
+    # the warmed device codebook search followed by native packet scatter;
+    # E8 readers also accept host-packed packets.
+    # TURBOQUANT_QUANT_MODE avoids core vLLM's VLLM_* environment namespace.
+    # Valid values (case insensitive): 0/UNIFORM (default), 1/INT4/LM4, 2/E8.
+    # Not sensitive. Keep the legacy alias for existing launchers; conflicting
+    # settings are errors. Use --kv-cache-dtype auto and ENABLE_TURBOQUANT=1;
+    # standalone live E8 requires registered packet scatter/decode operators
+    # and TURBOQUANT_KERNEL_STAGES=scatter,decode. The optional
+    # additional_config.turboquant_hybrid enables full attention with a sliding precision window.
     "TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
     "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
-    # Optional native stages (none, all, or comma-separated stages) and operator namespace.
+    # Log each TurboQuant dispatch with tensor shape, stride, dtype, device and
+    # contiguity, plus phase begin/end host timing and profiler ranges outside
+    # graph capture. No device synchronization. 0 (default): off. 1: on;
+    # diagnostic only, not for serving. Not sensitive.
+    "VLLM_ASCEND_TURBOQUANT_TRACE": lambda: _strict_binary_env("VLLM_ASCEND_TURBOQUANT_TRACE"),
+    # Legacy TurboQuant settings: preserve the existing names for callers.
+    # Kernel stages: none (default), all, on/off, 1/0, or comma-separated
+    # rotate, quantize, scatter, gather, dequantize, reshape_and_cache, decode.
+    # Not sensitive; selects custom operators in the attention dispatch path.
     "TURBOQUANT_KERNEL_STAGES": lambda: os.getenv("TURBOQUANT_KERNEL_STAGES", "none"),
+    # Custom operator namespace. Default: turboquant_ops; any registered torch
+    # operator namespace is valid. Not sensitive.
     "TURBOQUANT_OPS_NAMESPACE": lambda: os.getenv("TURBOQUANT_OPS_NAMESPACE", "turboquant_ops"),
-    # Slot validation (0/1, default off) and FIA version override (default auto).
-    "VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS": lambda: _bool_env("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS", False),
+    # Inference trace export. Default: 0 (disabled). 1/true/yes/on enable it
+    # (case insensitive); other values disable it. Not sensitive. Diagnostic
+    # only: selects the profiler for the execution device, outside capture.
+    "TURBOQUANT_PROFILE": lambda: os.getenv("TURBOQUANT_PROFILE", "0").strip().lower() in {"1", "true", "yes", "on"},
+    # Dense NPU attention API: auto (default), v1 or v2. Other values retain
+    # automatic detection for compatibility. Not sensitive.
     "TURBOQUANT_FIA_VERSION": lambda: os.getenv("TURBOQUANT_FIA_VERSION", "auto"),
 }
 
 # end-env-vars-definition
+
+
+def register_turboquant_envs(environment_variables: dict[str, Callable[[], Any]]) -> None:
+    """Let core vLLM recognize the legacy mode alias when the plugin loads.
+
+    Register only our known alias, preserving unknown-variable diagnostics for
+    misspelled options. New launchers should use TURBOQUANT_QUANT_MODE instead.
+    """
+    name = "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"
+    environment_variables.setdefault(name, env_variables[name])
 
 
 def __getattr__(name: str):

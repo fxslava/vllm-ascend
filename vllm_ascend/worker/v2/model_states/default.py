@@ -663,6 +663,9 @@ class AscendModelState(DefaultModelState):
         self._decoder_replay_common_metadata = {}
         xlite_cfg: XliteGraphConfig | None = getattr(get_ascend_config(), "xlite_graph_config", None)
         self.attn_metadata = build_metadata(
+            turboquant_request_ids=input_batch.req_ids[:num_actual_reqs]
+            if hasattr(kv_cache_config, "turboquant_runtime")
+            else None,
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_actual_reqs=num_actual_reqs,
