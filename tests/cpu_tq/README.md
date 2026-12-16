@@ -2,13 +2,14 @@
 
 Run from the repository root in an isolated Python process. The tested Python
 3.12 environment uses torch 2.15.0, transformers 5.27.1 and pytest 9.2.0.
-Use a local Hugging Face snapshot of Qwen/Qwen3.5-2B. The verified revision
+The [CPU coverage audit](AUDIT.md) lists the offline tests and gaps.
+Only the inference commands need a local Hugging Face snapshot of Qwen/Qwen3.5-2B. The verified revision
 was 15852e8c16360a2fea060d615a32b45270f8a8fc.
 
 ```powershell
 $python = 'C:\Ascend\r34-env\Scripts\python.exe'
 $model = 'C:\models\Qwen3.5-2B'
-& $python -m pytest --noconftest -q tests/ut/attention/test_tq_plan_codec.py tests/ut/attention/test_cpu_tq_runtime.py tests/ut/attention/test_cpu_tq_qwen.py
+& $python -m pytest --noconftest -q tests/ut/attention/test_cpu_tq_contracts.py tests/ut/attention/test_tq_plan_codec.py tests/ut/attention/test_cpu_tq_runtime.py tests/ut/attention/test_cpu_tq_qwen.py
 $env:ENABLE_TURBOQUANT = '1'
 $env:TURBOQUANT_QUANT_MODE = 'LM4'
 & $python -m tests.cpu_tq.qwen $model

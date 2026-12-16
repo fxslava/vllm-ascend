@@ -13,6 +13,7 @@ standalone = "vllm_ascend" not in previous
 if standalone:
     sys.modules["vllm_ascend"] = package
 try:
+    from vllm_ascend.attention import turboquant_config, turboquant_layout
     from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
     from vllm_ascend.attention.turboquant_layout import turboquant_page_size_bytes
     from vllm_ascend.turboquant.plan import GQACodec, Retention, bind_plan, resolve_plan
@@ -24,4 +25,13 @@ finally:
 
 del previous
 
-__all__ = ["GQACodec", "Retention", "TurboQuantEmulator", "bind_plan", "resolve_plan", "turboquant_page_size_bytes"]
+__all__ = [
+    "GQACodec",
+    "Retention",
+    "TurboQuantEmulator",
+    "bind_plan",
+    "resolve_plan",
+    "turboquant_config",
+    "turboquant_layout",
+    "turboquant_page_size_bytes",
+]

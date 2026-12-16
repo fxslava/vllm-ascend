@@ -67,3 +67,19 @@ class TestCpuRuntime(unittest.TestCase):
             cache.update(0, key, key.double())
         keys, _ = cache.update(0, -key, key)
         torch.testing.assert_close(keys, torch.cat([key, -key], dim=2))
+
+    def test_masked_mixed_rows(self):
+        # One decode query and two prefill queries with different visible prefixes.
+        # Masks are supplied explicitly. This tests attention, not metadata construction.
+        query = torch.zeros(1, 2, 3, 1)
+        key = torch.zeros(1, 1, 4, 1)
+        value = torch.tensor([[[[2.0], [4.0], [10.0], [20.0]]]])
+        mask = torch.tensor([[True, True, False, False], [False, False, True, False], [False, False, True, True]])
+        with cpu_runtime() as outer:
+            with cpu_runtime() as inner:
+                actual = inner.attention(query, key, value, attn_mask=mask, enable_gqa=True)
+            self.assertIs(sys.modules["torch_npu"], outer)
+            self.assertIs(sys.modules["torch_npu.npu"], torch.npu)
+            torch.testing.assert_close(actual, torch.tensor([3.0, 10.0, 15.0]).view(1, 1, 3, 1).expand_as(query))
+            with self.assertRaisesRegex(ValueError, "CPU"):
+                outer.attention(query, key, value, attn_mask=mask.to("meta"))
