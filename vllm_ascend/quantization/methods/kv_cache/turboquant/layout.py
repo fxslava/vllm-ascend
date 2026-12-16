@@ -244,8 +244,8 @@ def turboquant_plane_views(
     )
 
 
-def aligned_bytes(size: int, alignment: int = TURBOQUANT_GM_BURST_BYTES) -> int:
-    return -(-size // alignment) * alignment
+def aligned_bytes(value: int, alignment: int = TURBOQUANT_GM_BURST_BYTES) -> int:
+    return -(-value // alignment) * alignment
 
 
 def hybrid_page_bytes(config: Any, block_size: int, element_bytes: int) -> int:

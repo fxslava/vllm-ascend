@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
-
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -12,7 +9,7 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 
-from vllm_ascend.patch.worker import patch_model_runner  # noqa: F401
+from vllm_ascend.patch.worker import patch_model_runner
 
 
 def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
@@ -52,6 +49,7 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     runner.cache_config.kv_sharing_fast_prefill = False
     runner.jit_warmup_registry.activate.side_effect = nullcontext
     runner.compilation_config.static_forward_context = context
+    runner.vllm_config.additional_config = {}
     runner.vllm_config.compilation_config = runner.compilation_config
     runner.vllm_config.cache_config.get_resolved_kv_cache_layout.return_value = KVCacheLayout.BLHNC
     runner.vllm_config.aux_output_config.enabled = False
@@ -192,8 +190,6 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     runner.vocab_size = 16
     runner.max_model_len = 128
     runner.cache_config.kv_sharing_fast_prefill = False
-    # MagicMock makes aux_output_config.enabled truthy by default; disable it so
-    # the test exercises the KV-connector path only (main-only branch).
     runner.vllm_config.aux_output_config.enabled = False
     runner.jit_warmup_registry.activate.side_effect = nullcontext
     stale_trackers = [torch.empty(3, dtype=torch.int32)]
@@ -209,9 +205,6 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         return caches
 
     def initialize_model_state(resolved_config, block_tables):
-        # Align-mode Mamba copies index persistent request slots. Passing the
-        # batch-ordered input tables here would silently corrupt reordered
-        # requests, while skipping this hook leaves the first request unready.
         assert resolved_config is runner.kv_cache_config
         assert block_tables is persistent_tables
         assert block_tables is not persistent_tables.input_block_tables
@@ -224,7 +217,6 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         registration_order.append("connector")
 
     def collect_initialized_trackers(*_args):
-        # Model-state initialization can replace the tracker tensors.
         assert registration_order[-1] == "model_state"
         return trackers
 
@@ -277,7 +269,6 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     runner.vocab_size = 16
     runner.max_model_len = 128
     runner.cache_config.kv_sharing_fast_prefill = False
-    # Mirror of the case above: exercise the AuxOutput branch only.
     runner.vllm_config.aux_output_config.enabled = True
     connector = MagicMock()
     runner.aux_output_connector = None
@@ -300,10 +291,6 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=False)
 
-    # The initializer deep-copies the config, so assert against the resolved one
-    # (identity shortcut) instead of comparing the original object by value.
-    # Main creates the connector without the KV-cache config and
-    # initializes its storage once the layout is resolved.
     get_aux.assert_called_once_with(runner.model, runner.vllm_config)
     connector.initialize_output_storage.assert_called_once_with(runner.kv_cache_config)
     assert runner.aux_output_connector is connector

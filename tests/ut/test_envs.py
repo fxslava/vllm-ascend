@@ -1,19 +1,6 @@
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# This file is a part of the vllm-ascend project.
-
 import inspect
 import os
+from unittest.mock import patch
 
 import vllm_ascend.envs as envs_ascend
 from tests.ut.base import TestBase
@@ -29,12 +16,18 @@ def _boolean_env_var_names() -> set[str]:
     return {name for name, handler in envs_ascend.env_variables.items() if "_bool_env(" in inspect.getsource(handler)}
 
 
+TURBOQUANT_MODE_VARS = ("TURBOQUANT_QUANT_MODE", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE")
+
+
 class TestEnvVariables(TestBase):
     def setUp(self):
         self.env_vars = list(envs_ascend.env_variables.keys())
         self.boolean_vars = _boolean_env_var_names()
 
+    @patch.dict(os.environ)
     def test_env_vars_behavior(self):
+        for name in TURBOQUANT_MODE_VARS:
+            os.environ.pop(name, None)
         for var_name in self.env_vars:
             with self.subTest(var=var_name):
                 original_val = os.environ.get(var_name)
@@ -46,7 +39,9 @@ class TestEnvVariables(TestBase):
                     self.assertEqual(getattr(envs_ascend, var_name), var_handler())
 
                     handler_source = inspect.getsource(var_handler)
-                    if var_name in self.boolean_vars or "_strict_binary_env(" in handler_source:
+                    if var_name in TURBOQUANT_MODE_VARS:
+                        test_vals = ["UNIFORM", "LM4", "E8"]
+                    elif var_name in self.boolean_vars or "_strict_binary_env(" in handler_source:
                         test_vals = ["1", "0"]
                     elif "int(" in handler_source or "_positive_int_env(" in handler_source:
                         test_vals = ["123", "456"]
@@ -70,20 +65,14 @@ class TestEnvVariables(TestBase):
                 getattr(envs_ascend, var_name)
 
     def test_boolean_env_parsing_and_invalid_values(self):
-        # Only 0/1 are accepted; every other value must fail loudly.
         rejected = ["true", "false", "yes", "no", "on", "off", "2", "enabled"]
-        # The expected defaults are spelled out on purpose: deriving them from
-        # the implementation would let a wrong default still pass the assertions
-        # below.
         expected_defaults = {"COMPILE_CUSTOM_KERNELS": True, "VERBOSE": False}
-        # Fail loudly if a boolean variable is added without covering it here.
         self.assertEqual(set(expected_defaults), self.boolean_vars)
 
         for var_name, expected_default in expected_defaults.items():
             with self.subTest(var=var_name):
                 original_val = os.environ.get(var_name)
                 try:
-                    # Accepted values, including surrounding whitespace.
                     os.environ[var_name] = "1"
                     self.assertIs(getattr(envs_ascend, var_name), True)
                     os.environ[var_name] = "0"
@@ -91,15 +80,11 @@ class TestEnvVariables(TestBase):
                     os.environ[var_name] = " 1 "
                     self.assertIs(getattr(envs_ascend, var_name), True)
 
-                    # Unset and empty values (the latter is common with
-                    # `export VAR=`) must both yield the documented default.
                     os.environ.pop(var_name, None)
                     self.assertIs(getattr(envs_ascend, var_name), expected_default)
                     os.environ[var_name] = ""
                     self.assertIs(getattr(envs_ascend, var_name), expected_default)
 
-                    # Everything else is rejected, and the error names the
-                    # variable so users can locate the offending export.
                     for val in rejected:
                         os.environ[var_name] = val
                         with self.assertRaises(ValueError) as ctx:
