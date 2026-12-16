@@ -26,6 +26,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 # the live writer gate and needs real hardware.
 DEVICE_FREE_TESTS = (
     "test_turboquant_op_schemas.py",
+    "test_turboquant_swa_sink_ownership.py",
     "test_turboquant_v2_runtime.py",
     "test_swa_sink_prefill.py",
     "test_turboquant_resolution.py",
