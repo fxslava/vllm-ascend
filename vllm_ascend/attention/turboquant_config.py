@@ -12,7 +12,7 @@ import torch
 
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
 from vllm_ascend.attention.turboquant_layout import TURBOQUANT_E8_QUANT_MODE as TURBOQUANT_E8_QUANT_MODE
-from vllm_ascend.turboquant.config import resolve_launch, turboquant_quant_mode
+from vllm_ascend.turboquant.config import LaunchConfig, resolve_launch, turboquant_quant_mode
 
 TURBOQUANT_PI_SEED: Final[int] = 0x5F3759DF
 
@@ -108,6 +108,9 @@ TURBOQUANT_HYBRID_CONFIG_KEY: Final[str] = "turboquant_hybrid"
 
 def turboquant_hybrid_enabled(vllm_config: Any) -> bool:
     """Whether the worker needs request-private exact KV storage."""
+    policy = getattr(getattr(vllm_config, "_ascend_turboquant_plan", None), "gqa", None)
+    if isinstance(getattr(policy, "uses_exact_cache", None), bool):
+        return policy.uses_exact_cache
     additional_config = getattr(vllm_config, "additional_config", None)
     if additional_config is None:
         return False
@@ -124,10 +127,13 @@ def turboquant_hybrid_enabled(vllm_config: Any) -> bool:
 
 def turboquant_precision_window(vllm_config: Any) -> int:
     """Resolve the live ring size, clipping the allocation to the context limit."""
+    policy = getattr(getattr(vllm_config, "_ascend_turboquant_plan", None), "gqa", None)
+    if isinstance(getattr(policy, "precision_window", None), int):
+        return policy.precision_window
     if not turboquant_hybrid_enabled(vllm_config) or vllm_config.additional_config.get("turboquant_legacy_sink_tail"):
         return 0
     policy = SwaSinkPrefillConfig.from_vllm_config(vllm_config)
-    window = policy.swa_window if policy.enabled else SwaSinkPrefillConfig().swa_window
+    window = policy.swa_window if policy.enabled else SwaSinkPrefillConfig.swa_window
     return min(window, getattr(vllm_config.model_config, "max_model_len", window))
 
 
@@ -176,7 +182,10 @@ class TurboQuantOpsConfig:
 
     @classmethod
     def from_env(cls, vllm_config: Any = None) -> TurboQuantOpsConfig:
-        launch = resolve_launch(vllm_config)
+        return cls.from_launch(resolve_launch(vllm_config))
+
+    @classmethod
+    def from_launch(cls, launch: LaunchConfig) -> TurboQuantOpsConfig:
         stage_selection = launch.kernel_stages.strip().lower()
         if stage_selection in ("", "none", "0", "off"):
             kernel_stages: frozenset[TurboQuantKernelStage] = frozenset()

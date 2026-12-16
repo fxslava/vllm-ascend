@@ -43,7 +43,7 @@ class SwaSinkPrefillConfig:
             return prefill
         additional = getattr(config, "additional_config", None)
         if additional is None:
-            return cls()
+            return cls(_gqa=turboquant_enabled(config))
         if not isinstance(additional, dict):
             raise TypeError("additional_config must be a dictionary")
         raw = additional.get(SWA_SINK_PREFILL_CONFIG_KEY, {})

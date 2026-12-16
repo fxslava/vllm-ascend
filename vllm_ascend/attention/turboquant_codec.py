@@ -30,14 +30,14 @@ from vllm_ascend.attention.turboquant_config import (
     TURBOQUANT_NIBBLE_MIN,
     TURBOQUANT_PI_SEED,
     TURBOQUANT_TABLE_DTYPE,
-    turboquant_quant_mode,
+    TurboQuantOpsConfig,
 )
 from vllm_ascend.attention.turboquant_layout import (
     TURBOQUANT_GROUP,
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_PLANES,
 )
-from vllm_ascend.turboquant.plan import TurboQuantPlan
+from vllm_ascend.turboquant.plan import TurboQuantPlan, resolve_plan
 
 # Bound the [rows, channels, thresholds] FP32 comparison scratch while batching
 # the reference encoder's NPU launches across token/head rows.
@@ -87,12 +87,16 @@ class TurboQuantEmulator:
         groups = head_size // group
         if groups & (groups - 1):
             raise ValueError(f"head_size / group = {groups} must be a power of two: the outer factor is H_{groups}")
+        if plan is None:
+            plan = (
+                resolve_plan(None)
+                if quant_mode is None
+                else TurboQuantPlan.from_ops(TurboQuantOpsConfig(quant_mode=quant_mode))
+            )
+        elif quant_mode is not None and quant_mode != plan.ops.quant_mode:
+            raise ValueError("TurboQuant emulator mode disagrees with plan")
         self.plan = plan
-        if plan is not None:
-            if quant_mode is not None and quant_mode != plan.ops.quant_mode:
-                raise ValueError("TurboQuant emulator mode disagrees with plan")
-            quant_mode = plan.ops.quant_mode
-        self.quant_mode = turboquant_quant_mode() if quant_mode is None else quant_mode
+        self.quant_mode = plan.ops.quant_mode
         self.head_size: Final[int] = head_size
         self.group: Final[int] = group
         self.groups: Final[int] = groups
