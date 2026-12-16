@@ -8,8 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.turboquant.plan import GQACodec, bind_plan, resolve_plan
+from tests.cpu_tq.policy import GQACodec, TurboQuantEmulator, bind_plan, resolve_plan
 
 
 @pytest.mark.parametrize("mode", ["UNIFORM", "LM4"])
@@ -28,6 +27,8 @@ def test_frozen_plan_codec(mode):
 
 def test_conflicting_cache_modes():
     config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="turboquant_4bit_nc"))
-    with patch.dict(os.environ, {"ENABLE_TURBOQUANT": "1"}, clear=True):
-        with pytest.raises(ValueError, match="cache-dtype auto"):
-            bind_plan(config)
+    with (
+        patch.dict(os.environ, {"ENABLE_TURBOQUANT": "1"}, clear=True),
+        pytest.raises(ValueError, match="cache-dtype auto"),
+    ):
+        bind_plan(config)

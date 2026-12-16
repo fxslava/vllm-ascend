@@ -138,7 +138,7 @@ def turboquant_e8_precision_enabled(vllm_config: Any) -> bool:
     )
 
 
-class TurboQuantKernelStage(str, Enum):
+class TurboQuantKernelStage(str, Enum):  # noqa: UP042 - Python 3.10 compatibility
     ROTATE = "rotate"
     QUANTIZE = "quantize"
     SCATTER = "scatter"
@@ -148,13 +148,13 @@ class TurboQuantKernelStage(str, Enum):
     DECODE = "decode"
 
 
-class TurboQuantValueLayout(str, Enum):
+class TurboQuantValueLayout(str, Enum):  # noqa: UP042 - Python 3.10 compatibility
     TOKEN_MAJOR = "token_major"
     CHANNEL_MAJOR = "channel_major"
     NZ_TILED = "nz_tiled"
 
 
-class TurboQuantIngestionPhase(str, Enum):
+class TurboQuantIngestionPhase(str, Enum):  # noqa: UP042 - Python 3.10 compatibility
     PREFILL = "prefill"
     DECODE = "decode"
 

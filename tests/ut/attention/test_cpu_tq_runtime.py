@@ -14,17 +14,16 @@ class TestCpuRuntime(unittest.TestCase):
     def test_scoped_shim(self):
         previous = sys.modules.get("torch_npu")
         previous_npu = getattr(torch, "npu", None)
-        with self.assertRaisesRegex(RuntimeError, "cleanup"):
-            with cpu_runtime() as runtime:
-                self.assertIs(importlib.import_module("torch_npu"), runtime)
-                self.assertIs(importlib.import_module("torch_npu.npu"), torch.npu)
-                self.assertEqual(runtime.device, torch.device("cpu"))
-                self.assertFalse(torch.npu.is_available())
-                stream = torch.npu.Stream()
-                with torch.npu.stream(stream):
-                    self.assertIs(torch.npu.current_stream(), stream)
-                    torch.npu.synchronize()
-                raise RuntimeError("cleanup")
+        with self.assertRaisesRegex(RuntimeError, "cleanup"), cpu_runtime() as runtime:
+            self.assertIs(importlib.import_module("torch_npu"), runtime)
+            self.assertIs(importlib.import_module("torch_npu.npu"), torch.npu)
+            self.assertEqual(runtime.device, torch.device("cpu"))
+            self.assertFalse(torch.npu.is_available())
+            stream = torch.npu.Stream()
+            with torch.npu.stream(stream):
+                self.assertIs(torch.npu.current_stream(), stream)
+                torch.npu.synchronize()
+            raise RuntimeError("cleanup")
         self.assertIs(sys.modules.get("torch_npu"), previous)
         self.assertIs(getattr(torch, "npu", None), previous_npu)
 
