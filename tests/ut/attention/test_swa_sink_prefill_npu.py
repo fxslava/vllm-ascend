@@ -29,6 +29,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.reference_cache import
 @pytest.mark.parametrize("mode", ["off", "only", "LM4", "E8"])
 @pytest.mark.parametrize("context,queries", [(7, 7), (129, 129), (513, 513), (513, 129), (513, 1)])
 def test_swa_sink_prefill_fia_accuracy(monkeypatch, mode, context, queries):
+    monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4" if mode == "LM4" else "0")
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
     generator = torch.Generator().manual_seed(context + queries)
@@ -79,6 +80,7 @@ def test_swa_sink_prefill_fia_accuracy(monkeypatch, mode, context, queries):
 @pytest.mark.parametrize("codec", [1, 2])
 def test_precision_window_fia_on_device(monkeypatch, codec):
     """Use real FIA and device cache operations, with only the engine configuration stubbed."""
+    monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", str(codec))
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode" if codec == 2 else "none")
@@ -132,6 +134,7 @@ def test_precision_window_fia_on_device(monkeypatch, codec):
     [([0, 1, 65, 129], 1, 128, 3), ([0, 63, 128, 257], 3, 128, 3), ([63, 65, 1024, 1025], 3, 1024, 73)],
 )
 def test_native_precision_e8(monkeypatch, histories, splits, block, window):
+    monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "2")
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")

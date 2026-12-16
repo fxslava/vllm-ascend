@@ -24,6 +24,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TurboQuantOpsConfig, TurboQuantValueLayout
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import e8_cache_shape
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import validate_gqa
 from vllm_ascend.quantization.methods.kv_cache.turboquant.reference_cache import decode_e8_labels
 
@@ -538,18 +539,19 @@ def test_e8_mixed_batch_preserves_decode_reader():
     backend.adapter = SimpleNamespace(read_e8_packets=Mock(return_value=torch.ones(3, 2, 256, dtype=torch.bfloat16)))
     backend._run_dense_attention = lambda **kwargs: _fia(scale=backend.scale, **kwargs)
     backend._e8_fused_attention = Mock(side_effect=lambda q, cache, req, buffers, out: out.fill_(2))
+    block_size = 256
     buffers = SwaSinkPrefillBuffers(SwaSinkPrefillConfig(True, 3, 7), 129, torch.device("cpu"))
     plan = buffers.build([1, 4], [129, 3], 1, 4, True)
     ids = torch.zeros(1, 2, dtype=torch.int64)
     decode = e8.E8RequestPlan(0, 1, 129, ids, torch.zeros(1))
     prefill = e8.E8RequestPlan(1, 4, 3, ids, None)
     metadata = SimpleNamespace(
-        turboquant_e8_batch=e8.E8BatchPlan((decode, prefill), 1, 192, object()),
+        turboquant_e8_batch=e8.E8BatchPlan((decode, prefill), 1, block_size, object()),
         swa_sink_prefill=plan,
         num_actual_tokens=4,
         causal=True,
     )
-    cache = tuple(torch.zeros(1, 3, 2, 4352, dtype=torch.uint8) for _ in range(2))
+    cache = tuple(torch.zeros(e8_cache_shape(1, block_size, 2, 256), dtype=torch.uint8) for _ in range(2))
     query = torch.zeros(4, 4, 256, dtype=torch.bfloat16)
     output = torch.empty_like(query)
     backend._forward_e8(query, None, None, cache, metadata, output)

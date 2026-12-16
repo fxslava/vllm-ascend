@@ -27,6 +27,12 @@ import sys
 import pytest
 import torch
 
+from vllm_ascend.attention.turboquant_ops import turboquant_aic_capacity
+from vllm_ascend.quantization.methods.kv_cache.turboquant import e8
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import turboquant_decode_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import E8_LABELS_PER_ROW, e8_cache_shape
+from vllm_ascend.quantization.methods.kv_cache.turboquant.reference_cache import decode_e8_labels
+
 HEAD_SIZE = 256
 NUM_KV_HEADS = 4
 NUM_HEADS = 24
@@ -285,8 +291,6 @@ def _build_decode_tiling(
 ):
     backend = _backend()
     if aic_core_count is None:
-        from vllm_ascend.attention.turboquant_ops import turboquant_aic_capacity
-
         aic_core_count = turboquant_aic_capacity(DEVICE, NAMESPACE)
     batch = len(contexts)
     heads_per_task = backend.turboquant_decode_heads_per_task(NUM_HEADS, NUM_KV_HEADS)
@@ -754,6 +758,40 @@ def test_cross_request_poison_cannot_change_clean_siblings(contexts, poison_requ
         if profile == "live-spike":
             assert torch.isfinite(output[poison_request]).all() and output[poison_request].abs().max() > 1.0
     _compare(cache, snapshot)
+
+
+@requires_npu
+def test_e8_two_kv_heads_scatter_and_decode_across_reordered_pages():
+    block, heads, kv_heads = 128, 8, 2
+    length = block + 1
+    capacity = turboquant_aic_capacity(DEVICE, NAMESPACE)
+    splits = turboquant_decode_plan(1, kv_heads, capacity).num_splits
+    generator = torch.Generator().manual_seed(7)
+    labels = torch.randint(65536, (2, length, kv_heads, E8_LABELS_PER_ROW), generator=generator).short()
+    scales = torch.rand(2, length, kv_heads, generator=generator) * 0.5 + 0.25
+    slots = torch.arange(length, dtype=torch.int64).add(block).remainder(2 * block)
+    shape = e8_cache_shape(2, block, kv_heads, HEAD_SIZE)
+    cache = tuple(torch.full(shape, 255, dtype=torch.uint8, device=DEVICE) for _ in range(2))
+    e8.scatter(labels.to(DEVICE), scales.to(DEVICE), slots.to(DEVICE), *cache, block, capacity)
+    for plane, expected_labels, expected_scales in zip(cache, labels, scales):
+        packets = plane.cpu().flatten(0, 2)
+        codes, factors = e8.unpack_packets(packets)
+        packet = (slots // e8.E8_PACKET_ROWS)[:, None] * kv_heads + torch.arange(kv_heads)
+        rows = (slots % e8.E8_PACKET_ROWS)[:, None]
+        assert torch.equal(codes.view(torch.int16)[packet, rows], expected_labels)
+        assert torch.equal(factors[packet, rows], expected_scales)
+
+    query = torch.randn(1, heads, HEAD_SIZE, generator=generator)
+    table = torch.tensor([[1, 0]], dtype=torch.int32, device=DEVICE)
+    lengths = torch.tensor([length], dtype=torch.int32, device=DEVICE)
+    size = e8.scratch_bytes(1, heads, kv_heads, block, table.size(1), splits, capacity)
+    scratch = torch.empty(size, dtype=torch.uint8, device=DEVICE)
+    output = torch.empty_like(query, device=DEVICE, dtype=torch.bfloat16)
+    e8.decode(query.to(DEVICE), *cache, table, lengths, scratch, output, block, splits, capacity, ATTENTION_SCALE)
+    key, value = decode_e8_labels(labels, scales).float().repeat_interleave(heads // kv_heads, dim=2)
+    scores = torch.einsum("bhd,thd->bht", query, key) * ATTENTION_SCALE
+    expected = torch.einsum("bht,thd->bhd", scores.softmax(-1), value)
+    torch.testing.assert_close(output.cpu().float(), expected, atol=0.012, rtol=0.02)
 
 
 def main():
