@@ -6,17 +6,26 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-package = ModuleType("vllm_ascend")
-package.__path__ = [str(Path(__file__).resolve().parents[2] / "vllm_ascend")]
+root = Path(__file__).resolve().parents[2]
 previous = set(sys.modules)
 standalone = "vllm_ascend" not in previous
 if standalone:
-    sys.modules["vllm_ascend"] = package
+    for name in ("vllm_ascend", "vllm_ascend.quantization.methods", "vllm_ascend.quantization.methods.kv_cache"):
+        package = ModuleType(name)
+        package.__path__ = [str(root.joinpath(*name.split(".")))]
+        sys.modules[name] = package
 try:
-    from vllm_ascend.attention import turboquant_config, turboquant_layout
-    from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-    from vllm_ascend.attention.turboquant_layout import turboquant_page_size_bytes
-    from vllm_ascend.turboquant.plan import GQACodec, Retention, bind_plan, resolve_plan, runtime_plan
+    from vllm_ascend.quantization.methods.kv_cache.turboquant import gqa as turboquant_config
+    from vllm_ascend.quantization.methods.kv_cache.turboquant import layout as turboquant_layout
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import turboquant_page_size_bytes
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import (
+        GQACodec,
+        Retention,
+        bind_plan,
+        resolve_plan,
+        runtime_plan,
+    )
 finally:
     if standalone:
         for name in set(sys.modules) - previous:

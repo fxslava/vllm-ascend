@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Engine-local hybrid cache configuration validation."""
 
 import ast
@@ -13,11 +11,12 @@ import pytest
 import torch
 
 from vllm_ascend import envs
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TurboQuantOpsConfig,
     turboquant_hybrid_enabled,
     turboquant_quant_mode,
 )
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import validate_gqa
 
 
 @pytest.fixture
@@ -64,7 +63,6 @@ def test_plugin_registration_recognizes_only_known_legacy_mode(monkeypatch):
     assert set(registry) == {"VLLM_ASCEND_TURBOQUANT_QUANT_MODE"}
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     assert registry["VLLM_ASCEND_TURBOQUANT_QUANT_MODE"]() == 2
-    # Core's VLLM_* scan will recognize the alias while retaining typo checks.
     assert "VLLM_ASCEND_TURBOQUANT_QUANT_MOD" not in registry
     assert not "TURBOQUANT_QUANT_MODE".startswith("VLLM_")
 
@@ -87,7 +85,7 @@ def test_mode_selection_cannot_silently_leave_backend_disabled(monkeypatch, mode
     config = _engine_config()
     config.additional_config = {}
     with pytest.raises(ValueError, match="also export ENABLE_TURBOQUANT=1"):
-        _platform_function("_validate_turboquant_config")(config)
+        validate_gqa(config)
 
 
 @pytest.mark.usefixtures("clean_mode_env")
@@ -99,7 +97,7 @@ def test_startup_logs_codebook_and_precision_activation(monkeypatch, caplog, mod
     config.additional_config["turboquant_hybrid"] = hybrid
     config.model_config.is_hybrid = True
     with caplog.at_level(logging.INFO):
-        _platform_function("_validate_turboquant_config")(config)
+        validate_gqa(config)
     assert mode in caplog.text
     assert ("sliding precision window active" in caplog.text) == hybrid
     assert ("two E8 packet planes" in caplog.text) == (mode == "E8")
@@ -113,7 +111,7 @@ def test_e8_live_serving_requires_packet_native_stages(monkeypatch):
     config = _engine_config()
     config.additional_config = {}
     with pytest.raises(ValueError, match="Standalone TurboQuant E8 requires.*scatter,decode"):
-        _platform_function("_validate_turboquant_config")(config)
+        validate_gqa(config)
 
 
 @pytest.mark.usefixtures("clean_mode_env")
@@ -128,7 +126,7 @@ def test_e8_standalone_accepts_graph_mode_without_sink_tail(monkeypatch):
     config = _engine_config()
     config.additional_config = {}
     config.model_config.enforce_eager = False
-    _platform_function("_validate_turboquant_config")(config)
+    validate_gqa(config)
     assert not config.model_config.enforce_eager
     assert config.additional_config == {}
 
@@ -153,7 +151,7 @@ def test_e8_rejects_incompatible_serving_flags(monkeypatch, field, value, match)
         target = config.model_config if field == "dtype" else config.cache_config if field == "cache_dtype" else config
         setattr(target, field, value)
     with pytest.raises(ValueError, match=match):
-        _platform_function("_validate_turboquant_config")(config)
+        validate_gqa(config)
 
 
 @pytest.mark.parametrize("additional_config", [None, {}, {"turboquant_hybrid": False}])
@@ -210,7 +208,7 @@ def _engine_config():
 @pytest.mark.parametrize("enabled", [False, True])
 def test_platform_validates_hybrid_backend_selection(monkeypatch, enabled):
     monkeypatch.setenv("ENABLE_TURBOQUANT", str(int(enabled)))
-    validate = _platform_function("_validate_turboquant_config")
+    validate = validate_gqa
     if enabled:
         validate(_engine_config())
     else:
@@ -224,7 +222,7 @@ def test_platform_rejects_incompatible_hybrid_layout(monkeypatch, field, value):
     config = _engine_config()
     setattr(config.cache_config if field == "block_size" else config, field, value)
     with pytest.raises(ValueError, match="requires"):
-        _platform_function("_validate_turboquant_config")(config)
+        validate_gqa(config)
 
 
 @pytest.mark.parametrize("field", ["decode_context_parallel_size", "prefill_context_parallel_size"])
@@ -233,7 +231,7 @@ def test_platform_rejects_sharded_hybrid_context(monkeypatch, field):
     config = _engine_config()
     setattr(config.parallel_config, field, 2)
     with pytest.raises(ValueError, match="unsharded context"):
-        _platform_function("_validate_turboquant_config")(config)
+        validate_gqa(config)
 
 
 def test_platform_rejects_speculation_before_metadata_build(monkeypatch):
@@ -241,7 +239,7 @@ def test_platform_rejects_speculation_before_metadata_build(monkeypatch):
     config = _engine_config()
     config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=1)
     with pytest.raises(ValueError, match="speculative decoding or MTP"):
-        _platform_function("_validate_turboquant_config")(config)
+        validate_gqa(config)
 
 
 class _GraphMode(Enum):
@@ -355,7 +353,7 @@ def test_e8_precision_preserves_scheduler_geometry(monkeypatch, initial, expecte
     )(config)
     assert config.cache_config.block_size == config.cache_config.mamba_block_size == expected
     assert config.cache_config.mamba_page_size_padded == max(initial, expected) * 4096
-    _platform_function("_validate_turboquant_config")(config)
+    validate_gqa(config)
 
 
 def test_late_mamba_page_alignment_keeps_128_token_attention_blocks():

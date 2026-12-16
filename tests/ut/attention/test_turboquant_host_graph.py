@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU contracts for prepared TurboQuant cache writes and Dynamo graph capture."""
 
 from types import SimpleNamespace
@@ -13,16 +11,18 @@ from tests.helpers.turboquant import make_cache, make_metadata_builder
 from tests.ut.attention.test_turboquant_op_schemas import _schema_strings
 from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadata
+from vllm_ascend.attention.turboquant_telemetry import NullDispatchObserver
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_KERNEL_BLOCK_SIZE as BLOCK_SIZE,
 )
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_KERNEL_HEAD_SIZE as HEAD_SIZE,
 )
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_KERNEL_KV_HEADS as KV_HEADS,
 )
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_NAMESPACE_ENV,
     TURBOQUANT_OP_AIC_CAPACITY,
     TURBOQUANT_OP_BUILD_DECODE_TILING,
@@ -32,8 +32,6 @@ from vllm_ascend.attention.turboquant_config import (
     TURBOQUANT_STAGES_ENV,
     TURBOQUANT_STRIP_TOKENS,
 )
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadata
-from vllm_ascend.attention.turboquant_telemetry import NullDispatchObserver
 
 NUM_BLOCKS = 3
 NUM_HEADS = 2 * KV_HEADS
@@ -42,8 +40,6 @@ CHAMPION_TOKENS = 6 * TURBOQUANT_STRIP_TOKENS
 
 @pytest.fixture
 def kernels(monkeypatch):
-    # Use a private namespace, including on CI hosts where the real extension
-    # is already registered. Copy the raw mutating schemas from the binding.
     namespace = f"turboquant_host_{uuid4().hex}"
     monkeypatch.setenv(TURBOQUANT_NAMESPACE_ENV, namespace)
     monkeypatch.setenv(TURBOQUANT_STAGES_ENV, "reshape_and_cache,scatter,decode")
@@ -59,7 +55,6 @@ def kernels(monkeypatch):
         names = tuple(arg.name for arg in torch._C.parse_schema(schemas[op_name]).arguments)
 
         def cpu(*args):
-            # The dispatcher can omit arguments equal to their schema defaults.
             call = dict(zip(names, args))
             if op_name == TURBOQUANT_OP_BUILD_DECODE_TILING:
                 call["tiling"][: call["context_lens"].numel()].copy_(call["context_lens"])
@@ -81,8 +76,6 @@ def kernels(monkeypatch):
                 calls.append((op_name, lengths.tolist(), call["tiling"].data_ptr()))
                 return
 
-            # Store row markers instead of emulating the numerical kernel.
-            # Each fake writer mutates the three planes declared in its schema.
             slots = call["slot_mapping"]
             calls.append((op_name, slots.numpy().tolist(), slots.data_ptr()))
             keep = slots >= 0
@@ -122,7 +115,6 @@ class _Backend(turboquant_v1.AscendTurboQuantBackendImpl):
         return self.key_cache, self.value_cache, self.scale_cache
 
     def _run_dense_attention(self, query, key, value, *args, **kwargs):
-        # The real prefill attention call is a vendor operator.
         return query + value.mean(dim=1, keepdim=True)
 
 
@@ -186,7 +178,7 @@ def test_aligned_96_token_prefill_plans_once_for_all_layers_and_rebuilds_next_ba
     monkeypatch.setattr(turboquant_ops, "turboquant_plan_strip_ingestion", cold_plan)
     builder = _builder()
     source = torch.arange(CHAMPION_TOKENS + 2, dtype=torch.int32)
-    source[-2:] = 777  # Poison padding beyond the live extent.
+    source[-2:] = 777
     layers = [_Backend(), _Backend()]
     query, key, value, output = _inputs(CHAMPION_TOKENS)
     for offset in (0, BLOCK_SIZE):
@@ -198,8 +190,6 @@ def test_aligned_96_token_prefill_plans_once_for_all_layers_and_rebuilds_next_ba
         assert metadata.turboquant_strip_plan.is_whole_batch
         prepared = metadata.turboquant_ingestion_slot_mapping
         assert prepared.data_ptr() != source.data_ptr()
-        # A new write to the runner's int32 slot buffer must not change the
-        # prepared targets or invalidate their whole-batch plan.
         source[0] = offset + CHAMPION_TOKENS + 5
         for layer in layers:
             layer.reshape_and_cache(query, key, value, layer.caches, metadata, output)
@@ -281,7 +271,6 @@ def test_prefill_slots_do_not_satisfy_the_decode_capture_guard(monkeypatch, kern
     metadata = _metadata(_builder(), torch.arange(tokens), [tokens], [tokens])
     assert metadata.turboquant_ingestion_slot_mapping is not None
     assert metadata.turboquant_slot_mapping is None
-    # The base builder can apply the requested capture state after building.
     metadata.attn_state = AscendAttentionState.DecodeOnly
     query, key, value, output = _inputs(tokens)
     layer = _Backend()
@@ -302,8 +291,6 @@ def _record_graphs():
 
 
 def _run_layer(layer, metadata, query, key, value, output):
-    # These are the two TurboQuant hooks called by the shared attention
-    # forward. The device-free runner stubs that base class.
     _, _, _, output = layer.reshape_and_cache(query, key, value, layer.caches, metadata, output)
     return layer.forward_impl(query, key, value, layer.caches, metadata, output)
 
@@ -356,8 +343,6 @@ def test_fixed_decode_traces_once_and_uses_refreshed_padded_metadata(kernels):
     value.copy_(key)
     graphs, backend = _record_graphs()
     compiled = torch.compile(_run_layer, backend=backend, fullgraph=True, dynamic=False)
-    # The builder refreshes the backing buffers before the second call and
-    # masks the dirty padded slot, while the launch extent stays fixed.
     metadata = _metadata(builder, torch.tensor([0, BLOCK_SIZE + 1]), [1, 2], [1, 1], decode=True)
     assert compiled(layer, metadata, query, key, value, output) is output
     torch.testing.assert_close(output[:, 0, 0], torch.tensor([5, 9], dtype=output.dtype))

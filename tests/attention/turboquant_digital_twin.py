@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Scoped Torch implementations of the operators used by hybrid attention."""
 
 from __future__ import annotations
@@ -16,16 +14,17 @@ from uuid import uuid4
 import torch
 import torch_npu
 
-from vllm_ascend.attention import (
-    turboquant_e8,
-    turboquant_metadata,
-    turboquant_ops,
-    turboquant_reference_cache,
-    turboquant_v1,
+from tests.helpers.turboquant_attention import (
+    make_turboquant_backend,
+    make_turboquant_cache,
+    make_turboquant_metadata_builder,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl, AscendAttentionMetadataBuilder
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
+from vllm_ascend.attention.turboquant_hybrid_attention import TURBOQUANT_PARTIAL_SUM_LANE, dense_attention_with_lse
+from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
+from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_FIA_VERSION_ENV,
     TURBOQUANT_KERNEL_BLOCK_SIZE,
     TURBOQUANT_NAMESPACE_ENV,
@@ -33,16 +32,10 @@ from vllm_ascend.attention.turboquant_config import (
     TURBOQUANT_STAGES_ENV,
     TurboQuantValueLayout,
 )
-from vllm_ascend.attention.turboquant_hybrid_attention import TURBOQUANT_PARTIAL_SUM_LANE, dense_attention_with_lse
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_PACKET_BYTES,
     E8_PACKET_ROWS,
-    e8_cache_shape,
-    turboquant_packed_cache_shape,
-    turboquant_scale_cache_shape,
 )
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 
 
 def _fia(query, key, value, mask, scale):
@@ -137,8 +130,6 @@ def _decode(
     value = emulator.dequantize(emulator.unpack(codes_v[0]), scales_v[0]).repeat_interleave(heads // kv_heads, dim=1)
     scores = torch.einsum("thd,khd->thk", rotated, key) * scale
 
-    # Emulate the native page split, including kernels that write no rows for
-    # inactive splits. NaNs in empty maxima detect accidental use of those lanes.
     records = workspace.view(tokens, heads, splits, -1)
     records.zero_()
     records[..., head_size].fill_(torch.nan)
@@ -153,7 +144,6 @@ def _decode(
         records[..., split, :head_size] = torch.einsum("thk,khd->thd", weights, value[start:end])
         records[..., split, head_size] = maximum
         records[..., split, head_size + TURBOQUANT_PARTIAL_SUM_LANE] = weights.sum(dim=-1)
-    # Match the native tail descriptor even when the last page is only partly written.
     output.copy_(
         emulator.inverse_rotate(torch.einsum("thk,khd->thd", scores[..., :length].softmax(dim=-1), value[:length]))
     )
@@ -205,7 +195,6 @@ def turboquant_digital_twin() -> Iterator[Counter[str]]:
         stack.enter_context(
             patch.dict(os.environ, {TURBOQUANT_NAMESPACE_ENV: lm4_ns, TURBOQUANT_STAGES_ENV: "scatter,decode"})
         )
-        # The CPU UT fixture installs a truthy MagicMock for unknown NPU calls.
         stack.enter_context(patch.object(turboquant_v1, "_stream_is_capturing", return_value=False))
         stack.enter_context(patch.object(turboquant_ops, "_stream_is_capturing", return_value=False))
         stack.enter_context(patch.object(turboquant_ops, "_TURBOQUANT_EXTENSION_LOADED", True))
@@ -279,80 +268,6 @@ def turboquant_digital_twin() -> Iterator[Counter[str]]:
         yield calls
 
 
-def make_digital_twin_backend(num_heads: int, num_kv_heads: int, head_size: int) -> AscendTurboQuantBackendImpl:
-    """Supply model configuration normally obtained from the running vLLM engine."""
-
-    def init_base(backend, **kwargs):
-        for name in ("num_heads", "num_kv_heads", "head_size", "scale", "kv_sharing_target_layer_name"):
-            setattr(backend, name, kwargs[name])
-        backend.kv_cache_dtype = torch.bfloat16
-        backend.use_bnsd_kv_cache = False
-
-    with patch.object(AscendAttentionBackendImpl, "__init__", init_base):
-        return AscendTurboQuantBackendImpl(
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            head_size=head_size,
-            scale=head_size**-0.5,
-            alibi_slopes=None,
-            sliding_window=None,
-            kv_cache_dtype="auto",
-            logits_soft_cap=None,
-            attn_type="decoder",
-            kv_sharing_target_layer_name=None,
-        )
-
-
-def make_digital_twin_metadata_builder(
-    backend: AscendTurboQuantBackendImpl,
-    device: torch.device,
-    *,
-    max_reqs: int,
-    max_len: int,
-    precision_window: int = 0,
-    block_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE,
-) -> AscendTurboQuantMetadataBuilder:
-    config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=max_reqs, max_num_batched_tokens=max_reqs * max_len),
-        model_config=SimpleNamespace(max_model_len=max_len, get_num_attention_heads=lambda _: backend.num_heads),
-        parallel_config=SimpleNamespace(),
-    )
-    spec = SimpleNamespace(
-        num_kv_heads=backend.num_kv_heads,
-        head_size=backend.head_size,
-        block_size=block_size,
-        precision_window=precision_window,
-        uses_swa_sink=True,
-        uses_e8=backend._uses_e8,
-    )
-
-    def init_builder(self, *args):
-        self.max_num_blocks_per_req = -(-max_len // TURBOQUANT_KERNEL_BLOCK_SIZE)
-
-    with patch.object(AscendAttentionMetadataBuilder, "__init__", init_builder):
-        return AscendTurboQuantMetadataBuilder(spec, ["attention"], config, device)
-
-
-def make_digital_twin_cache(
-    backend, num_blocks: int, max_reqs: int, device: torch.device, *, block_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE
-):
-    """Create the backend's compressed planes and three BF16 pages per slot."""
-    heads, head_size = backend.num_kv_heads, backend.head_size
-    if backend._uses_e8:
-        packed = e8_cache_shape(num_blocks, block_size, heads, head_size)
-        compressed = tuple(torch.full(packed, 127, dtype=torch.uint8, device=device) for _ in range(2))
-    else:
-        _, *packed = turboquant_packed_cache_shape(num_blocks, block_size, heads, head_size)
-        compressed = tuple(torch.full(packed, 127, dtype=torch.int8, device=device) for _ in range(2))
-        scales = turboquant_scale_cache_shape(num_blocks, block_size, heads)
-        compressed += (torch.full(scales, torch.nan, dtype=torch.float32, device=device),)
-    hot = tuple(
-        torch.full((max_reqs * 3, block_size, heads, head_size), torch.nan, dtype=torch.bfloat16, device=device)
-        for _ in range(2)
-    )
-    return (*compressed, *hot)
-
-
 def run_attention_step(backend, builder, cache, query, key, value, block_table, request_slots, contexts, query_lengths):
     """Exercise the backend's actual metadata hook and pre-gate forward path."""
     common = SimpleNamespace(
@@ -404,9 +319,9 @@ def main() -> None:
     block_table = torch.randperm(page_count, generator=generator, dtype=torch.int32)[None]
     request_slots = torch.zeros(1, dtype=torch.int32)
     with patch.dict(os.environ, settings), torch.inference_mode(), turboquant_digital_twin() as launches:
-        backend = make_digital_twin_backend(nheads, kv_heads, head_size)
-        builder = make_digital_twin_metadata_builder(backend, device, max_reqs=1, max_len=length)
-        cache = make_digital_twin_cache(backend, page_count, 1, device)
+        backend = make_turboquant_backend(nheads, kv_heads, head_size)
+        builder = make_turboquant_metadata_builder(backend, device, max_reqs=1, max_len=length)
+        cache = make_turboquant_cache(backend, page_count, 1, device)
         if args.decode and length > 1:
             run_attention_step(
                 backend,

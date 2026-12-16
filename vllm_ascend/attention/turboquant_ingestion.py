@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Plan strip writes and conflict-free scatter launches on the host."""
 
 from __future__ import annotations
@@ -9,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_STRIP_TOKENS,
 )
 

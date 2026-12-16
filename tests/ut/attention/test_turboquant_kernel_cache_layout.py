@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for the cache layout the TurboQuant NPU writers leave behind.
 
 The two audited writers (``csrc/attention/turboquant/ingress/native/turboquant_reshape_batch.cpp``
@@ -40,8 +38,10 @@ from tests.helpers.turboquant import (
     register_ops,
     slots_from_page_table,
 )
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_ingestion import turboquant_plan_strip_ingestion
+from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_NAMESPACE_ENV,
     TURBOQUANT_OP_FUSED_DECODE,
     TURBOQUANT_OP_RESHAPE_AND_CACHE,
@@ -52,17 +52,12 @@ from vllm_ascend.attention.turboquant_config import (
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
 )
-from vllm_ascend.attention.turboquant_ingestion import turboquant_plan_strip_ingestion
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_KEY_PLANE,
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_VALUE_PLANE,
 )
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
 
-# The strip cache's block_size is 16: it is kTokens in the batch writer, a
-# compile-time constant of its four-stage schedule, and a prefill strip fills
-# one whole physical page.
 BLOCK_SIZE = 16
 HEAD_SIZE = 64
 NUM_KV_HEADS = 2
@@ -93,11 +88,6 @@ def _activations(num_tokens: int, seed: int = 20261107) -> tuple[torch.Tensor, t
     return make_activations(num_tokens, NUM_KV_HEADS, HEAD_SIZE, seed=seed)
 
 
-# ---------------------------------------------------------------------------
-# The reference strip writer: what the NPU writers leave in the cache
-# ---------------------------------------------------------------------------
-
-
 def _write_strip_cache(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -125,13 +115,9 @@ def _write_strip_cache(
     key_codes, key_scales = emulator.quantize(emulator.rotate(key))
     value_codes, value_scales = emulator.quantize(emulator.rotate(value), fold="value")
 
-    # The key plane: token-major rows, so one token's packed bytes go straight in.
     key_pages = key_cache.view(num_blocks, num_kv_heads, block_size, packed_bytes)
     packed_key = emulator.pack(key_codes)
 
-    # The value plane is channel-major INSIDE a 16-token strip, so a page's
-    # nibbles are [strip, channel, token % 16]. Building that array and packing
-    # along its last axis is the writers' formula, term for term.
     strips_per_page = block_size // TURBOQUANT_STRIP_TOKENS
     value_nibbles = torch.zeros(
         (num_blocks, num_kv_heads, strips_per_page, head_size, TURBOQUANT_STRIP_TOKENS), dtype=torch.int8
@@ -151,11 +137,6 @@ def _write_strip_cache(
     value_cache.view(
         num_blocks, num_kv_heads, strips_per_page, head_size, TURBOQUANT_STRIP_TOKENS // TURBOQUANT_PACK_FACTOR
     )[:] = emulator.pack(value_nibbles)
-
-
-# ---------------------------------------------------------------------------
-# The layout is a property of the writer
-# ---------------------------------------------------------------------------
 
 
 def test_reference_writers_keep_the_configured_layout(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -216,11 +197,6 @@ def test_an_unregistered_writer_leaves_the_reference_layout(monkeypatch: pytest.
     assert adapter.value_layout() is TurboQuantValueLayout.TOKEN_MAJOR
 
 
-# ---------------------------------------------------------------------------
-# The refusal fires exactly when the golden model owns the page
-# ---------------------------------------------------------------------------
-
-
 def test_the_reference_writer_now_does_the_channel_major_rmw(emulator: TurboQuantEmulator) -> None:
     """It used to refuse this layout; it writes it now, one token at a time.
 
@@ -276,11 +252,6 @@ def test_an_engaged_writer_never_reaches_the_refusal(
     assert len(entries[op_name].calls) == 1
 
 
-# ---------------------------------------------------------------------------
-# A mixed configuration: NPU writer, golden gather
-# ---------------------------------------------------------------------------
-
-
 def test_the_reference_gather_reads_a_strip_cache_back(
     monkeypatch: pytest.MonkeyPatch, emulator: TurboQuantEmulator
 ) -> None:
@@ -304,8 +275,6 @@ def test_the_reference_gather_reads_a_strip_cache_back(
     strip_caches = _caches()
     _write_strip_cache(key, value, *strip_caches, slot_mapping, emulator)
     entries = _register(monkeypatch, TURBOQUANT_OP_RESHAPE_SCATTER)
-    # No stage: both NPU writers are NZ now, so staging one would report
-    # NZ_TILED. The strip layout is the config's to pin.
     reader = make_adapter(value_layout=TurboQuantValueLayout.CHANNEL_MAJOR)
     assert reader.value_layout() is TurboQuantValueLayout.CHANNEL_MAJOR
     actual = reader.gather(*strip_caches, block_tables)
@@ -314,7 +283,6 @@ def test_the_reference_gather_reads_a_strip_cache_back(
     for name, want, got in zip(names, expected, actual):
         assert got.shape == want.shape, name
         assert torch.equal(got, want), name
-    # The gather is a read: it must not have launched the writer.
     assert not entries[TURBOQUANT_OP_RESHAPE_SCATTER].calls
 
 
@@ -357,13 +325,7 @@ def test_the_strip_reader_is_not_the_identity(monkeypatch: pytest.MonkeyPatch, e
     _write_strip_cache(key, value, *strip_caches, slot_mapping, emulator)
 
     assert not torch.equal(golden_caches[TURBOQUANT_VALUE_PLANE], strip_caches[TURBOQUANT_VALUE_PLANE])
-    # The scale plane is the one thing both layouts index identically.
     assert torch.equal(golden_caches[2], strip_caches[2])
-
-
-# ---------------------------------------------------------------------------
-# TURBOQUANT_KERNEL_STAGES still selects, and `none` falls all the way back
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -427,7 +389,6 @@ def test_stages_none_runs_the_whole_path_golden(monkeypatch: pytest.MonkeyPatch,
         num_kv_heads=NUM_KV_HEADS,
         scale=0.125,
         output=torch.zeros(1, 2, HEAD_SIZE),
-        # Empty: the stage gate declines before the launch buffers are read.
         tiling=torch.empty(0, dtype=torch.int32),
         workspace=torch.empty(0, dtype=torch.float32),
         query_rot=torch.empty(0, dtype=torch.float32),
@@ -462,8 +423,6 @@ def test_stages_none_runs_the_whole_path_golden(monkeypatch: pytest.MonkeyPatch,
     ],
 )
 def test_cache_comparison_limits_rounding_to_live_scales(plane, before, after, budget, passes):
-    # Identical poison in another lane must neither fail comparison nor hide
-    # the finite diagnostic when a live scale exceeds its budget.
     scale_bits = torch.tensor([0x7FC00000, 0, 0, before if plane == 2 else 0], dtype=torch.int64)
     expected = (
         torch.zeros(4, dtype=torch.int8),
@@ -494,7 +453,7 @@ def test_recycled_batch_prefill_fixture_preserves_poison_and_reserves_decode_slo
     assert (tables[:, 0] > num_blocks // 2).all()
     mapped = tables[tables != 0]
     assert mapped.unique().numel() == mapped.numel()
-    assert (mapped % 2 == 1).all()  # a physical gap between every mapped page
+    assert (mapped % 2 == 1).all()
     assert ((tables >= 0) & (tables < num_blocks)).all()
     actual = make_cache(num_blocks, block_size, 4, 256, poison=True)
     expected = tuple(plane.clone() for plane in actual)
@@ -540,8 +499,6 @@ def test_recycled_batch_prefill_fixture_preserves_poison_and_reserves_decode_slo
         for plane in (1, 3):
             assert torch.isfinite(got[plane][:, :offset]).all()
             assert torch.equal(got[plane][:, offset:].view(torch.int32), poison[plane][:, offset:].view(torch.int32))
-        # The two generated-token slots are valid, distinct, and either replace
-        # intentional strip padding or occupy still-poisoned rows on a new page.
         extended = slots_from_page_table(tables[request : request + 1], [context + 2], block_size)
         assert extended[-2:].unique().numel() == 2
         assert (extended[-2:] >= 0).all() and (extended[-2:] < num_blocks * block_size).all()
@@ -574,8 +531,6 @@ def test_poison_mask_rejects_neutralization_before_live_scale_tolerance(before_b
     with pytest.raises(AssertionError, match="scale_cache"):
         assert_cache_equal(actual, initial, scale_max_ulps=1, poison_mask=mask)
     if before_bits == 0x3F800000:
-        # This would be admissible for a live scale, proving the mask rather
-        # than the finite/positive predicate is what rejects it as poison.
         assert_cache_equal(actual, initial, scale_max_ulps=1)
 
 
@@ -592,7 +547,7 @@ def test_reported_scale_index_60254_is_a_batch_owned_value_scale():
     logical_token = logical_page * block_size + offset
     prefill_count = ((contexts[request] - TURBOQUANT_STRIP_TOKENS) // TURBOQUANT_STRIP_TOKENS) * TURBOQUANT_STRIP_TOKENS
     assert logical_token == 5483 < prefill_count == 8192 < contexts[request]
-    assert lane // 4 == 1 and lane % 4 == 2  # V plane, KV head 2
+    assert lane // 4 == 1 and lane % 4 == 2
     mapped_slot = slots_from_page_table(tables[request : request + 1], [contexts[request]], block_size)[logical_token]
     assert int(mapped_slot) * 8 + lane == index
 
@@ -607,9 +562,6 @@ def test_finite_spike_fixture_is_query_aligned_and_zero_live_is_exact(monkeypatc
     packed_k, scales_k, packed_v, scales_v = golden.gather(*cache, torch.tensor([[1]], dtype=torch.int32))
     key = golden.dequantize_cache(packed_k, scales_k, emulator, torch.float32)[0, 0]
     value = golden.dequantize_cache(packed_v, scales_v, emulator, torch.float32)[0, 0]
-    # With 8192 live zero keys, a single finite aligned spike must dominate
-    # the softmax; poisoning all nibbles with +7 would not establish alignment
-    # with the query in the rotated cache basis.
     score = key.sum(dim=-1) / 16
     probability = torch.sigmoid(score - torch.log(torch.tensor(8192.0)))
     assert torch.isfinite(key).all() and torch.isfinite(value).all()

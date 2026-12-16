@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Standalone packet-native E8 metadata and graph launch contracts."""
 
 from types import SimpleNamespace
@@ -8,12 +7,13 @@ import pytest
 import torch
 
 from tests.helpers.turboquant import make_metadata_builder
-from vllm_ascend.attention import turboquant_e8 as e8
-from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_reference_cache, turboquant_v1
+from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import turboquant_decode_plan
-from vllm_ascend.attention.turboquant_layout import e8_cache_shape
+from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as e8
+from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import turboquant_decode_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import e8_cache_shape
 
 
 @pytest.mark.parametrize("stages", ["none", "scatter", "decode", "scatter,decode"])

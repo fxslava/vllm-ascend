@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Prefill visibility and production dispatch against independent dense oracles."""
 
 import ast
@@ -11,20 +9,23 @@ import pytest
 import torch
 
 from tests.helpers.turboquant import make_cache
-from tests.ut.attention.test_turboquant_hybrid_config import _engine_config, _platform_function
-from vllm_ascend.attention import turboquant_e8 as e8
-from vllm_ascend.attention import turboquant_ops, turboquant_reference_cache, turboquant_v1
+from tests.helpers.turboquant_attention import _attention, _visible_positions
+from tests.ut.attention.test_turboquant_hybrid_config import _engine_config
+from vllm_ascend.attention import turboquant_ops, turboquant_v1
 from vllm_ascend.attention.swa_sink_prefill import (
     SWA_SINK_PREFILL_DENSE_BLOCK_SIZE,
     SwaSinkPrefillBuffers,
     SwaSinkPrefillConfig,
     prefill_tiles,
 )
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import TurboQuantOpsConfig, TurboQuantValueLayout
 from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
 from vllm_ascend.attention.turboquant_prefill_workspace import TurboQuantPrefillWorkspace
-from vllm_ascend.attention.turboquant_reference_cache import decode_e8_labels
+from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as e8
+from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TurboQuantOpsConfig, TurboQuantValueLayout
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import validate_gqa
+from vllm_ascend.quantization.methods.kv_cache.turboquant.reference_cache import decode_e8_labels
 
 
 def _config(**values):
@@ -48,7 +49,7 @@ def test_engine_validation_accepts_all_four_modes(monkeypatch, mode):
     monkeypatch.setattr(turboquant_ops, "turboquant_e8_standalone_supported", lambda config=None: True)
     config = _engine_config()
     config.additional_config = {"swa_sink_prefill": {"enabled": mode != "off", "sink_tokens": 3, "swa_window": 7}}
-    _platform_function("_validate_turboquant_config")(config)
+    validate_gqa(config)
 
 
 def test_metadata_builder_attaches_mask_plan_independently_of_backend():
@@ -98,7 +99,6 @@ def test_metadata_builder_attaches_mask_plan_independently_of_backend():
         causal=True,
         attn_state=turboquant_v1.AscendAttentionState.PrefillCacheHit,
     )
-    # This gate tests metadata wiring without an accelerator pinned allocator.
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
         metadata = namespace["build"](builder, 0, common)
@@ -162,11 +162,6 @@ def test_swa_and_hybrid_selectors_are_mutually_exclusive():
     assert not SwaSinkPrefillConfig.from_vllm_config(SimpleNamespace(additional_config=None)).enabled
 
 
-def _visible_positions(position, sink, window):
-    # Independent interval-union oracle, deliberately using host metadata only.
-    return sorted(set(range(min(sink, position + 1))) | set(range(max(0, position + 1 - window), position + 1)))
-
-
 @pytest.mark.parametrize("sink,window", [(0, 1), (3, 7), (17, 33), (128, 256)])
 @pytest.mark.parametrize("length", [1, 3, 7, 31, 127, 128, 129, 257, 513, 1025])
 def test_exact_masks_overlap_causality_and_tail(length, sink, window):
@@ -203,15 +198,6 @@ def test_chunk_positions_mixed_decode_and_padding():
 
     plan = buffers.build([1, 2, 3], [513, 513, 1], 3, 2, True, is_prefilling=[True, False, False])
     assert [request.apply_window for request in plan.requests] == [True, False]
-
-
-def _attention(query, key, value, mask, scale):
-    key = key.repeat_interleave(query.shape[1] // key.shape[1], dim=1)
-    value = value.repeat_interleave(query.shape[1] // value.shape[1], dim=1)
-    scores = torch.einsum("qhd,khd->hqk", query.double(), key.double()) * scale
-    if mask is not None:
-        scores.masked_fill_(mask[..., : key.shape[0]].reshape(query.shape[0], key.shape[0]), -torch.inf)
-    return torch.einsum("hqk,khd->qhd", scores.softmax(-1), value.double()).to(query.dtype)
 
 
 def _fia(**kwargs):
@@ -413,14 +399,13 @@ def test_qwen35_hybrid_e8_startup_and_prefill_logs(monkeypatch, caplog):
     config.additional_config = {
         "swa_sink_prefill": {"enabled": True, "mode": "visibility", "sink_tokens": 128, "swa_window": 256}
     }
-    _platform_function("_validate_turboquant_config")(config)
+    validate_gqa(config)
     spec = SimpleNamespace(block_size=1024, quant_mode=2)
     with caplog.at_level("INFO"):
         buffers = SwaSinkPrefillBuffers.for_attention(config, spec, torch.device("cpu"))
         assert buffers is not None
         assert "enabled=true backend=E8 sink_tokens=128 swa_window=256 block_size=1024" in caplog.text
         assert "mask_workspace_bytes=25165824 position_workspace_bytes=263680" in caplog.text
-        # Neither startup profiling nor generation rows count as a prefill.
         buffers.build([1], [385], 0, 1, True, is_dummy=True).log_execution()
         buffers.build([1], [385], 1, 1, True).log_execution()
         assert "prefill mask dispatched" not in caplog.text

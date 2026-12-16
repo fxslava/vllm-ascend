@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exercise the production Qwen3.5 wrapper around the hybrid softmax merge."""
 
 from __future__ import annotations
@@ -12,11 +10,13 @@ import pytest
 import torch
 
 from tests.attention.turboquant_digital_twin import (
-    make_digital_twin_backend,
-    make_digital_twin_cache,
-    make_digital_twin_metadata_builder,
     run_attention_step,
     turboquant_digital_twin,
+)
+from tests.helpers.turboquant_attention import (
+    make_turboquant_backend,
+    make_turboquant_cache,
+    make_turboquant_metadata_builder,
 )
 from vllm_ascend.attention.turboquant_hybrid_attention import dense_attention_with_lse, merge_attention
 
@@ -103,9 +103,9 @@ def test_qwen_forward_runs_real_metadata_demotion_and_backend_before_gate(monkey
     torch.set_num_threads(1)
     try:
         with turboquant_digital_twin() as launches:
-            backend = make_digital_twin_backend(heads, kv_heads, width)
-            builder = make_digital_twin_metadata_builder(backend, torch.device("cpu"), max_reqs=1, max_len=length)
-            cache = make_digital_twin_cache(backend, 5, 1, torch.device("cpu"))
+            backend = make_turboquant_backend(heads, kv_heads, width)
+            builder = make_turboquant_metadata_builder(backend, torch.device("cpu"), max_reqs=1, max_len=length)
+            cache = make_turboquant_cache(backend, 5, 1, torch.device("cpu"))
             run_attention_step(
                 backend, builder, cache, query[:-1], key[:-1], value[:-1], pages, request_slots, [384], [384]
             )

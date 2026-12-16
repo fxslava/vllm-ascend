@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Cache dtype predicates shared by early config and engine resolution."""
 
 import sys
@@ -56,7 +54,6 @@ def freeze_launch(config: Any) -> LaunchConfig:
 def current_engine(config: Any = None) -> Any:
     if config is not None:
         return config
-    # Selector and backend class methods may have no config argument.
     current = getattr(sys.modules.get("vllm.config"), "get_current_vllm_config_or_none", None)
     return current() if current is not None else None
 

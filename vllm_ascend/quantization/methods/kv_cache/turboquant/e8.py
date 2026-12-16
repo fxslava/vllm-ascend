@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Prepared operations for the D256 TurboQuant E8 packet cache.
 
 D256 packets contain 64 rows: 32 little-endian UINT16 labels per row
@@ -14,13 +13,13 @@ from operator import index
 
 import torch
 
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_HEAD_SIZE,
     E8_LABELS_PER_ROW,
     E8_PACKET_ROWS,
 )
-from vllm_ascend.attention.turboquant_layout import E8_PACKET_BYTES as E8_PACKET_BYTES
-from vllm_ascend.attention.turboquant_layout import E8_SCALE_OFFSET as E8_SCALE_OFFSET
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import E8_PACKET_BYTES as E8_PACKET_BYTES
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import E8_SCALE_OFFSET as E8_SCALE_OFFSET
 
 E8_OPS_NAMESPACE = "turboquant_e8_ops"
 E8_READER_HEADS = 6
@@ -185,7 +184,6 @@ def prepare_batch(
     num_request_rows = min(len(context_lengths), block_table.size(0))
     for request, queries in enumerate(query_lens.tolist()):
         if query_start == num_tokens:
-            # Sequence parallelism can append a dummy query row beyond the CPU block table.
             break
         if queries < 0:
             raise ValueError(f"Invalid E8 query length for request {request}")
@@ -211,7 +209,6 @@ def prepare_batch(
         if use_reader and not masked_prefill and query_end - query_start == 1 and reader_supports_tiles(tiles):
             max_reader_tiles = max(tiles, max_reader_tiles)
             offset_width = (tiles + 3) // 4 * 4
-            # Each head row and each request starts on a 32-byte DMA boundary.
             padding = -uploaded_words % 4
             if padding:
                 chunks.append(torch.zeros(padding, dtype=torch.int64, device="cpu"))

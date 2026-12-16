@@ -1,12 +1,10 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Selector and capture gates. Operator availability remains a live probe."""
 
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
 
-from vllm_ascend.turboquant.config import turboquant_enabled
+from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
 
 
 def selects_gqa(backend_key: tuple[bool, bool, bool], selector: Any) -> bool:

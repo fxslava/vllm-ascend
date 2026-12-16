@@ -1,23 +1,3 @@
-# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/attn_utils.py
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# This file is a part of the vllm-ascend project.
-#
-
-
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -28,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
-import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer  # type: ignore[import-not-found]
+import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer
 import vllm.v1.worker.gpu.spec_decode.speculator as _speculator
 from vllm.config import (
     ParallelConfig,
@@ -110,11 +90,12 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     make_slab_view,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, group_layers
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import aligned_bytes
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import TurboQuantRuntime, allocate_pages, state_views
+from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
 from vllm_ascend.quantization.utils import enable_fa_quant
-from vllm_ascend.turboquant.capacity import CacheCapacityPlan
-from vllm_ascend.turboquant.config import turboquant_enabled
-from vllm_ascend.turboquant.layout import aligned_bytes
-from vllm_ascend.turboquant.plan import resolve_plan
 from vllm_ascend.utils import (
     calc_split_factor,
     enable_sfa,
@@ -128,7 +109,6 @@ from vllm_ascend.worker.utils import (
     get_single_raw_mla_backing,
     make_page_strided_cache_view,
 )
-from vllm_ascend.worker.v2.turboquant import TurboQuantRuntime, allocate_pages, state_views
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -136,7 +116,6 @@ if TYPE_CHECKING:
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
 
 
-# MRV2's upstream _dummy_run drops runner-specific kwargs such as``skip_gdn_state_update``
 _SKIP_RING_STATE_UPDATE: ContextVar[bool] = ContextVar("_SKIP_RING_STATE_UPDATE", default=False)
 
 
@@ -157,10 +136,7 @@ def ring_state_update_skipped() -> bool:
 def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], minimum_page_size: int = 0) -> None:
     """Align dense K/V segments before padding a shared Attention/Mamba pool."""
     if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_specs.values()):
-        # Paired SFA has two physical page classes. Row byte ratios must never
-        # change the logical token ownership or checkpoint granularity.
         return
-    # MLA and compressed-cache subclasses manage their own storage layouts.
     attention_specs = {
         name: spec
         for name, spec in kv_cache_specs.items()
@@ -177,7 +153,6 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
                 "the shared contiguous cache requires matching K/V size ratios."
             )
         if page_size % spec.real_page_size_bytes:
-            # Keep the logical block size and let the caller pad the physical page.
             continue
         ratio = page_size // spec.real_page_size_bytes
         if ratio > 1:
@@ -207,7 +182,6 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             and spec.page_size_padded is not None
             and spec.page_size_padded < spec.real_page_size_bytes
         ):
-            # The draft must fit one kernel block; target padding can be smaller.
             layer_config = copy(vllm_config)
             layer_config.cache_config = copy(vllm_config.cache_config)
             layer_config.cache_config.skip_page_size_padded = None
@@ -215,19 +189,14 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         if spec is None:
             continue
 
-        # Speculator.load_model marks draft modules before cache planning.
-        # Apply the upstream ownership tag before Ascend rebuilds MLA specs.
         if attn_module.is_draft_layer:
             spec = replace(spec, is_draft=True)
 
         if isinstance(spec, MambaSpec):
-            # Keep Mamba groups after attention groups. Ascend graph parameter
-            # updates rely on this stable backend ordering.
             mamba_specs[layer_name] = spec
             continue
 
         if isinstance(attn_module, MLAAttention) and vllm_config.attention_config.hisparse_config is not None:
-            # Keep Core's row-packed source spec and actual index-group ownership.
             source_layout: dict[str, Any] = {}
             if getattr(attn_module.impl, "enable_sparse_sfa_c8", False):
                 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -238,7 +207,6 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             )
             continue
         if isinstance(spec, AttentionSpec):
-            # Match upstream customization, including kernel-block stride alignment.
             spec = customize_attention_spec(attn_module.get_attn_backend(), spec)
         if type(spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
             spec = mxfp_cache_spec(spec)
@@ -264,16 +232,8 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
 
     if mamba_specs:
         if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
-            # K3.1 recurrent padding is settled by NPUPlatform before the
-            # layers construct their specs. Keep indexer/draft pages native.
             kv_cache_spec.update(mamba_specs)
             return kv_cache_spec
-        # QSA/CSA hybrid models (descriptor-native cache owners) need
-        # the descriptor-native cache alignment: every align_kv_cache_with_mamba
-        # attention layer (including the QSA main owners) pads its page up
-        # to the Mamba page, while Mamba keeps its own page size. The
-        # Qwen4 hybrid planner and the upstream page-size unification then
-        # receive the same geometry the Qwen4 cache planner requires.
         descriptor_native_attn = {
             name
             for name, layer in attn_layers.items()
@@ -321,8 +281,6 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
 
 def _get_parallel_config_for_attn_metadata(attn_groups: list[list[AttentionGroup]]) -> ParallelConfig | None:
     """Use the attention builder's KV layout when no config was passed."""
-    # Draft graph capture has no current vLLM config, but its attention
-    # builders retain the draft config used to create their KV layout.
     for groups in attn_groups:
         for group in groups:
             builder_config = getattr(group.get_metadata_builder(0), "vllm_config", None)
@@ -375,7 +333,6 @@ def build_attn_metadata(
     slot_mappings: torch.Tensor,
     kv_cache_config: KVCacheConfig,
     dcp_local_seq_lens: torch.Tensor | None = None,
-    # extra attributes for ascend npus.
     parallel_config: ParallelConfig | None = None,
     seq_lens_np: np.ndarray | None = None,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
@@ -409,23 +366,14 @@ def build_attn_metadata(
         skip_ring_state_update = ring_state_update_skipped()
     if seq_lens_np is None:
         if seq_lens_cpu_upper_bound is not None:
-            # FIA needs a CPU-side seq_lens upper bound for each request when
-            # speculative decoding does not provide exact CPU sequence lengths.
             seq_lens_np = seq_lens_cpu_upper_bound[:num_reqs].numpy()
         else:
-            # The batch maximum is a looser bound and can further reduce
-            # FIA accuracy by overstating individual KV sequence lengths.
             seq_lens_np = np.full(num_reqs, max_seq_len, dtype=np.int32)
 
     seq_lens_cpu = torch.from_numpy(seq_lens_np)[:num_reqs]
     if seq_lens_cpu_upper_bound is None:
-        # seq_lens_cpu is already an upper bound (possibly exact), so reuse it
-        # when no separate CPU upper bound was supplied.
         seq_lens_cpu_upper_bound = seq_lens_cpu
 
-    # Upstream prepares device-local lengths before building attention metadata.
-    # Ascend FIA also needs a CPU list. Partition the existing CPU view here,
-    # once per batch, without introducing a device-to-host synchronization.
     dcp_local_seq_lens_cpu = None
     if dcp_local_seq_lens is not None:
         if parallel_config is None:
@@ -438,10 +386,6 @@ def build_attn_metadata(
             cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
         )
 
-    # Upstream speculative-decoding callers do not provide Ascend's separate
-    # scheduled-token and padded-input-token counts. Without these fields,
-    # ``num_tokens`` is the only available count and correctly serves as both
-    # the actual token count and the model input token count.
     if num_actual_tokens is None:
         num_actual_tokens = num_tokens
     if num_input_tokens is None:
@@ -449,13 +393,11 @@ def build_attn_metadata(
     if num_actual_reqs is None:
         num_actual_reqs = num_reqs
 
-    # positions will not be used directly in graph modes, so it is saft to create it here.
     if positions is None:
         positions = torch.zeros(num_input_tokens, dtype=torch.int64, device=query_start_loc_gpu.device)
 
     attn_metadata: dict[str, Any] = {}
     step_metadata_builders: list[tuple[list[str], Any]] = []
-    # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[str, Any] = {}
     kv_cache_groups = kv_cache_config.kv_cache_groups
@@ -471,8 +413,6 @@ def build_attn_metadata(
             ),
             None,
         )
-        # TurboQuant is also the packed SFA main cache, which has no DSA
-        # metadata builder and does not consume a formatted slot mapping.
         if dsa_builder is not None:
             block_sizes = dsa_builder.tq_group_block_sizes
             if (
@@ -480,8 +420,6 @@ def build_attn_metadata(
                 or block_sizes.dtype != slot_mappings.dtype
                 or block_sizes.device != slot_mappings.device
             ):
-                # Group geometry is fixed for this builder. Keep one device tensor
-                # so metadata preparation does not add an H2D copy on every step.
                 block_sizes = torch.tensor(
                     [
                         (
@@ -498,12 +436,10 @@ def build_attn_metadata(
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
     for i, kv_cache_spec in enumerate(kv_cache_groups):
-        # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
             continue
         block_table = block_tables[i]
         slot_mapping = slot_mappings[i]
-        # Hybrid drafters can configure causality per KV cache group.
         group_causal = causal if isinstance(causal, bool) else causal.get(i, True)
         common_v41_metadata: dict[str, Any] = {}
 
@@ -571,9 +507,6 @@ def build_attn_metadata(
                     attn_group.kernel_block_size or attn_group.kv_cache_spec.block_size,
                 )
             if is_qsa_indexer and num_reqs > num_actual_reqs:
-                # FULL graph padding appends dummy request boundaries to the
-                # shared query_start_loc, while QSA reads the CPU tail as its
-                # mapped-token count. Expose only the live request boundaries.
                 layer_common = layer_common.replace(
                     query_start_loc_cpu=layer_common.query_start_loc_cpu[: num_actual_reqs + 1],
                 )
@@ -583,9 +516,6 @@ def build_attn_metadata(
                 if pcp_context is not None and (full_graph_mode or for_cudagraph_capture):
                     layer_common = layer_common.replace(graph_pad_size=num_input_tokens)
                 elif full_graph_mode and num_input_tokens > num_actual_tokens:
-                    # QSA sizes LI and GBSA tiling buffers from num_actual_tokens.
-                    # Replay needs the captured row count. The indexer's CPU
-                    # query boundary still marks the end of the live rows.
                     layer_common = layer_common.replace(num_actual_tokens=num_input_tokens)
             metadata_variants = [(attn_group.layer_names, layer_common)]
             if is_sfa_builder and draft_layer_names:
@@ -607,20 +537,14 @@ def build_attn_metadata(
                 else {}
             )
             if is_dsa_builder:
-                # DSA cache groups share request-level metadata during replay.
                 attn_metadata_extra_kwargs.update(
                     num_actual_reqs=num_actual_reqs,
                     common_ratio_to_sas_metadata=common_ratio_to_sas_metadata,
-                    # FULL graphs replay the padded batch; DSA PCP restore
-                    # indices must span the padded extent. Mirror the V4.1
-                    # branch so the flag also reaches builders during capture.
                     full_graph_mode=full_graph_mode or for_cudagraph_capture,
                 )
                 if formatted_slot_mappings is not None:
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
             elif is_v41_builder:
-                # Only query overrides affect SMLA; unrelated model-specific
-                # fields must not disable sharing of batch coordinates or RoPE.
                 smla_override = bool(
                     {"replay_start", "replay_max_seq_len", "replay_seq_lens", "ori_sparse_indices", "num_query_heads"}
                     & attn_metadata_extra_kwargs.keys()
@@ -632,13 +556,8 @@ def build_attn_metadata(
                     common_v41_batch_metadata=common_v41_batch_metadata,
                     v41_prefill_override=v41_prefill_override,
                     v41_smla_override=smla_override,
-                    # Upstream capture prepares metadata with runtime mode
-                    # NONE and for_cudagraph_capture=True. Keep V4.1 indexer
-                    # branches in the graph even for a short dummy sequence.
                     full_graph_mode=full_graph_mode or for_cudagraph_capture,
                 )
-            # Map manager block IDs to this AttentionGroup's kernel blocks
-            # before building metadata for either execution or graph capture.
             group_pcp_context = pcp_context.for_attention_group(attn_group) if pcp_context is not None else None
             for variant_names, variant_common in metadata_variants:
                 if group_pcp_context is not pcp_context:
@@ -657,9 +576,7 @@ def build_attn_metadata(
                         **attn_metadata_extra_kwargs,
                     )
                 if is_dsa_builder:
-                    # Preserve sharing even if a builder replaces one of the
-                    # dictionaries while constructing its metadata.
-                    common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
+                    common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
     if step_metadata_builders:
@@ -683,19 +600,14 @@ def build_attn_state(
         if kv_cache_config is None:
             raise RuntimeError("Pooling attention state requires KVCacheConfig.")
         kv_cache_groups = kv_cache_config.kv_cache_groups
-        # Encoder-only models (e.g. BERT/BGE) keep no KV cache, so they produce
-        # no kv cache groups and always run as uncached prefill.
         if not kv_cache_groups:
             attn_state = AscendAttentionState.PrefillNoCache
         else:
             attn_state = AscendAttentionState.PrefillCacheHit
     elif np.array_equal(seq_lens_np[:num_reqs], num_scheduled_tokens):
         attn_state = AscendAttentionState.PrefillNoCache
-    # We assume it is the decode stage, where prefill occurs
-    # but only one token is not hit in cache.
     elif np.all(num_scheduled_tokens == 1):
         attn_state = AscendAttentionState.DecodeOnly
-    # Speculative decoding or splitfuse.
     elif np.all(num_valid_tokens == 1) or vllm_config.scheduler_config.enable_chunked_prefill:
         attn_state = AscendAttentionState.ChunkedPrefill
     else:
@@ -704,15 +616,7 @@ def build_attn_state(
 
 
 def _get_layer_kv_cache_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheSpec]:
-    layer_kv_cache_spec: dict[str, KVCacheSpec] = {}
-    for group_kv_cache_spec in kv_cache_config.kv_cache_groups:
-        group_spec = group_kv_cache_spec.kv_cache_spec
-        for layer_name in group_kv_cache_spec.layer_names:
-            if isinstance(group_spec, UniformTypeKVCacheSpecs):
-                layer_kv_cache_spec[layer_name] = group_spec.kv_cache_specs[layer_name]
-            else:
-                layer_kv_cache_spec[layer_name] = group_spec
-    return layer_kv_cache_spec
+    return {name: spec for group in kv_cache_config.kv_cache_groups for name, spec in group_layers(group)}
 
 
 def _get_attention_kv_cache_dims(
@@ -812,10 +716,6 @@ def _align_memory(tensor: torch.Tensor, alignment: int) -> torch.Tensor:
     return tensor[int(offset) :]
 
 
-def _align_up(value: int, alignment: int) -> int:
-    return (value + alignment - 1) // alignment * alignment
-
-
 def _allocate_int8_cache_tensor(
     numel: int,
     alignment: int,
@@ -871,8 +771,7 @@ def _allocate_sparse_c8_indexer_tensors(
 
     scale_dtype_size = torch.empty((), dtype=scale_dtype).element_size()
 
-    # Ensure the scale view starts at an address aligned for scale_dtype.
-    scale_offset = _align_up(dsa_k_tensor_size, scale_dtype_size)
+    scale_offset = aligned_bytes(dsa_k_tensor_size, scale_dtype_size)
     total_raw_size = scale_offset + dsa_k_scale_tensor_size
 
     sparse_c8_raw_tensor = _allocate_int8_cache_tensor(
@@ -915,12 +814,8 @@ def _uses_single_raw_mla_cache(
         return False
     impl = getattr(attn_module, "impl", None)
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
-        # PCP gathers and sharded-decode writes still use the legacy
-        # preprocessing contract. Keep their allocation compatible with it.
         return False
     if getattr(impl, "use_flashmla", False):
-        # The external reader retains its fused-cache contract, including
-        # DCP. Native FIA continues to follow the dependency's exclusions.
         return True
     if enable_sfa(vllm_config):
         return False
@@ -1035,15 +930,11 @@ def _allocate_kv_cache(
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         caches = allocate_kvpp_cache(vllm_config, kv_cache_config, device)
         specs = _get_layer_kv_cache_specs(kv_cache_config)
-        # Indexer reshape expects a tuple even without a quantization scale.
-        # Single-component main MLA caches still use a raw Tensor.
         return {
             name: parts if isinstance(specs[name], AscendSFAIndexerCacheSpec) or len(parts) > 1 else parts[0]
             for name, parts in caches.items()
         }
-    # init kv cache tensors
     kv_cache_raw_tensors: dict[str, Any] = {}
-    # prefill disaggregation need the addr of cache tensor be aligned with 2M
     alignment = KV_CACHE_BUFFER_ALIGNMENT
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
@@ -1056,8 +947,6 @@ def _allocate_kv_cache(
         )
 
     attn_layers: dict[str, AttentionLayerBase] | None = None
-    # Gemma 4 full/sliding groups share one pool while retaining contiguous
-    # K/V views. The worker keeps the full budget only for this V2 path.
     if not enable_sfa(vllm_config) and can_share_full_and_sliding_kv_cache(vllm_config, layer_kv_cache_spec.values()):
         return allocate_shared_attention_kv_cache(
             kv_cache_config,
@@ -1065,12 +954,6 @@ def _allocate_kv_cache(
         )
     uses_padded_page_layout = requires_padded_page_layout(layer_kv_cache_spec.values())
     has_shared_slot_descriptors = any(descriptor.layer_stride == 0 for descriptor in kv_cache_config.kv_cache_tensors)
-    # GLM-Next emits one descriptor for each physical cache slot. Layers
-    # listed by a descriptor deliberately alias that slot even when they
-    # belong to different scheduler groups (for example MLA and Mamba, or
-    # the compressed indexer and its state cache). This differs from the
-    # generic main layout, which treats descriptor layers as independent
-    # regions within one common backing.
     if uses_padded_page_layout and has_shared_slot_descriptors:
         slot_layers: set[str] = set()
         for descriptor in kv_cache_config.kv_cache_tensors:
@@ -1096,9 +979,6 @@ def _allocate_kv_cache(
     has_mamba = any(isinstance(spec, MambaSpec) for spec in layer_kv_cache_spec.values())
     has_attention = any(isinstance(spec, AttentionSpec) for spec in layer_kv_cache_spec.values())
     use_hybrid_layout = has_mamba and has_attention
-    # Step-3.5/3.7 lay out their attention groups as views into one common
-    # backing allocation. The group count is derived from kv_cache_config
-    # below rather than being fixed here.
     text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
     is_step_model = getattr(text_config, "model_type", None) in (
         "step3p5",
@@ -1108,10 +988,6 @@ def _allocate_kv_cache(
         "step5_mtp",
     )
 
-    # Qwen4 QSA hybrids (Qwen3.8 Flash Next): use the model-owned planner and
-    # build the layout from the cache groups themselves. Allocate
-    # slot_count shared slabs plus one dense bank per PLE/hidden owner.
-    # Reshape must preserve the physical byte strides used by this planner.
     qwen4_cache_layout = build_qwen4_kv_cache_layout(
         kv_cache_config.kv_cache_groups,
         kv_cache_config.num_blocks,
@@ -1124,8 +1000,6 @@ def _allocate_kv_cache(
         )
         for cache_owner in qwen4_cache_layout.owners:
             if cache_owner.role in (PLE, HIDDEN):
-                # PLE indexed updates require dense blocks; r2's larger
-                # stride would materialize the entire state pool.
                 size = (
                     cache_owner.spec.state_content_size_bytes
                     if isinstance(cache_owner.spec, MambaSpec)
@@ -1138,12 +1012,8 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[cache_owner.layer_name] = backing
         return kv_cache_raw_tensors
 
-    # Hybrid groups share one backing; descriptors carry per-layer offsets.
     hybrid_backing: torch.Tensor | None = None
     step_backings: dict[tuple[int, int], torch.Tensor] = {}
-    # Match the paired planner's model scope. Generic DeepSeek/GLM SFA groups
-    # also contain MLA and indexer specs, but retain independent allocations.
-    # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
     hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
     is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
     if use_hybrid_layout or is_paired_sfa:
@@ -1155,8 +1025,6 @@ def _allocate_kv_cache(
             continue
 
         if any(isinstance(layer_kv_cache_spec[name], AscendIndexerKPoolTailSpec) for name in shared_names):
-            # The compressed indexer and request-private tail share a physical
-            # small-page slot. Both need the same single backing allocation.
             raw_tensor = _allocate_int8_cache_tensor(kv_cache_tensor.size, alignment, device)
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = raw_tensor
@@ -1165,10 +1033,6 @@ def _allocate_kv_cache(
         example_layer_name = shared_names[0]
         example_spec = layer_kv_cache_spec[example_layer_name]
 
-        # extract_hidden_states dumps are live at the same time as the target
-        # model's Attention/Mamba caches. Keep HiddenStateCacheSpec off the
-        # #51718 hybrid backing so float32 SSM writes cannot overlay bfloat16
-        # hidden states, and size each dump from its own page.
         if any(is_hidden_state_cache_spec(layer_kv_cache_spec[ln]) for ln in shared_names):
             for layer_idx, layer_name in enumerate(shared_names):
                 layer_spec = layer_kv_cache_spec[layer_name]
@@ -1188,11 +1052,6 @@ def _allocate_kv_cache(
             continue
 
         if is_step_model:
-            # Step-3.5/3.7 describe interleaved full/sliding groups with
-            # descriptors that all start at offset zero. Step5 additionally
-            # splits the pool by page size (main 96 KiB pages alias one
-            # backing exactly as before; the 32 KiB CSA tail ring and 4 KiB
-            # sparse summary get their own).
             backing_key = kv_cache_tensor.size
             step_backing = step_backings.get(backing_key)
             if step_backing is None:
@@ -1221,9 +1080,6 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[layer_name] = hybrid_backing[start : start + layer_size]
             continue
 
-        # Use one raw allocation for Mamba and hybrid caches. The reshape step
-        # creates the V1-compatible contiguous state views and overlaps
-        # Attention K/V with the aligned tail of the same buffer.
         contains_mamba = any(isinstance(layer_kv_cache_spec[layer_name], MambaSpec) for layer_name in shared_names)
         if contains_mamba or use_hybrid_layout:
             tensor_size = kv_cache_tensor.size
@@ -1243,8 +1099,6 @@ def _allocate_kv_cache(
 
         if isinstance(example_spec, AscendSFAIndexerCacheSpec):
             num_blocks = kv_cache_tensor.size // example_spec.page_size_bytes
-            # vLLM #51718 packs all group layers into one tensor;
-            # kv_cache_config.num_blocks is the per-layer block count.
             num_blocks = kv_cache_config.num_blocks
 
             k_tensor_size = (
@@ -1266,7 +1120,6 @@ def _allocate_kv_cache(
                 )
             else:
                 scale_tensor_size = None
-            # main: every layer owns its own region.
             for layer_name_inner in shared_names:
                 if scale_tensor_size is not None:
                     kv_cache_raw_tensors[layer_name_inner] = _allocate_sparse_c8_indexer_tensors(
@@ -1292,11 +1145,7 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[layer_name] = (_allocate_int8_cache_tensor(raw_size, alignment, device),)
             continue
 
-        # vLLM #51718 packs all group layers into one tensor on main; the
-        # per-layer size is the block count times this layer's own page size
-        # (correct even when the tensor's group is not the largest group).
         kv_cache_tensor_size = kv_cache_config.num_blocks * example_spec.page_size_bytes
-        # TODO:Subsequently, extend the `AttentionSpec` class in the vLLM community and remove these branches.
         if getattr(example_spec, "store_on_host", False):
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
@@ -1325,15 +1174,12 @@ def _allocate_kv_cache(
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
                 if is_c8_mxfp_kv_quant(vllm_config):
-                    # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
                 if attn_layers is None:
                     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
                 layer = attn_layers.get(layer_name)
                 backend = layer.get_attn_backend() if layer is not None else None
-                # TODO: Remove this DCP guard once DCP KV loading supports
-                # the generic packed K/V cache layout.
                 use_dcp = getattr(getattr(vllm_config, "parallel_config", None), "decode_context_parallel_size", 1) > 1
                 if (
                     (backend is None or not backend.is_sparse())
@@ -1413,9 +1259,6 @@ def _get_cache_attention_groups(
                     and layer_spec.has_layer_views
                     and group_id < len(kernel_block_sizes)
                 ):
-                    # Match create_metadata_builders() without rebuilding its
-                    # metadata buffers. Each backend can use smaller pages than
-                    # the common view size of its KV cache group.
                     kernel_block_size = select_common_block_size(kernel_block_sizes[group_id], [backend], [layer_spec])
                     if kernel_block_size != layer_spec.block_size:
                         attn_group.kernel_block_size = kernel_block_size
@@ -1499,8 +1342,6 @@ def create_kv_cache_runtime_views(
             dtypes: tuple[torch.dtype, ...] = (spec.dtype,)
             if getattr(spec, "scale_dim", 0):
                 dtypes += (spec.scale_dtype,)
-            # Backend shapes describe bytes in [B,H,N,C]; kernels consume NHD
-            # views with the content dimension expressed in dtype elements.
             cache_shapes = [
                 (blocks, tokens, heads, content_bytes // get_dtype_size(dtype))
                 for (blocks, heads, tokens, content_bytes), dtype in zip(shapes, dtypes)
@@ -1541,7 +1382,6 @@ def unified_allocate_kv_cache(
     shared_layers = get_shared_kv_cache_layers(vllm_config)
     backing_size = sizes.pop()
 
-    # Preserve the existing 2 MiB base-address alignment for KV transfer.
     alignment = 2 * 1024 * 1024
     logger.info("Allocating unified KV cache: %d bytes", backing_size)
     buf = _allocate_int8_cache_tensor(backing_size, alignment, device)
@@ -1603,8 +1443,6 @@ def allocate_kv_cache_main(
 
     attn_groups = _get_cache_attention_groups(kv_cache_config, attn_layers, shared_layers, kernel_block_sizes)
 
-    # Different KV groups can share a slot by using separate block pages.
-    # Splitting the whole slot by component can put data in another group's page.
     if len(kv_cache_config.kv_cache_groups) == 1 and get_layerwise_reuse_layout(kv_cache_config) is not None:
         for group in attn_groups:
             prepare_view = getattr(group.backend, "prepare_layerwise_cache_view", None)
@@ -1659,9 +1497,6 @@ def _reshape_kv_cache_v2(
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     kv_caches: dict[str, Any] = {}
-    # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
-    # view from the same deterministic layout that _allocate_kv_cache used:
-    # Shared slabs hold QSA/GDN slots and indexer regions; PLE/hidden banks are private.
     qwen4_cache_layout = build_qwen4_kv_cache_layout(
         kv_cache_config.kv_cache_groups,
         kv_cache_config.num_blocks,
@@ -1717,17 +1552,12 @@ def _reshape_kv_cache_v2(
                 continue
 
             if qwen4_cache_layout is not None:
-                # Model-owned Qwen4 hybrid view construction: each
-                # owner addresses its role's regions inside its own slot of
-                # the shared contiguous backing.
                 owner = qwen4_cache_layout.owner(layer_name)
                 raw_slab = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_slab, torch.Tensor):
                     raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
                 slot_offset = owner.slot * qwen4_cache_layout.slot_backing_size
                 if get_layerwise_reuse_layout(kv_cache_config) is not None and owner.role not in (PLE, HIDDEN):
-                    # Reuse allocation already returns this owner's byte window.
-                    # Keep component offsets relative to that window.
                     region_name = qwen4_cache_layout.region_name_for_owner(layer_name)
                     slot_offset = -qwen4_cache_layout.region(region_name).offset
                 if owner.role == QSA_MAIN:
@@ -1748,10 +1578,6 @@ def _reshape_kv_cache_v2(
                     continue
                 if owner.role in (QSA_RAW, QSA_COMPRESSED):
                     assert isinstance(kv_cache_spec, AttentionSpec)
-                    # ``tokens_per_state`` is the compressed cache's physical
-                    # row ratio on current vLLM. QSA_RAW keeps the logical
-                    # 768-token scheduler block; QSA_COMPRESSED stores
-                    # block_size/ratio states per page.
                     storage_block_size = kv_cache_spec.block_size if owner.role == QSA_RAW else kv_cache_spec.num_states
                     region = qwen4_cache_layout.region("r4" if owner.role == QSA_RAW else "r5")
                     expected_page_bytes = (
@@ -1768,8 +1594,6 @@ def _reshape_kv_cache_v2(
                         )
                     num_view_blocks = kv_cache_config.num_blocks
                     if owner.role == QSA_COMPRESSED:
-                        # Match MRV2's virtual block table and builder spec:
-                        # each kernel page owns selected_kernel_block_size / ratio keys.
                         kernel_pages = kv_cache_spec.block_size // selected_kernel_block_size
                         num_view_blocks *= kernel_pages
                         storage_block_size = kv_cache_spec.get_num_kernel_states(selected_kernel_block_size)
@@ -1842,8 +1666,6 @@ def _reshape_kv_cache_v2(
                 assert sum_page_size_bytes % group_spec.page_size_bytes == 0
                 num_blocks = sum_page_size_bytes // group_spec.page_size_bytes
                 assert num_blocks >= kv_cache_config.num_blocks
-                # Page-size unification can make one manager block span several
-                # kernel pages. Match the kernel block table without copying KV.
                 num_kernel_blocks = num_blocks * group_spec.block_size // kernel_block_size
 
                 assert group_spec.block_size % kernel_block_size == 0
@@ -1866,9 +1688,6 @@ def _reshape_kv_cache_v2(
 
                 if isinstance(raw_cache, torch.Tensor):
                     if group_spec.scale_dim:
-                        # Keep each kernel block's K and scales in the same page.
-                        # Global K/scale planes disagree with overlaying attention
-                        # groups about where a scheduler block begins and ends.
                         kernel_page_bytes = group_spec.page_size_bytes // (
                             group_spec.sfa_dcp_replicated_indexer_size * (group_spec.block_size // kernel_block_size)
                         )
@@ -1916,9 +1735,6 @@ def _reshape_kv_cache_v2(
                 )
                 continue
             if is_hidden_state_cache_spec(kv_cache_spec):
-                # Single tensor for extract_hidden_states (no K/V split).
-                # HiddenStateCacheSpec subclasses MLAAttentionSpec, so this
-                # must run before the generic MLA reshape path.
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError(f"Hidden-state cache for {layer_name} must use one raw tensor.")
                 if raw_cache.numel() % kv_cache_spec.page_size_bytes:
@@ -1926,8 +1742,6 @@ def _reshape_kv_cache_v2(
                 num_blocks = raw_cache.numel() // kv_cache_spec.page_size_bytes
                 if num_blocks < kv_cache_config.num_blocks:
                     raise ValueError(f"Hidden-state cache for {layer_name} has fewer blocks than KVCacheManager.")
-                # #51718 removes the backend shape hook and changes
-                # basic_cache writes to [block, :, offset, :].
                 kv_cache_shape = (
                     num_blocks,
                     kv_cache_spec.num_heads,
@@ -2005,8 +1819,6 @@ def _reshape_kv_cache_v2(
 
                 attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
                 if attn_impl.use_flashmla:
-                    # FlashMLA consumes one token-fused tensor with
-                    # [nope | rope] in the trailing 576 lanes of every token.
                     fused_cache = make_page_strided_cache_view(
                         single_raw_mla_cache,
                         (*component_shape, fused_dim),
@@ -2016,8 +1828,6 @@ def _reshape_kv_cache_v2(
                     kv_caches[layer_name] = fused_cache
                     continue
 
-                # FIA keeps each component internally contiguous and puts
-                # the hybrid-page padding only in the leading block stride.
                 kv_caches[layer_name] = _reshape_combined_mla_kv_cache(
                     single_raw_mla_cache,
                     (*component_shape, nope_dim),
@@ -2028,12 +1838,6 @@ def _reshape_kv_cache_v2(
                 )
                 continue
 
-            # In Step5, the per-request CSA tail ring (CircularBufferSpec) and the
-            # per-block FP8 sparse summary page (FullAttentionSpec) carry
-            # their geometry in the upstream spec fields; the typed page
-            # view is the generic compute_layer_kv_cache_shape_bytes +
-            # as_strided reshape, and the layers unpack it themselves in
-            # bind_kv_cache.
             if layer_name.endswith((".csa_tail_ring", ".sparse_summary_cache")):
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError(f"Step5 auxiliary cache for {layer_name} must use one raw tensor.")
@@ -2055,8 +1859,6 @@ def _reshape_kv_cache_v2(
                 total_bytes = raw_k_tensor.numel() + raw_v_tensor.numel()
                 page_stride_bytes = kv_cache_spec.page_size_bytes
             else:
-                # Attention and Mamba use independent logical views over one
-                # physical padded-page geometry.
                 total_bytes = raw_cache.numel()
                 page_stride_bytes = (
                     kv_cache_spec.page_size_padded
@@ -2125,7 +1927,6 @@ def _reshape_kv_cache_v2(
 
             if packed_sfa_main_cache:
                 raw_k_tensor = raw_cache
-                # Allocation and the layer's reader/writer share this spec.
                 k_dtype = kv_cache_spec.dtype
                 k_cache = raw_k_tensor.view(k_dtype).view(k_shape)
                 kv_caches[layer_name] = (k_cache,)
@@ -2198,7 +1999,7 @@ def build_attn_metadata_factory(
     caller/backend instead of forcing the legacy speculative state. Must run inside
     ``build_attn_metadata_wrapper()``.
     """
-    raw = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata  # cache
+    raw = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata
 
     def build_attn_metadata(*args, **kwargs):
         kwargs["positions"] = positions[:pad]
@@ -2215,4 +2016,4 @@ def build_attn_metadata_factory(
         _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = build_attn_metadata
         yield
     finally:
-        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = raw  # restore
+        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = raw

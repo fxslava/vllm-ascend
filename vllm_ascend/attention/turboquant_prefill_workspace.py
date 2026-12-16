@@ -1,14 +1,9 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 from dataclasses import dataclass
 
 import torch
 
-from vllm_ascend.attention.turboquant_layout import E8_PACKET_BYTES, E8_PACKET_ROWS
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import E8_PACKET_BYTES, E8_PACKET_ROWS
 
-# Reserve bounded dense staging per builder, independent of max_model_len.
-# Larger contexts still use the same live-page bound with temporary staging.
 PREFILL_STAGING_MAX_ROWS = 4096
 E8_PACKET_BATCH = 32
 E8_SCORE_ROWS = 128

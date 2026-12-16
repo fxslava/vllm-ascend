@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """TurboQuant attention integration and public backend entry point.
 
 Codec, dispatch, planning, metadata and telemetry live in dedicated modules.
@@ -17,7 +15,6 @@ from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
-from vllm_ascend.attention import turboquant_config, turboquant_e8, turboquant_reference_cache
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -26,11 +23,49 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillPlan, SwaSinkPrefillRequest, prefill_tiles
-from vllm_ascend.attention.turboquant_codec import (
+from vllm_ascend.attention.turboquant_hybrid_attention import (
+    empty_attention,
+    merge_attention,
+)
+from vllm_ascend.attention.turboquant_ingestion import (
+    TurboQuantStripPlan,
+    TurboQuantStripRun,
+    turboquant_plan_strip_ingestion,
+)
+from vllm_ascend.attention.turboquant_metadata import (
+    AscendTurboQuantMetadata,
+    AscendTurboQuantMetadataBuilder,
+    TurboQuantQueryLayout,
+)
+from vllm_ascend.attention.turboquant_ops import (
+    TurboQuantOpsAdapter,
+    _stream_is_capturing,
+    load_turboquant_extension,
+    turboquant_decode_graph_supported,
+)
+from vllm_ascend.attention.turboquant_precision import (
+    E8_EVICTION_BATCH_ROWS,
+    PrecisionRequest,
+    chronological,
+    commit_ring,
+)
+from vllm_ascend.attention.turboquant_telemetry import (
+    TURBOQUANT_PROFILE_ENV,
+    TURBOQUANT_PROFILE_NOTICE,
+    TURBOQUANT_PROFILE_TRACE_DIR,
+    InferenceTelemetry,
+    trace_turboquant_phase,
+    turboquant_profile_enabled,
+)
+from vllm_ascend.attention.utils import notify_kv_cache_written
+from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
+from vllm_ascend.quantization.methods.kv_cache.turboquant import gqa as turboquant_config
+from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import (
     TurboQuantEmulator,
     turboquant_pi_signs,
 )
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_DISPATCH_WORDS,
     TURBOQUANT_DECODE_MAX_GRID,
     TURBOQUANT_DECODE_MAX_HEADS_PER_TASK,
@@ -89,16 +124,7 @@ from vllm_ascend.attention.turboquant_config import (
     turboquant_mode_name,
     turboquant_tiling_upper_bound_words,
 )
-from vllm_ascend.attention.turboquant_hybrid_attention import (
-    empty_attention,
-    merge_attention,
-)
-from vllm_ascend.attention.turboquant_ingestion import (
-    TurboQuantStripPlan,
-    TurboQuantStripRun,
-    turboquant_plan_strip_ingestion,
-)
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_BLOCK_SIZES,
     E8_HEAD_SIZE,
     E8_PACKET_BYTES,
@@ -112,33 +138,7 @@ from vllm_ascend.attention.turboquant_layout import (
     turboquant_packed_cache_shape,
     turboquant_scale_cache_shape,
 )
-from vllm_ascend.attention.turboquant_metadata import (
-    AscendTurboQuantMetadata,
-    AscendTurboQuantMetadataBuilder,
-    TurboQuantQueryLayout,
-)
-from vllm_ascend.attention.turboquant_ops import (
-    TurboQuantOpsAdapter,
-    _stream_is_capturing,
-    load_turboquant_extension,
-    turboquant_decode_graph_supported,
-)
-from vllm_ascend.attention.turboquant_precision import (
-    E8_EVICTION_BATCH_ROWS,
-    PrecisionRequest,
-    chronological,
-    commit_ring,
-)
-from vllm_ascend.attention.turboquant_telemetry import (
-    TURBOQUANT_PROFILE_ENV,
-    TURBOQUANT_PROFILE_NOTICE,
-    TURBOQUANT_PROFILE_TRACE_DIR,
-    InferenceTelemetry,
-    trace_turboquant_phase,
-    turboquant_profile_enabled,
-)
-from vllm_ascend.attention.utils import notify_kv_cache_written
-from vllm_ascend.turboquant.plan import TurboQuantPlan, resolve_plan, runtime_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan, runtime_plan
 
 if TYPE_CHECKING:
     TURBOQUANT_QUANT_MODE: int
@@ -539,8 +539,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             ring = (rings[0][request.slot], rings[1][request.slot])
             count = request.destinations.numel()
             if request.prefill:
-                # The exact suffix still belongs to the previous step. Consume
-                # it and the entire new chunk before changing cache ownership.
                 source = tuple(chronological(plane, start, new) for plane, new in zip(ring, incoming))
                 history = request.history_length
                 context = source
@@ -560,16 +558,12 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                     del prefix
                 self._prefill_rows(q, *context, output[rows], metadata.precision_positions)
                 del context
-            # A single query needs no chronological reorder. Read its outgoing
-            # row before overwriting the same address on the attention stream.
             if count:
                 if not request.prefill:
                     pivot = start % size
                     source = tuple(plane[pivot : pivot + 1] for plane in ring)
                 outgoing = (source[0][:count], source[1][:count])
                 if self._uses_e8:
-                    # Bound the encoder's stack, rotation and search inputs even
-                    # for a one-shot prefill. Scatter may end inside a packet.
                     for begin in range(0, count, E8_EVICTION_BATCH_ROWS):
                         span = slice(begin, begin + E8_EVICTION_BATCH_ROWS)
                         self.adapter.write_e8_slots(
@@ -613,7 +607,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
 
     @staticmethod
     def _merge_precision(history, recent):
-        # sigmoid(log Z_h - log Z_r) = Z_h / (Z_h + Z_r)
         weight = torch.sigmoid(history[1].float() - recent[1].float()).unsqueeze(-1)
         return torch.lerp(recent[0].float(), history[0].float(), weight)
 
@@ -624,7 +617,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         stats = metadata.precision_decode_stats
         emulator = self.emulator
         rotated = emulator.rotate(query[rows]) * emulator.inv_sqrt_len
-        # Reuse the output slice on the usual contiguous decode batch.
         context = (
             output[rows]
             if isinstance(rows, slice) and output.is_contiguous()
@@ -643,7 +635,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             plan.aic_capacity,
             self.scale,
         )
-        # An empty prefix has zero context and denominator, hence log Z = -inf.
         history_lse = stats[..., 0] + stats[..., 1].log()
         recent, recent_lse = (
             recent_batch[0] if len(recent_batch) == 1 else (torch.cat(values) for values in zip(*recent_batch))
@@ -677,8 +668,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             )
 
     def _e8_prefix(self, cache, request, length, dtype, workspace=None):
-        # Both cached planes are in the rotated basis. Restore only live
-        # prefix rows, including a possible partial final packet.
         tiles = -(-length // E8_PACKET_ROWS)
         prefix = turboquant_e8.E8RequestPlan(0, 1, length, request.packet_ids[:tiles], None)
         return tuple(
@@ -719,9 +708,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             if chunk.demotion is not None:
                 demotion = chunk.demotion
                 source_key, source_value = hot_key[demotion.source_page], hot_value[demotion.source_page]
-                # Cache ingestion and the following ring write use the same
-                # stream. The oldest full page is encoded before its slot can
-                # receive the next logical block.
                 if self._uses_e8:
                     self.adapter.write_e8_block(
                         source_key, source_value, *compressed, demotion.destination_page, emulator
@@ -879,9 +865,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             rows = slice(request.query_start, request.query_end)
             request_query = rotated_query[rows]
             if swa_plan is not None and swa_plan.requests[index].apply_window:
-                # The single-query reader has no per-row visibility operand.
-                # Dequantize with the existing packet scales, then apply the
-                # same absolute-position mask as BF16 and LM4 prefill.
                 if workspace is None:
                     dense_key, dense_value = (self.adapter.read_e8_packets(plane, request) for plane in kv_cache)
                 else:
@@ -1000,8 +983,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 )
                 output[0, start : start + count].copy_(buffers.output[:count])
                 if lse is not None:
-                    # The witness is captured before the reader scales or
-                    # masks scores and is overwritten by the next launch.
                     scores = buffers.score_witness[:tiles, :count].transpose(0, 1).reshape(count, -1)
                     scores = scores[:, : request.context_length] * self.scale
                     lse[0, start : start + count].copy_(scores.logsumexp(dim=-1))
@@ -1112,8 +1093,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
 
         prepared_slots = getattr(attn_metadata, "turboquant_slot_mapping", None)
         if getattr(attn_metadata, "attn_state", None) == AscendAttentionState.DecodeOnly and prepared_slots is not None:
-            # The captured writer, like attention, must cover the padded extent.
-            # Live request counts change between replays; -1 slots mask padding.
             num_actual_tokens = self._decode_num_tokens(attn_metadata)
         else:
             num_actual_tokens = attn_metadata.num_actual_tokens
@@ -1166,8 +1145,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 return decode_slots[:num_actual_tokens], None
         slot_mapping = getattr(attn_metadata, "turboquant_ingestion_slot_mapping", None)
         if slot_mapping is None:
-            # Standalone callers may supply metadata without the builder's
-            # fields. In that case the prefill adapter plans on demand.
             return attn_metadata.slot_mapping[:num_actual_tokens].to(torch.int32), None
         return slot_mapping, getattr(attn_metadata, "turboquant_strip_plan", None)
 
@@ -1197,8 +1174,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         emulator = self.emulator
         assert emulator is not None
 
-        # The builder publishes CPU lengths. Slice columns without looking at
-        # device data and retain physical IDs and the allocator's scale layout.
         block_size = self.key_cache.shape[1]
         contexts = [prefix] if prefix is not None else attn_metadata.seq_lens_list[:batch_size]
         live_context = max(contexts)
@@ -1234,7 +1209,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             validate=not trusted,
         )
         if batch_size == 1:
-            # No other request needs rectangular padding in this case.
             return (
                 self.adapter.dequantize_cache(
                     packed_key[:, :live_context], key_scales[:, :live_context], emulator, dtype
@@ -1591,8 +1565,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         plan = getattr(self, "plan", None)
         if attn_metadata is not None and plan is not None and plan.gqa.enabled:
             layer_plan = getattr(attn_metadata, "turboquant_plan", None)
-            # Scheduler block size can vary per group. The codec, retention
-            # and process-local native dispatch must agree before any write.
             if layer_plan is not None and (
                 (layer_plan is not plan and (layer_plan.ops != plan.ops or layer_plan.gqa != plan.gqa))
                 or attn_metadata.turboquant_native_e8 != self._standalone_e8

@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Dispatch TurboQuant operations to custom kernels or the PyTorch reference."""
 
 from __future__ import annotations
@@ -12,11 +10,26 @@ from typing import Any
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.attention import turboquant_e8, turboquant_reference_cache
-from vllm_ascend.attention.turboquant_codec import (
+from vllm_ascend.attention.turboquant_hybrid_attention import split_k_lse
+from vllm_ascend.attention.turboquant_ingestion import (
+    TurboQuantStripPlan,
+    _strip_run_rows,
+    _strip_run_slots,
+    turboquant_plan_strip_ingestion,
+)
+from vllm_ascend.attention.turboquant_prefill_workspace import E8_PACKET_BATCH, TurboQuantPrefillWorkspace
+from vllm_ascend.attention.turboquant_telemetry import (
+    DispatchImplementation,
+    DispatchObserver,
+    create_dispatch_observer,
+    trace_turboquant_phase,
+)
+from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
+from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import (
     TurboQuantEmulator,
 )
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_SPLITS,
     TURBOQUANT_FUSED_CONTEXT_LIMIT,
     TURBOQUANT_KERNEL_DTYPE,
@@ -42,27 +55,13 @@ from vllm_ascend.attention.turboquant_config import (
     turboquant_decode_tiling_words,
     turboquant_decode_workspace_floats,
 )
-from vllm_ascend.attention.turboquant_hybrid_attention import split_k_lse
-from vllm_ascend.attention.turboquant_ingestion import (
-    TurboQuantStripPlan,
-    _strip_run_rows,
-    _strip_run_slots,
-    turboquant_plan_strip_ingestion,
-)
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_HEAD_SIZE,
     E8_PACKET_BYTES,
     E8_PACKET_ROWS,
     turboquant_scale_block_views,
 )
-from vllm_ascend.attention.turboquant_prefill_workspace import E8_PACKET_BATCH, TurboQuantPrefillWorkspace
-from vllm_ascend.attention.turboquant_telemetry import (
-    DispatchImplementation,
-    DispatchObserver,
-    create_dispatch_observer,
-    trace_turboquant_phase,
-)
-from vllm_ascend.turboquant.plan import TurboQuantPlan, resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan
 
 _TURBOQUANT_EXTENSION_LOADED: bool | None = None
 _SPLIT_K_ONLY_CONTEXT_LIMIT = 0
@@ -251,8 +250,6 @@ class TurboQuantOpsAdapter:
 
     def block_major_cache_views(self, kv_cache: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
         if len(kv_cache) in (4, 5):
-            # The BF16 ring is request-owned. Scheduler block moves use the
-            # compressed pool's index space and must not address the ring.
             kv_cache = kv_cache[:-2]
         if len(kv_cache) == 2:
             return tuple(kv_cache)
@@ -306,7 +303,6 @@ class TurboQuantOpsAdapter:
         packet_ids = plan.packet_ids
         tiles, heads = packet_ids.shape
         flat_cache = cache.view(-1, E8_PACKET_BYTES)
-        # Bound temporary tensors for the portable integer decoder by splitting packet batches.
         tiles_per_chunk = max(1, E8_PACKET_BATCH // heads)
         rows = tiles * E8_PACKET_ROWS
         if workspace is not None and rows <= workspace.dense.shape[1]:
@@ -994,10 +990,7 @@ class TurboQuantOpsAdapter:
         plan = turboquant_decode_plan(tokens, num_kv_heads, self._aic_capacity)
         splits = plan.num_splits
         if splits == 1:
-            # Native single-split decode writes output directly, without LSE records.
             return None
-        # A positive context would otherwise take the short-context fused
-        # path, which does not publish the split softmax records.
         block_tables = block_table.expand(tokens, -1).contiguous()
         host_lengths = torch.full((tokens,), history_length, dtype=torch.int32, device="cpu")
         context_lens = torch.full((tokens,), history_length, dtype=torch.int32, device=query.device)
@@ -1073,8 +1066,6 @@ class TurboQuantOpsAdapter:
                 f"output.dtype is {output.dtype} (output shape {tuple(output.shape)}). The "
                 "golden fallback serves any floating dtype; this is the kernel launch path."
             )
-        # The binding also rejects this alias at runtime. Dynamo's fake
-        # tensors have no physical addresses to compare during the trace.
         if not torch.compiler.is_compiling() and query.data_ptr() == output.data_ptr():
             raise ValueError(
                 f"query and output must not alias: both are at data_ptr={query.data_ptr()}. "

@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 """Device-free checks for ACLGraph boundaries used by eager prefill attention."""
 
 import ast
@@ -105,7 +102,6 @@ def test_piecewise_prefill_reuses_model_buckets_and_leaves_attention_eager(graph
         input_view, intermediate_view, attention_view, output_view = views[bucket]
         input_view.fill_(step)
         projected = before_attention(input_view, intermediate_view)
-        # This is the eager split: metadata may change within a replay bucket.
         assert not context.capturing
         attention_view.zero_()
         torch.add(projected[:live], live, out=attention_view[:live])

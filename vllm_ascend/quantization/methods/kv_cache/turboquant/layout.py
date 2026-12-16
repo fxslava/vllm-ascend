@@ -1,7 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-#
-# This file is a part of the vllm-ascend project.
 """Byte layout of the TurboQuant three-plane KV cache page.
 
 One page of the TurboQuant cache holds three things, and exactly one module
@@ -24,41 +20,31 @@ once.
 No backend or vLLM imports are required for page sizing.
 """
 
-from typing import Final
+import math
+from dataclasses import dataclass
+from typing import Any, Final
 
 import torch
 
-from vllm_ascend.turboquant.config import turboquant_enabled as turboquant_enabled
+from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import SWA_SINK_BF16_BLOCKS, SWA_SINK_BLOCK_SIZE
 
-# Two signed INT4 codes per byte, low nibble first.
 TURBOQUANT_PACK_FACTOR: Final[int] = 2
 
-# Plane 0 is the key tensor, plane 1 the value tensor, in the packed cache and
-# in the scale cache alike.
 TURBOQUANT_PLANES: Final[int] = 2
 TURBOQUANT_KEY_PLANE: Final[int] = 0
 TURBOQUANT_VALUE_PLANE: Final[int] = 1
 
-# The INT8 K0 of the arch-3510 fractal: the inner Hadamard factor is 32 wide
-# because one Cube contraction is exactly one K fractal. A head that is not a
-# whole number of groups has no rotation.
 TURBOQUANT_GROUP: Final[int] = 32
 
-# Every operand base address the kernels read or write is one aligned GM burst.
 TURBOQUANT_GM_BURST_BYTES: Final[int] = 32
 
-# Environment switch. ENABLE_TURBOQUANT selects the TurboQuant backend
-# (vllm_ascend/platform.py) and with it the packed cache spec and the
-# three-plane carve (vllm_ascend/worker/model_runner_v1.py).
 TURBOQUANT_ENABLE_ENV: Final[str] = "ENABLE_TURBOQUANT"
 
-# One fp32 scale per (plane, head, token).
 TURBOQUANT_SCALE_DTYPE: Final[torch.dtype] = torch.float32
 TURBOQUANT_SCALE_DTYPE_SIZE: Final[int] = 4
 TURBOQUANT_E8_QUANT_MODE: Final[int] = 2
 E8_HEAD_SIZE: Final[int] = 256
 E8_PACKET_ROWS: Final[int] = 64
-# Native e8_decode::valid_block_size accepts powers of two up to this limit.
 E8_MAX_BLOCK_SIZE: Final[int] = 1024
 E8_BLOCK_SIZES: Final = tuple(1 << n for n in range(E8_PACKET_ROWS.bit_length() - 1, E8_MAX_BLOCK_SIZE.bit_length()))
 E8_PACK_FACTOR: Final[int] = 4
@@ -256,3 +242,108 @@ def turboquant_plane_views(
         raw_v.view(torch.int8).view(packed_shape),
         raw_scale.view(TURBOQUANT_SCALE_DTYPE).view(turboquant_scale_cache_shape(num_blocks, block_size, num_kv_heads)),
     )
+
+
+def aligned_bytes(size: int, alignment: int = TURBOQUANT_GM_BURST_BYTES) -> int:
+    return -(-size // alignment) * alignment
+
+
+def hybrid_page_bytes(config: Any, block_size: int, element_bytes: int) -> int:
+    model = config.model_config
+    heads = model.get_num_kv_heads(config.parallel_config)
+    dense = TURBOQUANT_PLANES * heads * model.get_head_size() * element_bytes * block_size
+    return aligned_bytes(max(dense, config.cache_config.mamba_page_size_padded or 0))
+
+
+@dataclass(frozen=True)
+class StateGeometry:
+    offsets: tuple[int, ...]
+    stride: int
+
+    @classmethod
+    def from_spec(cls, spec: Any, *, compact: bool) -> "StateGeometry":
+        offsets = []
+        end = 0
+        alignment = TURBOQUANT_GM_BURST_BYTES if compact else 1
+        for shape, dtype in zip(getattr(spec, "shapes", ()), getattr(spec, "dtypes", ()), strict=True):
+            alignment = math.lcm(alignment, dtype.itemsize)
+            start = aligned_bytes(end, dtype.itemsize)
+            offsets.append(start)
+            end = start + math.prod(shape) * dtype.itemsize
+        minimum = spec.real_page_size_bytes if compact else spec.page_size_bytes
+        return cls(tuple(offsets), aligned_bytes(max(end, minimum), alignment))
+
+
+def validate_kpool_alignment(block_size: int, index_kpool: int | None) -> None:
+    if index_kpool is None:
+        return
+    index_tile = 16
+    alignment = math.lcm(SWA_SINK_BLOCK_SIZE, index_kpool * index_tile)
+    if block_size % alignment:
+        raise ValueError(
+            f"TurboQuant decode block size {block_size} conflicts with sparse index-kpool geometry "
+            f"(index_kpool={index_kpool}), which requires a multiple of {alignment}"
+        )
+
+
+def decode_block_size_for(requested: int, *, uses_e8: bool) -> int:
+    """Round post-load scheduler geometry while retaining separate Mamba padding."""
+    rounded = max(E8_PACKET_ROWS, 1 << (requested - 1).bit_length())
+    return min(rounded, E8_MAX_BLOCK_SIZE) if uses_e8 else rounded
+
+
+@dataclass(frozen=True)
+class BlockGeometry:
+    """One scheduler page and its private physical allocation, in bytes."""
+
+    plane_bytes: int
+    scale_bytes: int
+    scheduler_bytes: int
+    physical_bytes: int
+
+    @property
+    def payload_bytes(self) -> int:
+        return TURBOQUANT_PLANES * self.plane_bytes + self.scale_bytes
+
+    @classmethod
+    def from_spec(cls, spec: Any) -> "BlockGeometry":
+        shape = spec.block_size, spec.num_kv_heads, spec.head_size
+        if spec.uses_e8:
+            if spec.block_size not in E8_BLOCK_SIZES:
+                raise ValueError(f"TurboQuant E8 requires a block size in {E8_BLOCK_SIZES}")
+            plane = e8_packed_plane_bytes(*shape)
+            scales = 0
+        else:
+            plane = turboquant_packed_plane_bytes(*shape)
+            scales = turboquant_scale_plane_bytes(spec.block_size, spec.num_kv_heads)
+        real = TURBOQUANT_PLANES * plane + scales
+        scheduler = spec.page_size_padded if spec.page_size_padded is not None else real
+        if scheduler < real:
+            raise ValueError(f"TurboQuant padded page {scheduler} is smaller than its payload {real}")
+        if spec.page_size_padded is not None and scheduler % TURBOQUANT_GM_BURST_BYTES:
+            raise ValueError(f"TurboQuant page must contain whole {TURBOQUANT_GM_BURST_BYTES}-byte GM bursts")
+        physical = real if spec.uses_e8 and spec.precision_window else scheduler
+        return cls(plane, scales, scheduler, physical)
+
+
+@dataclass(frozen=True)
+class FixedReserve:
+    precision: int = 0
+    sink_tail: int = 0
+    checkpoints: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.precision + self.sink_tail + self.checkpoints
+
+    @classmethod
+    def from_spec(cls, spec: Any, requests: int) -> "FixedReserve":
+        if not getattr(spec, "uses_swa_sink", False):
+            return cls()
+        if requests < 0:
+            raise ValueError("TurboQuant request count must be nonnegative")
+        token = TURBOQUANT_PLANES * spec.num_kv_heads * spec.head_size * spec.dtype.itemsize
+        if spec.precision_window:
+            return cls(precision=requests * spec.precision_window * token)
+        page = SWA_SINK_BLOCK_SIZE * token
+        return cls(sink_tail=requests * SWA_SINK_BF16_BLOCKS * page, checkpoints=spec.swa_sink_checkpoint_pages * page)

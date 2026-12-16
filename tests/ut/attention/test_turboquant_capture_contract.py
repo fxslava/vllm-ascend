@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Device-free checks for TurboQuant decode capture safety.
 
 Cover stable pointers, padded extents, host staging, kernel eligibility, and
@@ -25,8 +23,10 @@ from tests.helpers.turboquant import (
     make_metadata_builder,
     register_ops,
 )
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_SPLITS,
     TURBOQUANT_DECODE_UNPACK,
     TURBOQUANT_FUSED_CONTEXT_LIMIT,
@@ -40,8 +40,6 @@ from vllm_ascend.attention.turboquant_config import (
     turboquant_decode_tiling_words,
     turboquant_tiling_upper_bound_words,
 )
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 
 NAMESPACE = "turboquant_ops"
 CPU = torch.device("cpu")
@@ -55,25 +53,13 @@ BATCH = 2
 MAX_BLOCKS = 2
 
 
-# ---------------------------------------------------------------------------
-# Test doubles
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# The torch-function recorder
-# ---------------------------------------------------------------------------
-
-# Every torch function the clean decode launch path may call. All of them are
-# views, metadata reads or pure Python-visible shape arithmetic: none allocates
-# device memory and none reads device memory on the host.
 _ALLOWED = frozenset(
     {
-        "__get__",  # Tensor.device / .dtype / .shape property access
+        "__get__",
         "__getitem__",
         "__len__",
-        "contiguous",  # a no-op on an already-contiguous tensor
-        "data_ptr",  # an address comparison, not a read of device memory
+        "contiguous",
+        "data_ptr",
         "detach",
         "dim",
         "is_contiguous",
@@ -87,8 +73,6 @@ _ALLOWED = frozenset(
     }
 )
 
-# Host synchronisations: a device-to-host read. Illegal on a capturing stream
-# (107030) and, where it feeds a Python branch, baked into the capture.
 _SYNC = frozenset({"cpu", "item", "tolist", "numpy", "__bool__", "__float__", "__int__", "__index__"})
 
 
@@ -99,14 +83,11 @@ class _LaunchWatcher(TorchFunctionMode):
         super().__init__()
         self.names: list[str] = []
 
-    def __torch_function__(self, func, types_, args=(), kwargs=None):  # noqa: ANN001
+    def __torch_function__(self, func, types_, args=(), kwargs=None):
         kwargs = kwargs or {}
         name = getattr(func, "__name__", repr(func))
         self.names.append(name)
         if name == "to":
-            # `.to()` is only a sync when it crosses to the host; `.to(dtype)`
-            # on a device tensor is an ordinary (allocating) device op, which
-            # the allowlist already refuses.
             target = kwargs.get("device", args[1] if len(args) > 1 else None)
             if isinstance(target, (str, torch.device)) and torch.device(target).type == "cpu":
                 self.names.append("to(cpu)")
@@ -119,11 +100,6 @@ class _LaunchWatcher(TorchFunctionMode):
     @property
     def disallowed(self) -> list[str]:
         return sorted({n for n in self.names if n not in _ALLOWED})
-
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
 
 
 def _tier1(tokens: int) -> dict[str, torch.Tensor]:
@@ -210,11 +186,6 @@ def _run_decode(decode: dict[str, Any]) -> _LaunchWatcher:
     return watcher
 
 
-# ---------------------------------------------------------------------------
-# G10
-# ---------------------------------------------------------------------------
-
-
 def test_g10_the_decode_launch_performs_no_host_sync(decode: dict[str, Any]) -> None:
     """No device-to-host read anywhere in the Python half of the launch."""
     watcher = _run_decode(decode)
@@ -246,7 +217,7 @@ def test_g10_the_second_step_rebuilds_no_rotation_constant(
     It is how the codec builds its ``codec_tables`` and ``h16`` operands,
     and those are pure functions of the head size. A call here is B7 of the RFC.
     """
-    from vllm_ascend.attention import turboquant_codec as module
+    from vllm_ascend.quantization.methods.kv_cache.turboquant import codec as module
 
     calls: list[int] = []
     real = module._sylvester_hadamard
@@ -261,13 +232,6 @@ def test_g10_the_second_step_rebuilds_no_rotation_constant(
     assert calls == [], f"the decode rebuilt a rotation constant {len(calls)} times (orders {calls})"
 
 
-# ---------------------------------------------------------------------------
-# G5
-# ---------------------------------------------------------------------------
-
-# The schema's argument order, as `ops.def` declares it. Pinned against the
-# bindings by test_turboquant_op_schemas.py; named here so a positional
-# assertion reads as the argument rather than as an index.
 _ARG = {
     name: index
     for index, name in enumerate(
@@ -337,11 +301,6 @@ def test_g5_the_op_is_handed_the_builder_owned_tier1_buffers(decode: dict[str, A
         )
 
 
-# ---------------------------------------------------------------------------
-# G4
-# ---------------------------------------------------------------------------
-
-
 def test_g4_no_scalar_argument_depends_on_the_metadata(decode: dict[str, Any]) -> None:
     """Every ``int``/``float`` argument is config or tensor geometry.
 
@@ -368,8 +327,6 @@ def test_g4_no_scalar_argument_depends_on_the_metadata(decode: dict[str, Any]) -
     for name, value in expected.items():
         assert first[_ARG[name]] == value, f"{name} is {first[_ARG[name]]!r}, expected {value!r}"
 
-    # A second step with different context lengths and a different request
-    # count must not move any of them.
     decode["entry"].calls.clear()
     other = _metadata(tokens=1)
     other.seq_lens_gpu = torch.tensor([4096], dtype=torch.int32)
@@ -384,11 +341,6 @@ def test_g4_no_scalar_argument_depends_on_the_metadata(decode: dict[str, Any]) -
         assert second[_ARG[name]] == first[_ARG[name]], f"{name} changed between steps"
 
 
-# ---------------------------------------------------------------------------
-# G6
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("tokens", [1, 2, 7, 16, 31, 64, 128, 256])
 @pytest.mark.parametrize("splits", [1, 2, 4, 8])
 def test_g6_the_upper_bound_covers_every_derivable_geometry(tokens: int, splits: int) -> None:
@@ -398,7 +350,10 @@ def test_g6_the_upper_bound_covers_every_derivable_geometry(tokens: int, splits:
     step with fewer requests or fewer splits must fit inside it. ``grid`` is the
     op's own derivation and is capped at ``kDecodeMaxGrid``.
     """
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_DECODE_MAX_GRID, TURBOQUANT_DECODE_MAX_SPLITS
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
+        TURBOQUANT_DECODE_MAX_GRID,
+        TURBOQUANT_DECODE_MAX_SPLITS,
+    )
 
     bound = turboquant_tiling_upper_bound_words(tokens, TURBOQUANT_DECODE_MAX_SPLITS)
     for grid in range(1, TURBOQUANT_DECODE_MAX_GRID + 1):
@@ -407,16 +362,12 @@ def test_g6_the_upper_bound_covers_every_derivable_geometry(tokens: int, splits:
 
 
 def test_g6_the_bound_is_monotone_in_the_request_count() -> None:
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_DECODE_MAX_SPLITS
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_DECODE_MAX_SPLITS
 
     bounds = [turboquant_tiling_upper_bound_words(n, TURBOQUANT_DECODE_MAX_SPLITS) for n in range(1, 33)]
     assert bounds == sorted(bounds)
     assert len(set(bounds)) > 1
 
-
-# ---------------------------------------------------------------------------
-# The builder: the padded-row contract and the once-per-step fill
-# ---------------------------------------------------------------------------
 
 MAX_NUM_REQS = 8
 
@@ -427,11 +378,9 @@ def test_hybrid_tiling_uses_kernel_pages_instead_of_allocator_pages(
 ) -> None:
     from vllm_ascend.attention import turboquant_metadata
     from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_OP_BUILD_DECODE_TILING
     from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_OP_BUILD_DECODE_TILING
 
-    # The shared builder needs an engine config. Replace only its setup so the
-    # real TurboQuant constructor and per-step tiling arguments run on the CPU.
     def init_base(self, *args, **kwargs):
         self.max_num_blocks_per_req = 32
 
@@ -449,9 +398,6 @@ def test_hybrid_tiling_uses_kernel_pages_instead_of_allocator_pages(
     entry = OpRecorder()
     register_ops(monkeypatch, **{TURBOQUANT_OP_BUILD_DECODE_TILING: entry})
 
-    # Allocator pages 2 and 5 expand into 128-token kernel pages. At allocator
-    # size 1024, a descriptor using the allocator stride reads table[1] at
-    # context position 1024 instead of the required table[8].
     kernel_block_size = 128
     pages_per_allocation = spec.block_size // kernel_block_size
     block_table = torch.tensor(
@@ -491,8 +437,6 @@ def test_the_padded_rows_get_a_zero_context_not_a_one() -> None:
     on to skip a worker.
     """
     builder = _builder()
-    # Two real requests, two FIA dummies: seq_lens arrives length 4 with ones
-    # in the tail, exactly as the shared builder leaves it.
     seq_lens = torch.tensor([64, 128, 1, 1], dtype=torch.int32)
     common = types.SimpleNamespace(num_reqs=2)
 
@@ -527,7 +471,7 @@ def test_the_tiling_fill_is_one_call_for_every_layer(monkeypatch: pytest.MonkeyP
     The point of the change: this used to happen inside the decode launch, so a
     sixty-layer model did it sixty times per step.
     """
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_OP_BUILD_DECODE_TILING
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_OP_BUILD_DECODE_TILING
 
     entry = OpRecorder()
     register_ops(monkeypatch, **{TURBOQUANT_OP_BUILD_DECODE_TILING: entry})
@@ -562,7 +506,7 @@ def test_the_tiling_fill_is_skipped_when_the_operator_is_absent(monkeypatch: pyt
     """
     monkeypatch.setattr(torch, "ops", types.SimpleNamespace())
     builder = _builder()
-    builder._refresh_tiling(builder._context_lens_host_ring[0], 4)  # must not raise
+    builder._refresh_tiling(builder._context_lens_host_ring[0], 4)
 
 
 def test_a_non_power_of_two_block_size_is_refused_before_the_fill(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -573,7 +517,7 @@ def test_a_non_power_of_two_block_size_is_refused_before_the_fill(monkeypatch: p
     first, naming the KV cache spec's block size, and the entry must not be
     called: a refused fill leaves the tiling buffer as it was.
     """
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_OP_BUILD_DECODE_TILING
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_OP_BUILD_DECODE_TILING
 
     entry = OpRecorder()
     register_ops(monkeypatch, **{TURBOQUANT_OP_BUILD_DECODE_TILING: entry})
@@ -616,22 +560,10 @@ def test_the_builder_publishes_every_field_the_launch_reads() -> None:
         "turboquant_prefill_workspace",
     }
     assert extra["turboquant_num_tokens"] == 2, "the extent the descriptors were filled for"
-    # All of the new work is in the subclass, reached only through the hook, so
-    # a non-TurboQuant backend cannot execute any of it.
     assert issubclass(AscendTurboQuantMetadataBuilder, AscendAttentionMetadataBuilder)
     assert "_build_backend_metadata" in vars(AscendTurboQuantMetadataBuilder)
     assert "_refresh_context_lens" in vars(AscendTurboQuantMetadataBuilder)
     assert "_refresh_tiling" in vars(AscendTurboQuantMetadataBuilder)
-
-
-# ---------------------------------------------------------------------------
-# C1-C5 -- the capture contract for the static buffer
-#
-# G10 proves the launch path is clean. These prove the thing it launches over is
-# correct: that the buffer the host fills before a replay and the buffer the
-# replayed kernel reads are the same buffer, at the same address, filled for the
-# same extent.
-# ---------------------------------------------------------------------------
 
 
 class _CopyWatcher(TorchFunctionMode):
@@ -640,7 +572,7 @@ class _CopyWatcher(TorchFunctionMode):
     def __init__(self) -> None:
         self.copies: list[bool] = []
 
-    def __torch_function__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+    def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
         if getattr(func, "__name__", "") == "copy_":
             non_blocking = kwargs.get("non_blocking")
@@ -716,7 +648,7 @@ def test_c2_every_builder_owned_buffer_keeps_one_address(monkeypatch: pytest.Mon
     must also start at word zero, because the op's extent checks are ``>=`` or
     exact against ``numel`` and would not notice a shifted base.
     """
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_OP_BUILD_DECODE_TILING
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_OP_BUILD_DECODE_TILING
 
     register_ops(monkeypatch, **{TURBOQUANT_OP_BUILD_DECODE_TILING: OpRecorder()})
     builder = _builder()
@@ -758,7 +690,7 @@ def test_c3_the_launch_path_never_fills_the_tiling_buffer(
     own descriptors when it finds them stale, which is why both ops are
     registered here and only one of them may be called.
     """
-    from vllm_ascend.attention.turboquant_config import (
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
         TURBOQUANT_KERNEL_OPS,
         TURBOQUANT_OP_BUILD_DECODE_TILING,
         TURBOQUANT_OP_FUSED_DECODE,
@@ -810,7 +742,7 @@ def test_c4_a_multi_token_decode_step_is_refused() -> None:
 @pytest.mark.parametrize("per_req", [None, 1])
 def test_c4_an_ordinary_decode_step_is_not_refused(per_req: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """One token per request, however the field is spelled."""
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_OP_BUILD_DECODE_TILING
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_OP_BUILD_DECODE_TILING
 
     register_ops(monkeypatch, **{TURBOQUANT_OP_BUILD_DECODE_TILING: OpRecorder()})
     common = types.SimpleNamespace(num_reqs=2)
@@ -889,11 +821,6 @@ def test_c5_the_real_staging_is_pinned_when_the_host_can_pin() -> None:
     assert "_staging_pinned = False" in source, "a host with no pinned allocator must still work"
 
 
-# ---------------------------------------------------------------------------
-# P0 -- the debug decode/golden replay and its disk dumps are gone
-# ---------------------------------------------------------------------------
-
-
 def test_p0_the_validate_env_cannot_reintroduce_a_reference_replay_or_a_dump(
     monkeypatch: pytest.MonkeyPatch, decode: dict[str, Any], tmp_path: Any
 ) -> None:
@@ -911,11 +838,6 @@ def test_p0_the_validate_env_cannot_reintroduce_a_reference_replay_or_a_dump(
     assert len(decode["entry"].calls) == 1, "the decode must launch exactly once"
     assert not (tmp_path / "tq_gh6_crash_dump").exists()
     assert not (tmp_path / "tq_camodel_dump").exists()
-
-
-# ---------------------------------------------------------------------------
-# P1-P3 -- the metadata builder's input invariants
-# ---------------------------------------------------------------------------
 
 
 def test_p1_context_lens_must_arrive_on_the_host() -> None:
@@ -1025,38 +947,10 @@ def test_p3_the_zero_padding_and_the_documented_fia_dummy_both_pass() -> None:
     assert host_ones[:4].tolist() == [64, 128, 0, 0]
 
 
-# ---------------------------------------------------------------------------
-# C6 -- the TorchFunctionMode blind spot
-#
-# G10 is a ``TorchFunctionMode`` allowlist, so it sees torch functions and
-# Tensor methods and nothing else. A Python builtin on a non-tensor container is
-# invisible to it *by construction*: ``len(attn_metadata.seq_lens_list)`` reads
-# host-side state the engine builds every step, and G10 recorded nothing,
-# because a list is not a tensor. C1 found that one by reasoning about the
-# descriptor layout rather than by any gate going red.
-#
-# So this is the gate for the whole class rather than for that instance. Every
-# host-side field of ``AscendMetadata`` is replaced with an object that records
-# any Python-level access to itself -- ``len``, subscript, iteration, truth,
-# attribute -- and the fused launch is run. The field names in the failure
-# message are the leak.
-#
-# Why these four fields. ``seq_lens`` and ``seq_lens_cpu`` are the CPU mirror
-# (``_select_seq_lens`` prefers ``_seq_lens_cpu``), ``seq_lens_list`` and
-# ``actual_seq_lengths_q`` are Python lists built per step with ``.tolist()``.
-# Reading any of them inside a launch means the launch depends on host state a
-# captured graph will not re-read. The device fields (``seq_lens_gpu``,
-# ``block_tables``, ``turboquant_*``) are deliberately NOT poisoned: reading
-# those is the whole point.
-# ---------------------------------------------------------------------------
-
-
 class _HostFieldPoison:
     """An ``AscendMetadata`` field that records every Python-level access."""
 
     def __init__(self, name: str, log: list[str]) -> None:
-        # Bypass __setattr__-free design: plain attributes are fine, but they
-        # must not be routed through __getattr__, so they are set directly.
         object.__setattr__(self, "_poison_name", name)
         object.__setattr__(self, "_poison_log", log)
 
@@ -1080,14 +974,10 @@ class _HostFieldPoison:
         return True
 
     def __getattr__(self, attr: str) -> Any:
-        # Everything real is reached through object.__getattribute__ above, so
-        # anything arriving here is the launch asking this field for something.
         self._hit(attr)
         raise AttributeError(attr)
 
 
-# The host-side fields of AscendMetadata, by name
-# (``attention_v1.py:189-192``). None of these may be read inside a launch.
 _HOST_FIELDS = ("seq_lens", "seq_lens_cpu", "seq_lens_list", "actual_seq_lengths_q")
 
 
@@ -1124,10 +1014,8 @@ def test_c6_the_poison_is_live(decode: dict[str, Any]) -> None:
     poison = _HostFieldPoison("seq_lens_list", log)
     assert len(poison) == 2
     assert poison[0] == 64
-    # ``iter`` rather than ``list``, which also probes ``__len__`` as a size hint
-    # and would make the expected log depend on that implementation detail.
     assert next(iter(poison)) == 64
-    probed = "tolist"  # via a name, so ruff does not rewrite it to attribute access
+    probed = "tolist"
     with pytest.raises(AttributeError):
         getattr(poison, probed)
     assert log == [
@@ -1164,38 +1052,12 @@ def test_c6_the_launch_path_uses_no_stream_api() -> None:
     forbidden = ("torch.npu.", "torch_npu.", "synchronize(", "current_stream(", "record_stream(")
     for function in launch_path:
         source = inspect.getsource(function)
-        # The docstrings explain why these are absent, so only code lines count.
         code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith(("#", '"', "'")))
         for name in forbidden:
             assert name not in code, (
                 f"{function.__qualname__} names {name!r}. Stream and device-module calls are "
                 "not dispatched through __torch_function__, so G10 cannot see them."
             )
-
-
-# ---------------------------------------------------------------------------
-# G9 and G11, device-free halves
-#
-# Both gates in the RFC need hardware: G9 runs the fused-decode goldens on the
-# CAModel, G11 compares FULL_DECODE_ONLY against PIECEWISE token-for-token on a
-# 950PR. Neither can run here. What *can* run here is the invariant each one
-# protects, checked one level down from the kernel:
-#
-#   G9  protects "this refactor did not change what the kernel computes". The
-#       kernel sees exactly one thing -- the operator's argument tuple -- so if
-#       every argument's provenance, type and value is what it was, the goldens
-#       cannot have moved for any reason inside this change set. G9a freezes
-#       that tuple as a literal table.
-#   G11 protects "a replay produces what an eager step would". A replay
-#       re-executes device work against the pointers, shapes and scalars
-#       recorded at capture, and re-reads nothing else. So the device-free half
-#       is: at a fixed capture extent, two steps that differ in their live
-#       content must agree on every one of those, and differ only in buffer
-#       *contents*. G11a checks exactly that.
-#
-# Neither replaces its hardware gate; each removes a class of reason for the
-# hardware gate to fail.
-# ---------------------------------------------------------------------------
 
 
 def _arg_shape(value: Any) -> Any:
@@ -1252,12 +1114,6 @@ def _built_metadata(builder: Any, width: int, lengths: list[int], block_table: A
     for name, value in extra.items():
         setattr(metadata, name, value)
     metadata.block_tables = block_table
-    # The quantity that genuinely varies between replays of one captured graph:
-    # the padded extent is fixed by the capture size while the live request
-    # count is whatever the scheduler sent. A launch that sliced by this instead
-    # of by the padded extent is the capture bug class G11a exists to catch, so
-    # the fixture has to carry it truthfully or the gate's scalar and shape arms
-    # are vacuous.
     metadata.num_actual_tokens = sum(1 for length in lengths if length)
     return metadata
 
@@ -1280,7 +1136,10 @@ def test_g11a_a_replay_sees_one_address_one_shape_and_one_scalar_set(
     asserting something false and unnecessary; asserting it across steps at one
     width is the real invariant.
     """
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_OP_BUILD_DECODE_TILING, TURBOQUANT_OP_FUSED_DECODE
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
+        TURBOQUANT_OP_BUILD_DECODE_TILING,
+        TURBOQUANT_OP_FUSED_DECODE,
+    )
 
     entry = OpRecorder(result=None)
     register_ops(
@@ -1293,14 +1152,10 @@ def test_g11a_a_replay_sees_one_address_one_shape_and_one_scalar_set(
     width = 4
     query = torch.zeros(width, NUM_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
     output = torch.zeros(width, NUM_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
-    # Persistent, like the runner's own three.
     block_table = torch.zeros(width, MAX_BLOCKS, dtype=torch.int32)
 
     profiles = []
     contents = []
-    # Three steps at one capture extent: a short batch, a long one that crosses
-    # nothing, and one with a dead row -- the shapes a single captured graph
-    # would be replayed over.
     for lengths in ([64, 64, 64, 64], [4096, 2048, 192, 1], [128, 0, 0, 7]):
         metadata = _built_metadata(builder, width, lengths, block_table)
         impl._forward_decode(query, metadata, output)
@@ -1316,7 +1171,6 @@ def test_g11a_a_replay_sees_one_address_one_shape_and_one_scalar_set(
                 "per step is read stale from the second replay onwards."
             )
 
-    # And the gate must not be vacuously green: the live content really differed.
     assert not torch.equal(contents[0], contents[1]), "the three steps were not actually different"
     assert not torch.equal(contents[1], contents[2]), "the three steps were not actually different"
 
@@ -1332,7 +1186,7 @@ def test_g11a_the_per_step_state_lives_only_in_buffer_contents(
     directly: the published context-lens view is the same storage each step and
     its contents change.
     """
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_OP_BUILD_DECODE_TILING
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_OP_BUILD_DECODE_TILING
 
     register_ops(monkeypatch, **{TURBOQUANT_OP_BUILD_DECODE_TILING: OpRecorder()})
     builder = _builder()
@@ -1345,11 +1199,6 @@ def test_g11a_the_per_step_state_lives_only_in_buffer_contents(
     assert not torch.equal(before, second), "the refresh did not reach the buffer"
 
 
-# The complete launch ABI, frozen. Each entry is (kind, provenance) where
-# provenance names where the value must come from -- a Tier-0 constant on the
-# layer, a cache plane, a builder-owned buffer, or a configuration scalar with
-# its value. The kernel sees nothing but this tuple, so if it is unchanged the
-# CAModel goldens cannot have moved for any reason inside this change set.
 _LAUNCH_ABI: tuple[tuple[str, str, Any], ...] = (
     ("query", "tensor", "step"),
     ("pi_signs", "tensor", "tier0"),
@@ -1454,28 +1303,6 @@ def test_g9a_the_abi_table_covers_the_schema_exactly() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# G8, restated
-#
-# G8 in the RFC compared the AIV tiling builder's output against
-# ``build_decode_tiling`` word for word. Rung 5 is withdrawn, so there is no
-# second producer to compare against -- which means G8's invariant is now the
-# stronger one it was always standing in for: **``build_decode_tiling`` is the
-# only thing that writes a descriptor.** Nothing else may reproduce any part of
-# its arithmetic, because a second implementation that agreed on the cases
-# anyone tested and disagreed elsewhere is exactly the failure G8 was built to
-# catch, and now there is no oracle to catch it with.
-#
-# The arithmetic itself is gated in C++, device-free, by
-# ``tests/ut/ops/turboquant/common/decode_tiling_gate.hpp`` -- the dispatch
-# odometer and the descriptors against an explicit page walk, over a uniform
-# grid and a ragged one including zero-length rows. This file holds the Python
-# half: that Python contributes nothing to it.
-# ---------------------------------------------------------------------------
-
-# Every field of TurboQuantDecodeTilingData whose value is a function of a
-# context length. If one of these names is computed in Python, there are two
-# producers.
 _DESCRIPTOR_FIELDS = (
     "num_tiles",
     "tail_rows",
@@ -1503,9 +1330,6 @@ def test_g8_python_reproduces_none_of_the_tiling_arithmetic() -> None:
 
     from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
 
-    # Identifiers only. Dropping STRING and COMMENT tokens is the whole point:
-    # this module *documents* these field names extensively and must keep doing
-    # so, while naming one in code is the defect.
     identifiers = set()
     for module in (turboquant_v1, turboquant_ops, turboquant_metadata):
         with open(module.__file__, encoding="utf-8") as handle:
@@ -1518,8 +1342,6 @@ def test_g8_python_reproduces_none_of_the_tiling_arithmetic() -> None:
             "build_decode_tiling owns; computing it here makes two producers of the tiling and "
             "removes the only oracle there is."
         )
-    # The explicit threshold may be forwarded to the builder/launch. Python
-    # must still leave every per-token fuse decision to C++ and the device.
     for module in (turboquant_v1, turboquant_ops, turboquant_metadata):
         with open(module.__file__, encoding="utf-8") as handle:
             tree = ast.parse(handle.read())
@@ -1540,15 +1362,12 @@ def test_g8_the_tiling_buffer_is_filled_by_the_operator_alone(monkeypatch: pytes
     ``build_decode_tiling`` plus a host-to-device copy. Anything else writing
     the buffer is a second producer by another name.
     """
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_OP_BUILD_DECODE_TILING
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_OP_BUILD_DECODE_TILING
 
     entry = OpRecorder()
     register_ops(monkeypatch, **{TURBOQUANT_OP_BUILD_DECODE_TILING: entry})
     builder = _builder()
     tiling = builder._tiling
-    # Dirtied first, and with a value the buffer never holds naturally. A fresh
-    # buffer is all zeros, so against a zero baseline a Python ``zero_()`` of it
-    # is invisible -- the first run of this gate let exactly that probe through.
     tiling.fill_(0x5A5A)
     before = tiling.clone()
 
@@ -1563,35 +1382,10 @@ def test_g8_the_tiling_buffer_is_filled_by_the_operator_alone(monkeypatch: pytes
 
     assert len(entry.calls) == 1, f"the tiling was filled {len(entry.calls)} times, not once"
     assert entry.args[1] is tiling, "the operator was handed something other than the owned buffer"
-    # The recorder does not write, so the buffer being untouched after a full
-    # metadata build is the proof: Python wrote nothing into it, and the only
-    # code that ever will is the operator body, which is build_decode_tiling
-    # plus one host-to-device copy. The context-lens buffer, by contrast, *is*
-    # written here -- the builder stages the zero-padded lengths and uploads
-    # them -- so a blanket "no in-place writes" assertion would be false.
     assert torch.equal(tiling, before), (
         "something other than the operator wrote the tiling buffer: "
         "the only writer may be build_decode_tiling, through the op."
     )
-
-
-# ---------------------------------------------------------------------------
-# C5 as a class, not a one-off
-#
-# The defect C5 fixed -- a persistent, *unpinned* host buffer copied
-# ``non_blocking=True`` and rewritten on the next step -- is a shape, and the
-# shape is everywhere. An AST sweep of ``vllm_ascend`` finds 179 explicit
-# ``non_blocking`` sites, 61 of which are a host buffer reached through an
-# attribute with no pinning anywhere in the source expression. Almost all are
-# the engine's own staging (``self.positions_cpu``, ``self.temperature_cpu``,
-# ``self.optimistic_seq_lens_cpu``, ...), so this is the house pattern rather
-# than a TurboQuant defect, and changing 61 of them is not something that can
-# be justified or verified from here.
-#
-# What this gate does is narrow and keepable: the TurboQuant surface may not
-# regress to a literal. Every ``non_blocking`` it passes must be derived from
-# whether the staging is actually pinned, so the two can never disagree.
-# ---------------------------------------------------------------------------
 
 
 def test_c5_the_turboquant_surface_passes_no_literal_non_blocking() -> None:
@@ -1784,8 +1578,6 @@ def test_capture_ingress_and_decode_reuse_prepared_padded_buffers(
         assert len(tiling.calls) == len(profiles) + 1
         assert tiling.calls[-1][0][5] == block_size
         assert metadata.turboquant_slot_mapping.tolist() == slots[:live] + [-1] * (BATCH - live)
-        # Poison all host mirrors, including the one the old ingress phase
-        # selector read. Neither launch may rebuild metadata during capture.
         log = []
         for field in _HOST_FIELDS:
             setattr(metadata, field, _HostFieldPoison(field, log))

@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Optional dispatch logging and inference profiling, independent of attention.
 
 Execution implementation (PyTorch or a custom operator) and tensor device are
@@ -28,7 +26,6 @@ try:
 except ModuleNotFoundError as exc:
     if exc.name != "vllm":
         raise
-    # The standalone CPU codec also supports tracing without the engine.
     logger = logging.getLogger(__name__)
 
 TURBOQUANT_PROFILE_ENV: Final[str] = "TURBOQUANT_PROFILE"
@@ -58,7 +55,6 @@ def trace_turboquant_phase(forward: Callable[_Parameters, _Result]) -> Callable[
         try:
             capturing = capture_query is not None and capture_query()
         except RuntimeError:
-            # A failed diagnostic stream query must not replace inference.
             return forward(*args, **kwargs)
         if capturing:
             return forward(*args, **kwargs)
@@ -78,7 +74,7 @@ def turboquant_profile_enabled() -> bool:
     return envs.TURBOQUANT_PROFILE
 
 
-class DispatchImplementation(str, Enum):  # noqa: UP042 - Python 3.10 compatibility
+class DispatchImplementation(str, Enum):
     PYTORCH = "pytorch"
     CUSTOM_OP = "custom_op"
 
@@ -157,9 +153,6 @@ class NpuProfilerBackend:
     """Keep torch_npu optional until an NPU trace is explicitly requested."""
 
     def is_capturing(self) -> bool:
-        # Missing capture support is common in older torch_npu builds. An
-        # actual runtime failure is handled by InferenceTelemetry, which skips
-        # measurement rather than assuming that opening a profiler is safe.
         capture_query = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
         return bool(capture_query()) if capture_query is not None else False
 
@@ -226,7 +219,6 @@ class InferenceTelemetry:
         try:
             result = forward(**arguments)
         except BaseException as error:
-            # A profiler must never suppress or replace an inference exception.
             self._close_session(session, type(error), error, error.__traceback__)
             raise
         else:

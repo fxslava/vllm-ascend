@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 import os
 
 import pytest
@@ -8,19 +5,22 @@ import torch
 import torch_npu
 
 from tests.attention.turboquant_digital_twin import (
-    make_digital_twin_backend,
-    make_digital_twin_cache,
-    make_digital_twin_metadata_builder,
     run_attention_step,
     turboquant_digital_twin,
 )
-from vllm_ascend.attention import turboquant_e8, turboquant_reference_cache
-from vllm_ascend.attention.turboquant_config import (
+from tests.helpers.turboquant_attention import (
+    _recover_history,
+    make_turboquant_backend,
+    make_turboquant_cache,
+    make_turboquant_metadata_builder,
+)
+from vllm_ascend.attention.turboquant_hybrid_attention import dense_attention_with_lse, empty_attention, merge_attention
+from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_FIA_VERSION_ENV,
     TURBOQUANT_NAMESPACE_ENV,
     TURBOQUANT_STAGES_ENV,
 )
-from vllm_ascend.attention.turboquant_hybrid_attention import dense_attention_with_lse, empty_attention, merge_attention
 
 
 @pytest.fixture(
@@ -30,32 +30,12 @@ from vllm_ascend.attention.turboquant_hybrid_attention import dense_attention_wi
     ]
 )
 def device(request):
-    # Keep Torch's small-tensor reference kernels economical on large CPU hosts.
     threads = torch.get_num_threads()
     torch.set_num_threads(min(threads, 4))
     try:
         yield torch.device(request.param)
     finally:
         torch.set_num_threads(threads)
-
-
-def _recover_history(backend, cache, pages, history_rows, device):
-    emulator = backend.emulator
-    if backend._uses_e8:
-        plan = turboquant_e8.prepare_batch(
-            pages[None],
-            torch.tensor([history_rows]),
-            torch.ones(1, dtype=torch.int32),
-            num_tokens=1,
-            num_blocks=cache[0].shape[0],
-            block_size=128,
-            num_kv_heads=backend.num_kv_heads,
-            device=device,
-            use_reader=False,
-        ).requests[0]
-        return tuple(emulator.inverse_rotate(backend.adapter.read_e8_packets(plane, plan)) for plane in cache[:2])
-    key, key_scales, value, value_scales = backend.adapter.gather(*cache[:3], pages[None].to(device))
-    return emulator.decode(key[0], key_scales[0]), emulator.decode(value[0], value_scales[0])
 
 
 def _assert_all_causal_prefixes(output, query, key, value, cold_key, cold_value, scale):
@@ -91,31 +71,26 @@ def test_hybrid_prefill_decode_and_attention_reference(device, monkeypatch, code
         torch.randn(length, heads, head_size, generator=generator, dtype=torch.bfloat16).to(device)
         for heads in (num_heads, kv_heads, kv_heads)
     )
-    # Q, K and V are normally views of one fused projection output.
     q = torch.stack((q, torch.full_like(q, torch.nan)), dim=1)[:, 0]
     pages = (length + block_size - 1) // block_size
     block_table = (1 + 2 * torch.randperm(pages, generator=generator)).to(torch.int32)[None]
     request_slots = torch.tensor([1], dtype=torch.int32)
 
     with turboquant_digital_twin() as launches:
-        backend = make_digital_twin_backend(num_heads, kv_heads, head_size)
-        builder = make_digital_twin_metadata_builder(backend, device, max_reqs=2, max_len=length)
-        cache = make_digital_twin_cache(backend, 2 * pages + 1, 2, device)
+        backend = make_turboquant_backend(num_heads, kv_heads, head_size)
+        builder = make_turboquant_metadata_builder(backend, device, max_reqs=2, max_len=length)
+        cache = make_turboquant_cache(backend, 2 * pages + 1, 2, device)
         prefill, _ = run_attention_step(
             backend, builder, cache, q, k, v, block_table, request_slots, [length], [length]
         )
         assert launches[f"fia_{fia_version}"] > 0
         if codec == 1:
-            # Whole 128-row chunks select S1 and use FIA for history LSE;
-            # the final single-row chunk alone selects native split-K.
             assert launches["npu_turboquant_fused_decode"] == launches["npu_turboquant_build_decode_tiling"] == 1
             assert launches["npu_turboquant_reshape_scatter_aiv"] == pages - 3
         else:
             assert launches["reader"] == 2
 
-        # Replay the same sequence with incremental prefill, one-token decode
-        # across the demotion boundary, and a padded final attention input.
-        replay_cache = make_digital_twin_cache(backend, 2 * pages + 1, 2, device)
+        replay_cache = make_turboquant_cache(backend, 2 * pages + 1, 2, device)
         outputs = []
         cutoffs = [1, 128, 129, 256, 257, 383, 384, 385, 512, 513]
         cutoffs = sorted(set(cutoffs + [length - 1, length]))
@@ -141,8 +116,6 @@ def test_hybrid_prefill_decode_and_attention_reference(device, monkeypatch, code
             outputs.append(actual[: end - start])
             start = end
 
-        # Different GEMM shapes can round partition outputs to adjacent BF16
-        # values. Their FP32 merge can also amplify relative error near zero.
         torch.testing.assert_close(torch.cat(outputs), prefill, rtol=0.008, atol=0.001)
         for full, stepwise in zip(cache, replay_cache):
             torch.testing.assert_close(full, stepwise, rtol=0, atol=0, equal_nan=True)
@@ -180,14 +153,14 @@ def test_lm4_fia_fallback_uses_compacted_history_for_each_request(device, monkey
     block_table = torch.tensor([[5, 1, 6, 0], [2, -1, -1, -1]], dtype=torch.int32)
     with turboquant_digital_twin() as launches:
         monkeypatch.setenv(TURBOQUANT_STAGES_ENV, "none")
-        backend = make_digital_twin_backend(8, 4, 256)
-        builder = make_digital_twin_metadata_builder(backend, device, max_reqs=2, max_len=max(lengths))
-        cache = make_digital_twin_cache(backend, 7, 2, device)
+        backend = make_turboquant_backend(8, 4, 256)
+        builder = make_turboquant_metadata_builder(backend, device, max_reqs=2, max_len=max(lengths))
+        cache = make_turboquant_cache(backend, 7, 2, device)
         out, metadata = run_attention_step(
             backend, builder, cache, q, k, v, block_table, torch.tensor([1, 0]), lengths, lengths
         )
         assert not launches["npu_turboquant_fused_decode"]
-        assert launches["score"] == 6  # Four hot chunks, one hot short request, one compressed history.
+        assert launches["score"] == 6
         assert metadata.tq_history_lens.tolist() == [128, 0]
         history = _recover_history(backend, cache, block_table[0, 1:2], 128, device)
         key, value = (torch.cat((source[:128], part, source[256:385])) for source, part in zip((k, v), history))

@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for the TurboQuant kernel/golden dispatch seam.
 
 Three properties are pinned here:
@@ -38,8 +36,16 @@ from tests.helpers.turboquant import (
     register_ops,
 )
 from vllm_ascend.attention import turboquant_ops, turboquant_v1
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_ingestion import turboquant_plan_strip_ingestion
+from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter, _is_op_registered, load_turboquant_extension
+from vllm_ascend.attention.turboquant_telemetry import (
+    DispatchImplementation,
+    NullDispatchObserver,
+    create_dispatch_observer,
+)
+from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_SPLITS,
     TURBOQUANT_DECODE_UNPACK,
     TURBOQUANT_KERNEL_OPS,
@@ -62,20 +68,12 @@ from vllm_ascend.attention.turboquant_config import (
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
 )
-from vllm_ascend.attention.turboquant_ingestion import turboquant_plan_strip_ingestion
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_KEY_PLANE,
     TURBOQUANT_VALUE_PLANE,
     turboquant_packed_bytes,
     turboquant_scale_cache_shape,
 )
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter, _is_op_registered, load_turboquant_extension
-from vllm_ascend.attention.turboquant_telemetry import (
-    DispatchImplementation,
-    NullDispatchObserver,
-    create_dispatch_observer,
-)
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 
 HEAD_SIZE = 64
 NUM_KV_HEADS = 2
@@ -83,11 +81,6 @@ BLOCK_SIZE = 8
 NUM_BLOCKS = 4
 NAMESPACE = "turboquant_ops"
 CPU = torch.device("cpu")
-
-
-# ---------------------------------------------------------------------------
-# Test doubles
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -107,21 +100,11 @@ def _activations(num_tokens: int, seed: int = 20261107) -> tuple[torch.Tensor, t
     return make_activations(num_tokens, NUM_KV_HEADS, HEAD_SIZE, seed=seed)
 
 
-# The suite's BLOCK_SIZE is 8, which no strip fits in: it is there to pin the
-# ABI and the layout arithmetic, not a page either writer would accept. The
-# strip planner needs a page that holds whole 16-token strips, so the planner
-# tests pass their own.
 STRIP_BLOCK_SIZE = 2 * TURBOQUANT_STRIP_TOKENS
 STRIP_NUM_BLOCKS = 8
 STRIP_SLOTS = STRIP_BLOCK_SIZE * STRIP_NUM_BLOCKS
 
 
-# The ingestion-split tests run in the NZ-tiled cache, because that is what the
-# staged batch writer writes now: TURBOQUANT_INGRESS_NZ=1 puts the page in
-# 64-row tiles, so the page is 64 slots, and the slot-major scale record is
-# padded to one fp32 block, which the (2, num_blocks, H, block_size) plane only
-# fits exactly when 2 * H is a multiple of 8 -- hence 4 KV heads here, the
-# geometry the kernel itself is compiled for.
 NZ_BLOCK_SIZE = 64
 NZ_NUM_KV_HEADS = 4
 NZ_NUM_BLOCKS = 8
@@ -144,10 +127,6 @@ def _nz_activations(num_tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
         torch.randn(shape, generator=generator, dtype=torch.float32),
     )
 
-
-# ---------------------------------------------------------------------------
-# has_kernel
-# ---------------------------------------------------------------------------
 
 ALL_OPS = (
     TURBOQUANT_OP_ROTATE,
@@ -183,11 +162,6 @@ def test_stage_on_but_unregistered_falls_back(monkeypatch: pytest.MonkeyPatch, o
 def test_a_missing_namespace_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(torch, "ops", types.SimpleNamespace())
     assert make_adapter(*TurboQuantKernelStage).has_kernel(TURBOQUANT_OP_ROTATE) is False
-
-
-# ---------------------------------------------------------------------------
-# Dispatch tracing
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -253,13 +227,7 @@ def test_disabled_dispatch_observer_does_not_inspect_tensors(monkeypatch):
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_TRACE", raising=False)
     observer = create_dispatch_observer()
     assert isinstance(observer, NullDispatchObserver)
-    # This object has no tensor properties; disabled telemetry must not ask.
     observer.record("probe", DispatchImplementation.PYTORCH, activations=object())
-
-
-# ---------------------------------------------------------------------------
-# Rotation
-# ---------------------------------------------------------------------------
 
 
 def test_rotate_reference_runs_when_the_stage_is_off(emulator: TurboQuantEmulator) -> None:
@@ -282,22 +250,15 @@ def test_rotate_dispatches_both_directions_to_the_kernel(
     entry.result = egress
     assert adapter.inverse_rotate(x, emulator) is egress
 
-    # (x, pi_signs, rot_tables, h16, output_stage, inv_sqrt_len).
     first, second = (call[0] for call in entry.calls)
     assert first[0] is x
     assert torch.equal(first[1], emulator.pi_signs)
-    # The same BF16 rotation operand the two writers take; see _codec_tables.
     assert first[2].dtype is TURBOQUANT_TABLE_DTYPE
     assert first[3].shape == (16, 16)
     assert first[4] == TURBOQUANT_STAGE_ROTATED_BASIS
     assert first[5] == 1.0
     assert second[4] == TURBOQUANT_STAGE_UNROTATED
     assert second[5] == pytest.approx(emulator.inv_sqrt_len)
-
-
-# ---------------------------------------------------------------------------
-# Quantisation and packing
-# ---------------------------------------------------------------------------
 
 
 def test_quantize_pack_reference_runs_when_the_stage_is_off(emulator: TurboQuantEmulator) -> None:
@@ -334,11 +295,6 @@ def test_unpack_dequant_dispatches_to_the_kernel(monkeypatch: pytest.MonkeyPatch
     assert entry.args == (packed, scales)
 
 
-# ---------------------------------------------------------------------------
-# Ingestion: the two golden writers and the two entry points
-# ---------------------------------------------------------------------------
-
-
 def _assert_cache_holds(
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
@@ -371,8 +327,6 @@ def test_both_reference_writers_land_the_codec_bytes(emulator: TurboQuantEmulato
 
     decode = _caches()
     make_adapter().reshape_scatter_decode(key, value, *decode, slot_mapping, emulator)
-    # The batch V reduction folds halves; scatter uses the K butterfly for both
-    # planes. Their FP32 scales need not be bit-identical in Lloyd-Max mode.
     _assert_cache_holds(*decode, key, value, slot_mapping, emulator, folds=("key", "key"))
 
 
@@ -415,9 +369,6 @@ def test_the_prefill_entry_point_takes_the_batch_writer_abi(
 ) -> None:
     entry = OpRecorder()
     register_ops(monkeypatch, npu_turboquant_reshape_and_cache_a8=entry)
-    # One whole strip at a strip-aligned slot: the plan is a single unpadded run,
-    # so the adapter hands its own tensors over rather than a slice of them and
-    # the recorded arguments are the caller's own objects.
     key, value = _activations(TURBOQUANT_STRIP_TOKENS)
     caches = _caches()
     slot_mapping = torch.arange(TURBOQUANT_STRIP_TOKENS, dtype=torch.int32)
@@ -426,33 +377,18 @@ def test_the_prefill_entry_point_takes_the_batch_writer_abi(
         key, value, *caches, slot_mapping, emulator
     )
 
-    # The schema's order: key, value, the three planes, slot_mapping, pi_signs,
-    # tables, inv_sqrt_len, quant_mode. Every scalar the C launcher also takes
-    # is derived in torch_bindings.cpp from these tensors. There is no mode-4
-    # channel-policy argument: the audited writer is mode-2 only. quant_mode is
-    # 0 (the uniform grid) unless VLLM_ASCEND_TURBOQUANT_QUANT_MODE=1 selects
-    # the Lloyd-Max codebook.
     args = entry.args
     assert len(args) == 10
     assert (args[0], args[1]) == (key, value)
     assert (args[2], args[3], args[4], args[5]) == (*caches, slot_mapping)
     assert torch.equal(args[6], emulator.pi_signs)
-    # BF16, not int8: the batch writer stages this blob as the Cube's BF16 L1
-    # operand (stage_blocks_nz reads `Blocks * Dim * Dim` bfloat16_t elements),
-    # so an int8 tensor of the same element count is half the bytes the kernel
-    # reads AND the wrong arithmetic. This assertion said int8 and passed while
-    # the operand was wrong, so the byte count is asserted too -- that is the
-    # quantity the kernel's L1 reservation is sized in.
     assert args[7].dtype is TURBOQUANT_TABLE_DTYPE
     assert args[7].dtype is torch.bfloat16
     assert args[7].numel() == 2 * (HEAD_SIZE // 32) * 32 * 32
     assert args[7].numel() * args[7].element_size() == 2 * 2 * (HEAD_SIZE // 32) * 32 * 32
-    # +-1 is exact in BF16, so the conversion is a representation change and not
-    # a rounding: every entry is still a unit sign.
     assert torch.equal(args[7].abs().to(torch.float32), torch.ones_like(args[7], dtype=torch.float32))
     assert args[8] == pytest.approx(emulator.inv_sqrt_len)
     assert args[9] == TURBOQUANT_QUANT_MODE
-    # The kernel owns the write, so the golden model must not have run.
     assert torch.equal(caches[0], torch.zeros_like(caches[0]))
 
 
@@ -467,9 +403,6 @@ def test_the_decode_entry_point_takes_the_scatter_writer_abi(
 
     make_adapter(TurboQuantKernelStage.SCATTER).reshape_scatter_decode(key, value, *caches, slot_mapping, emulator)
 
-    # The work split (block_dim, item_begin, item_count), the canary probe and
-    # the cu_seqlens prefix sum are all the binding's, so the schema is tensors
-    # plus the scale fold and the codebook selector.
     args = entry.args
     assert len(args) == 9
     assert (args[0], args[1]) == (key, value)
@@ -478,11 +411,6 @@ def test_the_decode_entry_point_takes_the_scatter_writer_abi(
     assert args[7] == pytest.approx(emulator.inv_sqrt_len)
     assert args[8] == TURBOQUANT_QUANT_MODE
     assert torch.equal(caches[0], torch.zeros_like(caches[0]))
-
-
-# ---------------------------------------------------------------------------
-# Arbitrary token counts: the strip plan
-# ---------------------------------------------------------------------------
 
 
 def _plan(slots: list[int], block_size: int = STRIP_BLOCK_SIZE) -> list[tuple[int, int, int]]:
@@ -623,11 +551,6 @@ def test_the_pad_is_refused_when_it_would_cross_into_the_next_page() -> None:
     assert sorted(_dispatched(plan)) == [0, 1, 2, 3]
 
 
-# ---------------------------------------------------------------------------
-# Arbitrary token counts: the dispatch, and what lands
-# ---------------------------------------------------------------------------
-
-
 def _nz_layout_adapter() -> TurboQuantOpsAdapter:
     """A golden adapter in the NZ-tiled layout both staged writers write.
 
@@ -746,12 +669,8 @@ def test_the_only_slots_touched_beyond_the_step_are_the_planned_pad(
     written = _nz_caches()
     _staged_adapter().reshape_and_cache_prefill(key, value, *written, slot_mapping, emulator)
 
-    # Every slot the step was given, plus the four replicas, and not one more.
     assert sorted(slot for slots in writer.slots for slot in slots) == list(range(num_tokens + 4))
 
-    # Slots 0..223 are pages 0..3 of this geometry, so page 4 is untouched. A
-    # page IS one 64-row tile of the NZ fractal here, so the nominal page axis
-    # and the physical one coincide.
     key_plane = written[0]
     assert torch.equal(key_plane[4], torch.zeros_like(key_plane[4]))
     assert int(key_plane[3].abs().sum()) > 0
@@ -797,7 +716,6 @@ def test_a_head_misaligned_step_reaches_both_writers(
 
     _staged_adapter().reshape_and_cache_prefill(key, value, *_nz_caches(), slot_mapping, emulator)
 
-    # Two batch launches -- one whole strip, one padded -- and one per head token.
     assert len(batch.calls) == 2
     assert batch.calls[0][0][5].tolist() == list(range(32, 48))
     assert batch.calls[1][0][5].tolist() == list(range(48, 64))
@@ -831,11 +749,6 @@ def test_the_scatter_waves_fall_back_to_reference_without_the_scatter_kernel(
         assert torch.equal(got, want)
 
 
-# ---------------------------------------------------------------------------
-# The cache read
-# ---------------------------------------------------------------------------
-
-
 def test_gather_round_trips_through_the_reference_path(emulator: TurboQuantEmulator) -> None:
     key, value = _activations(BLOCK_SIZE)
     caches = _caches()
@@ -857,11 +770,6 @@ def test_gather_dispatches_to_the_kernel(monkeypatch: pytest.MonkeyPatch) -> Non
 
     assert make_adapter(TurboQuantKernelStage.GATHER).gather(*caches, block_tables) is result
     assert entry.args == (*caches, block_tables)
-
-
-# ---------------------------------------------------------------------------
-# The fused decode
-# ---------------------------------------------------------------------------
 
 
 def _launch_buffers(tokens: int, num_heads: int, head_size: int = HEAD_SIZE) -> dict[str, torch.Tensor]:
@@ -967,31 +875,19 @@ def test_fused_decode_passes_the_schema_the_binding_declares(
     assert len(args) == 23
     assert args[0] is query
     assert torch.equal(args[1], emulator.pi_signs)
-    assert args[2].dtype is TURBOQUANT_TABLE_DTYPE  # rot_tables: the same BF16 blob
-    # Unread under KV4_FP8 (ConstTableWords is 0 for an affine mode with the
-    # gather LUT off), so the decode would have accepted either dtype. Asserted
-    # anyway: a decode that runs is no evidence that this operand is right.
+    assert args[2].dtype is TURBOQUANT_TABLE_DTYPE
     assert args[2].numel() == 2 * (HEAD_SIZE // 32) * 32 * 32
-    assert args[3].shape == (16, 16) and args[3].dtype is torch.float16  # h16
-    assert args[4] is None  # gate, read only at output_stage 2
+    assert args[3].shape == (16, 16) and args[3].dtype is torch.float16
+    assert args[4] is None
     assert (args[5], args[6], args[7]) == caches
     assert (args[8], args[9]) == (block_tables, context_lens)
     assert (args[10], args[11], args[12]) == (buffers["tiling"], buffers["workspace"], buffers["query_rot"])
     assert args[13] is output
-    # num_heads, num_kv_heads, num_splits, heads_per_task, output_stage
     assert args[14:19] == (12, NUM_KV_HEADS, TURBOQUANT_DECODE_SPLITS, 6, TURBOQUANT_STAGE_UNROTATED)
     assert args[19] == pytest.approx(0.125)
     assert args[20] == pytest.approx(emulator.inv_sqrt_len)
-    # decode_unpack: 0 (kNative), or 3 (kLloydMaxLut) when
-    # VLLM_ASCEND_TURBOQUANT_QUANT_MODE=1 wrote the cache on the Lloyd-Max
-    # codebook.
     assert args[21] == TURBOQUANT_DECODE_UNPACK
     assert args[22] == fused_context_limit
-
-
-# ---------------------------------------------------------------------------
-# Input validation -- dirty block tables, dirty slots, decode geometry
-# ---------------------------------------------------------------------------
 
 
 def test_p4_gather_refuses_a_negative_page() -> None:
@@ -1136,8 +1032,6 @@ def test_p6_an_aliased_query_and_output_are_refused(
 def test_p6_an_undersized_scale_plane_is_refused(monkeypatch: pytest.MonkeyPatch, emulator: TurboQuantEmulator) -> None:
     entry = OpRecorder()
     register_ops(monkeypatch, npu_turboquant_fused_decode=entry)
-    # The canonical token-major plane is half the footprint the slot-major
-    # decode records need at this H = 2 geometry.
     caches = _caches()
     query = torch.randn(1, 2, HEAD_SIZE, dtype=torch.bfloat16)
     output = torch.zeros(1, 2, HEAD_SIZE, dtype=torch.bfloat16)
@@ -1167,16 +1061,9 @@ def test_p6_a_clean_launch_passes_and_the_reference_fallback_keeps_any_dtype(
     )
     assert len(entry.calls) == 1
 
-    # No decode stage: fused_decode returns None before any geometry check, so
-    # the float32 golden gather path is untouched.
     golden_query = torch.randn(1, 2, HEAD_SIZE, dtype=torch.float32)
     golden_output = torch.zeros(1, 2, HEAD_SIZE, dtype=torch.float32)
     assert _launch_decode(make_adapter(), emulator, _caches(), golden_query, golden_output) is None
-
-
-# ---------------------------------------------------------------------------
-# The phase split in the backend
-# ---------------------------------------------------------------------------
 
 
 class _PhaseRecordingAdapter(TurboQuantOpsAdapter):
@@ -1269,11 +1156,6 @@ def test_no_tokens_writes_nothing(emulator: TurboQuantEmulator) -> None:
     assert impl.adapter.phases == []
 
 
-# ---------------------------------------------------------------------------
-# Loading the extension that carries the registrations
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture
 def unloaded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Put the one-shot loader back to "not tried yet" for this test."""
@@ -1314,7 +1196,6 @@ def test_a_stage_switched_on_attempts_the_import_once(unloaded: None) -> None:
     calls: list[int] = []
     monkey = pytest.MonkeyPatch()
     try:
-        # Anything the loader would do on a second attempt lands here instead.
         monkey.setattr(turboquant_v1.torch.compiler, "is_compiling", lambda: calls.append(1) or False)
         assert load_turboquant_extension() is first
     finally:
@@ -1328,9 +1209,6 @@ def test_missing_operators_are_reported_with_the_stages_that_wanted_them(
     turboquant_caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog = turboquant_caplog
-    # Forced rather than observed: on an ascend950 box the ops really are
-    # registered and nothing would warn, so the warning path only exists to be
-    # tested if the probe answers "missing" here.
     monkeypatch.setattr(turboquant_ops, "_is_op_registered", lambda namespace, op_name: False)
     with caplog.at_level(logging.WARNING):
         make_adapter(TurboQuantKernelStage.SCATTER)
@@ -1368,23 +1246,6 @@ def test_every_reported_operator_is_one_the_bindings_declare() -> None:
     }
     assert set(ALL_OPS) == set(TURBOQUANT_KERNEL_OPS)
     assert set(TURBOQUANT_REGISTERED_OPS) - set(ALL_OPS) == {TURBOQUANT_OP_BUILD_DECODE_TILING}
-
-
-# ---------------------------------------------------------------------------
-# What the staged kernels can actually run
-#
-# The binding TORCH_CHECKs every one of these, and that is the check that
-# matters -- a direct caller cannot skip it. These cover the earlier refusal:
-# the binding's arrives from inside an attention forward, one decode step into a
-# server that has already loaded weights and sized a KV cache, and names a
-# tensor shape; this one names the model and the stage at layer construction.
-#
-# The guard is a REFUSAL rather than a warn-and-fall-back, unlike a missing
-# registration. A kernel that is absent has a golden model behind it and the run
-# stays correct. A kernel that is present and mis-specialised writes one head's
-# rows into another head's page with every canary intact, and neither writer
-# checks its runtime head count against the count it was unrolled over.
-# ---------------------------------------------------------------------------
 
 
 def _geometry(
@@ -1440,7 +1301,7 @@ def test_a_reference_run_is_not_constrained_by_the_kernels(stages: tuple[TurboQu
 )
 def test_every_kernel_pins_the_head_size(stage: TurboQuantKernelStage) -> None:
     """``kHeadSize`` in both writers, ``dim != kHeadSize`` in ``valid_launch``."""
-    _check(_geometry(stage))  # the pinned size is admitted
+    _check(_geometry(stage))
     with pytest.raises(ValueError, match=r"head_size 256"):
         _check(_geometry(stage, head_size=128))
 

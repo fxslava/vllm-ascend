@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared TurboQuant test setup; numerical and layout oracles stay in the tests."""
 
 from contextlib import ExitStack, nullcontext
@@ -12,7 +10,9 @@ import torch
 
 from vllm_ascend.attention import turboquant_metadata
 from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
+from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_MAX_SPLITS,
     TURBOQUANT_DECODE_SPLITS,
     TURBOQUANT_DEFAULT_NAMESPACE,
@@ -25,9 +25,10 @@ from vllm_ascend.attention.turboquant_config import (
     turboquant_decode_workspace_floats,
     turboquant_tiling_upper_bound_words,
 )
-from vllm_ascend.attention.turboquant_layout import turboquant_packed_bytes, turboquant_scale_cache_shape
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
+    turboquant_packed_bytes,
+    turboquant_scale_cache_shape,
+)
 
 CACHE_POISON_SCALE = 2.0**100
 

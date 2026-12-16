@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
-
 from contextlib import AbstractContextManager
 
 from vllm.config.compilation import CUDAGraphMode
@@ -13,14 +10,10 @@ from vllm_ascend.utils import pad_num_tokens
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
 
-# TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
-# rank-local request counts.
 def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs):
     vllm_config = getattr(cudagraph_manager, "vllm_config", None)
     parallel_config = vllm_config.parallel_config if vllm_config is not None else None
     if uniform_token_count and parallel_config is not None and parallel_config.pcp_shard_decode_requests:
-        # num_tokens is already the largest rank-local count, and each sharded
-        # decode request stays whole on one rank.
         num_reqs = num_tokens // uniform_token_count
     if (
         vllm_config is not None
@@ -35,22 +28,18 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
 
 
-# Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
 def initialize_kv_cache(
     self,
     kv_cache_config: KVCacheConfig,
     is_profiling: bool = False,
     kv_cache_allocation_context: AbstractContextManager | None = None,
 ) -> None:
-    # GPUWorker finalizes the PD interleave before KV cache initialization.
     self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
     kv_cache_config = upstream.deepcopy(kv_cache_config)
     self.kv_cache_config = kv_cache_config
 
     block_table_max_model_len = self.max_model_len
     if self.is_encoder_decoder:
-        # Cross-attention block tables need to index encoder tokens, which
-        # can exceed the decoder's max_model_len.
         block_table_max_model_len = max(
             block_table_max_model_len,
             self.scheduler_config.max_num_encoder_input_tokens,
@@ -66,13 +55,8 @@ def initialize_kv_cache(
         block_sizes.append(spec.block_size)
         layer_spec = spec.first_spec if isinstance(spec, upstream.UniformTypeKVCacheSpecs) else spec
         slot_mapping_enabled.append(layer_spec.uses_slot_mapping)
-        # vLLM main lets each cache type report whether it is DCP-sharded;
         dcp_sharded.append(spec.dcp_sharded)
-        # Let each cache type account for CP. Attention KV is DCP-sharded,
-        # while Mamba/GDN recurrent state is replicated across DCP ranks.
         max_num_blocks = spec.max_num_blocks_per_req(self.vllm_config, block_table_max_model_len)
-        # Preserve each cache type's alignment requirements after applying
-        # its topology-aware block-table width.
         max_num_blocks = upstream.get_block_table_width(
             max_num_blocks,
             spec.block_size,
@@ -82,14 +66,12 @@ def initialize_kv_cache(
 
     target_attn_layer_names = None
     if isinstance(self.speculator, upstream.DraftModelSpeculator):
-        # Adaptive verification validates target attention separately.
         target_attn_layer_names = {
             layer_name for group in self.kv_cache_config.kv_cache_groups for layer_name in group.layer_names
         } - self.speculator.draft_attn_layer_names
     draft_attn_layer_names = None
     if isinstance(self.speculator, upstream.DraftModelSpeculator):
         draft_attn_layer_names = self.speculator.draft_attn_layer_names
-    # Metadata builders select attention kernels that need JIT warmup.
     with self.jit_warmup_registry.activate():
         (
             self.attn_groups,
@@ -103,8 +85,6 @@ def initialize_kv_cache(
         )
     additional_attn_cg_support = self.model_state.get_additional_cg_support()
     attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
-    # Read the effective value from the loaded speculator. Without a confidence
-    # head, upstream can provide confidence through its online estimator.
     self.adaptive_verification = upstream.maybe_create_adaptive_verification_manager(
         enable_adaptive_verification=getattr(self.speculator, "enable_adaptive_verification", False),
         attn_groups=self.attn_groups,
@@ -115,9 +95,6 @@ def initialize_kv_cache(
         vllm_config=self.vllm_config,
         target_layer_names=target_attn_layer_names,
         additional_attn_cg_support=additional_attn_cg_support,
-        # Batch-sharded sampling builds its host-side all-to-all plan from
-        # per-request logit counts, so it needs the device-side admitted draft
-        # split whenever the adaptive budget binds.
         copy_admitted_drafts_to_host=self.batch_sharder is not None,
     )
 
@@ -165,7 +142,6 @@ def initialize_kv_cache(
             self.compilation_config.cudagraph_mode,
             piecewise_capture_available=piecewise_capture_available,
         )
-    # vLLM #60517 removed the `tensor_parallel_size` parameter on main.
     cudagraph_mode = self.compilation_config.resolve_cudagraph_mode_and_sizes(
         attn_cg_support.min_cg_support,
         attn_cg_support.min_cg_attn_backend,
@@ -188,7 +164,6 @@ def initialize_kv_cache(
         self.fast_prefill = upstream.FastPrefillHelper(self.cudagraph_manager, self.max_num_tokens)
     upstream.check_attention_cp_compatibility(self.vllm_config, target_attn_layer_names)
     if isinstance(self.speculator, upstream.DraftModelSpeculator):
-        # HACK(woosuk)
         self.speculator.set_attn(
             self.model_state,
             self.kv_cache_config,
@@ -197,11 +172,8 @@ def initialize_kv_cache(
             self.attn_groups,
         )
     if self.speculator is not None:
-        # After set_attn, so the speculator can size its cudagraph mode
-        # to its own attention support.
         self.speculator.init_cudagraph_manager(cudagraph_mode)
 
-    # Capture warmup providers that depend on allocated KV-cache strides.
     with self.jit_warmup_registry.activate():
         kv_caches_dict = upstream.init_kv_cache(
             self.compilation_config.static_forward_context,
@@ -215,8 +187,6 @@ def initialize_kv_cache(
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
         register_sparse_kv_caches(kv_caches_dict)
-    # Scheduler copies operate on physical pages. Exact rings remain private
-    # to requests, and NZ scales need their actual slot-major block views.
     copy_views = kv_caches_dict
     if hasattr(self.kv_cache_config, "turboquant_runtime"):
         copy_views = dict(kv_caches_dict)
@@ -232,11 +202,8 @@ def initialize_kv_cache(
         if tensor is not None and tensor.device == self.device
     ]
     if not is_profiling:
-        # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
         self.kv_caches_by_layer = kv_caches_dict
     self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
-    # Model-state initialization may allocate ReplaySSM trackers. Collect the
-    # final tensors after that binding so scheduler copies keep live references.
     self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
         self.compilation_config.static_forward_context
     )
@@ -244,13 +211,9 @@ def initialize_kv_cache(
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
         self.kv_connector = upstream.get_kv_connector(self.vllm_config, kv_caches_dict)
-        # vLLM main carries routed-experts output through the AuxOutput
-        # connector, which the V2 NPUModelRunner relies on via super().
         if self.vllm_config.aux_output_config.enabled:
             if self.aux_output_connector is None:
-                self.aux_output_connector = upstream.get_aux_output_connector(  # type: ignore[call-arg]
-                    self.model, self.vllm_config
-                )
+                self.aux_output_connector = upstream.get_aux_output_connector(self.model, self.vllm_config)
             self.aux_output_connector.initialize_output_storage(kv_cache_config)
 
 

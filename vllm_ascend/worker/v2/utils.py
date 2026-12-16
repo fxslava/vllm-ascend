@@ -41,16 +41,11 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         cache_dtype: str | None = None,
         excluded_cache_components: set[tuple[str, int]] | None = None,
     ) -> None:
-        # The upstream constructor changed between v0.28 and main. Set the two
-        # fields consumed by this subclass directly, then delegate each logical
-        # component to the version-specific upstream constructor below.
         self.device = device
         self._meta = None
         runner_only_attn_layers = runner_only_attn_layers or set()
         excluded_cache_components = excluded_cache_components or set()
         groups = list(attn_groups_iter)
-        # The 4th component of an mxfp8 tuple is the static checkpoint V
-        # scale: clearing a recycled block must preserve it.
         layer_caches: dict[str, Any] = {}
         for group in groups:
             for layer_name in group.layer_names:
@@ -76,7 +71,6 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 for layer_name in group.layer_names:
                     if layer_name in runner_only_attn_layers:
                         continue
-                    # Offload TopK views are query-row scratch, not paged KV.
                     if (layer_name, component_id) in excluded_cache_components:
                         continue
                     kv_cache = layer_caches[layer_name]
@@ -85,7 +79,6 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                         component = kv_cache
                     elif isinstance(kv_cache, (tuple, list)) and component_id < len(kv_cache):
                         component = kv_cache[component_id]
-                    # Ascend Block Zeroer unpacks tuple/list KV caches; skip empty views to avoid zero-sized launches.
                     if isinstance(component, torch.Tensor) and component.numel() > 0:
                         layer_names.append(layer_name)
                         component_context[layer_name] = SimpleNamespace(kv_cache=component)
@@ -133,7 +126,6 @@ class C8KVBlockZeroer:
         return getattr(self.delegate, name)
 
     def warmup(self, num_kv_blocks: int) -> None:
-        # The upstream warmup path forwards to the delegate when present.
         warmup = getattr(self.delegate, "warmup", None)
         if warmup is not None:
             warmup(num_kv_blocks)
@@ -141,7 +133,6 @@ class C8KVBlockZeroer:
     def zero_block_ids(self, block_ids: list[int]) -> None:
         if not block_ids:
             return
-        # Validate the whole batch before any device write.
         for _, cache, ratio in self.entries:
             num_blocks = cache.shape[0] // ratio
             for block_id in block_ids:
@@ -174,7 +165,6 @@ def torch_cuda_wrapper():
         torch.cuda.set_stream = torch.npu.set_stream
         torch.cuda.current_device = torch.npu.current_device
         torch.cuda.mem_get_info = torch.npu.mem_get_info
-        # GPU V2 prefetch/offload calls this CUDA API during load_model.
         torch.cuda.is_current_stream_capturing = torch.npu.is_current_stream_capturing
         breakable_cudagraph.weak_ref_tensor = weak_ref_tensor
         breakable_cudagraph.weak_ref_tensors = weak_ref_tensors
@@ -203,9 +193,6 @@ def communicator_switch():
 
 @contextmanager
 def torch_npu_graph_wrapper(*args, **kwargs):
-    # MRV2-specific cleanup hook: intentionally reuse the graph context
-    # manager's exit to weak-ref graph workspaces after each capture,
-    # without adding another upstream monkey patch.
     enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
     try:
@@ -225,7 +212,6 @@ def torch_npu_graph_wrapper(*args, **kwargs):
 
 def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
     """Prepare V4.1 RoPE and stable PCP buffer owners before capture."""
-    # Lazy imports avoid the model/cache registration cycle.
     from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPMetadataBuilder
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 

@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 """Exercise the worker and scheduler cache ownership on CPU."""
 
 import ast
@@ -11,15 +8,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.attention import turboquant_layout
-from vllm_ascend.attention.turboquant_hybrid_cache import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant import layout as turboquant_layout
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, E8MambaPool
+from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import (
     SWA_SINK_BF16_BLOCKS,
     SWA_SINK_BLOCK_SIZE,
     TurboQuantSwaSinkSlots,
     swa_sink_history_blocks,
 )
-from vllm_ascend.turboquant.capacity import CacheCapacityPlan, E8MambaPool
-from vllm_ascend.turboquant.layout import BlockGeometry, FixedReserve
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import BlockGeometry, FixedReserve
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -213,8 +210,6 @@ def test_scheduler_flushes_only_retired_blocks_when_request_releases_first_step(
     manager.cache_blocks(request, 385, replay_boundaries=())
     assert manager.block_pool.hash_to_page == {}
 
-    # A one-output request may release its cache without another allocation.
-    # Preemption can also release the table before the forward has retired.
     request.num_computed_tokens = 385
     request.num_in_flight_tokens = 385 if still_in_flight else 0
     assert manager.pop_blocks_for_free(request.request_id) == blocks

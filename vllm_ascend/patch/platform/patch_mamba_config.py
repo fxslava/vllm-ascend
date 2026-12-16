@@ -1,5 +1,3 @@
-# mypy: ignore-errors
-
 import math
 
 import vllm.model_executor.models.config
@@ -74,10 +72,14 @@ def verify_and_update_config(cls, vllm_config) -> None:
 
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_KERNEL_BLOCK_SIZE
-    from vllm_ascend.turboquant.config import turboquant_enabled
-    from vllm_ascend.turboquant.layout import decode_block_size_for, hybrid_page_bytes, validate_kpool_alignment
-    from vllm_ascend.turboquant.plan import GQACodec, resolve_gqa
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_KERNEL_BLOCK_SIZE
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
+        decode_block_size_for,
+        hybrid_page_bytes,
+        validate_kpool_alignment,
+    )
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, resolve_gqa
+    from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
 
     turboquant_active = turboquant_enabled(vllm_config)
     policy = resolve_gqa(vllm_config) if turboquant_active else None
@@ -117,10 +119,6 @@ def verify_and_update_config(cls, vllm_config) -> None:
 
         sfa_c8_packed = model_config.use_mla and _using_sparse_sfa_c8(vllm_config, model_config)
         if sfa_c8_packed:
-            # A C8-packed SFA page holds one token in kv_lora_rank int8 bytes
-            # plus fp32 scale metadata, roughly half the bf16 page. Size the
-            # shared mamba page from the packed page, otherwise it stays at
-            # bf16 geometry and the C8 capacity gain is lost to padding.
             from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
 
             attn_token_page_size = get_sfa_qsfa_packed_head_dim(
@@ -128,21 +126,11 @@ def verify_and_update_config(cls, vllm_config) -> None:
                 model_config.hf_text_config.qk_rope_head_dim,
             )
 
-        # The compressed indexer storage block is consumed by a CANN kernel
-        # whose block size must be a multiple of 16. Keep the scheduler block
-        # C128-aligned while making block_size / index_kpool C16-aligned too.
         alignment_tokens = math.lcm(kernel_block_size, index_kpool * 16)
         min_block_size = cdiv(mamba_raw_page_size, attn_token_page_size)
         requested_block_size = cache_config.block_size or kernel_block_size
         attn_block_size = alignment_tokens * cdiv(max(requested_block_size, min_block_size), alignment_tokens)
         if sfa_c8_packed:
-            # The packed C8 page must cover the mamba state page, otherwise
-            # the page-strided KV view gains a per-block hole and the CANN
-            # operator's AutoContiguous copies the whole KV pool once per
-            # layer per decode step. The covering size is what the alignment
-            # formula derives from min_block_size alone (544 -> 640 for
-            # GLM-5.3-Flash); cap larger requests at it, since they only
-            # coarsen scheduling granularity without adding coverage.
             c8_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
             attn_block_size = min(attn_block_size, c8_block_size)
         if cache_config.block_size != attn_block_size:
@@ -176,10 +164,6 @@ def verify_and_update_config(cls, vllm_config) -> None:
                 decode_block_size,
             )
             cache_config.block_size = decode_block_size
-            # The mamba page must stay covered: the attention page just grew,
-            # so re-derive the padded mamba page from the new block size. The
-            # existing padded value is max(old attention page, mamba raw), so
-            # max() with it is max() with the mamba raw page too.
             kv_cache_dtype = (
                 model_config.dtype
                 if cache_config.cache_dtype == "auto"
@@ -189,13 +173,6 @@ def verify_and_update_config(cls, vllm_config) -> None:
                 vllm_config, decode_block_size, get_dtype_size(kv_cache_dtype)
             )
 
-    # The extract_hidden_states connector (ExampleHiddenStatesConnector) only
-    # manages the dedicated hidden-state cache-only layer; it does not migrate
-    # mamba KV blocks across instances, so it does not require the block-aligned
-    # mamba cache mode. Forcing "align" for it would route hybrid models onto
-    # vLLM's fused GPU postprocess Triton kernel (introduced in vLLM #40172),
-    # which the Ascend Triton backend cannot compile. Leave the mode as vLLM
-    # derived it (e.g. "none" when prefix caching is off) for this case.
     spec_config = vllm_config.speculative_config
     is_extract_hidden_states = (
         spec_config is not None and getattr(spec_config, "method", None) == "extract_hidden_states"

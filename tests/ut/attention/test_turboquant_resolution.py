@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Policy parity against legacy readers and fresh interpreter defaults."""
 
 import json
@@ -16,19 +14,26 @@ import torch
 
 from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant_precision import PrecisionPlanner
+from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capabilities import (
+    engine_aware_selector,
+    selects_gqa,
+    supports_decode_capture,
+)
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TurboQuantOpsConfig,
     turboquant_hybrid_enabled,
     turboquant_precision_window,
 )
-from vllm_ascend.attention.turboquant_layout import e8_packed_plane_bytes, turboquant_page_size_bytes
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
-from vllm_ascend.attention.turboquant_precision import PrecisionPlanner
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend
-from vllm_ascend.turboquant.capabilities import engine_aware_selector, selects_gqa, supports_decode_capture
-from vllm_ascend.turboquant.config import freeze_launch, turboquant_enabled
-from vllm_ascend.turboquant.plan import GQACodec, Retention, bind_plan, resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
+    e8_packed_plane_bytes,
+    turboquant_page_size_bytes,
+)
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, Retention, bind_plan, resolve_plan
+from vllm_ascend.quantization.turboquant_launch import freeze_launch, turboquant_enabled
 
 
 @pytest.fixture(autouse=True)
@@ -116,7 +121,6 @@ def test_fresh_engine_parity(monkeypatch, mode, codec, page):
         size = turboquant_page_size_bytes(128, 4, 256)
     assert size == page
 
-    # A cold worker binds its import defaults after the launcher sets the environment.
     script = """
 import json, sys
 from types import SimpleNamespace
@@ -124,8 +128,8 @@ sys.path.insert(0, "tests/ut/attention")
 import stub_vllm
 if not stub_vllm.vllm_is_importable():
     stub_vllm.install()
-from vllm_ascend.turboquant.plan import resolve_plan
-from vllm_ascend.attention.turboquant_config import TurboQuantOpsConfig
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TurboQuantOpsConfig
 config = SimpleNamespace(additional_config={"turboquant_hybrid": True},
                          model_config=SimpleNamespace(max_model_len=96),
                          cache_config=SimpleNamespace(cache_dtype="auto"))

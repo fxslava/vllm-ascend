@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 """Run the standalone TurboQuant production matrix from a synchronized core checkout."""
 
 from __future__ import annotations

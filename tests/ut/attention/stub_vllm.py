@@ -154,6 +154,9 @@ def install() -> None:
     # logger would pull vllm back in, while leaving every module underneath to be
     # imported normally from the checkout.
     _module("vllm_ascend", REPO / "vllm_ascend")
+    methods = REPO / "vllm_ascend" / "quantization" / "methods"
+    _module("vllm_ascend.quantization.methods", methods)
+    _module("vllm_ascend.quantization.methods.kv_cache", methods / "kv_cache")
     _module("vllm_ascend.attention", REPO / "vllm_ascend" / "attention")
 
     attention_v1 = _module("vllm_ascend.attention.attention_v1")

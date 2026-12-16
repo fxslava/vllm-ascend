@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The fused decode's ingress contract, and a bridge to it from the strip cache.
 
 NOT a mirrored file. The kernels under ``csrc/attention/turboquant`` are a
@@ -87,9 +85,9 @@ from __future__ import annotations
 
 import torch
 
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import TURBOQUANT_STRIP_TOKENS
-from vllm_ascend.attention.turboquant_layout import TURBOQUANT_PACK_FACTOR
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_STRIP_TOKENS
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import TURBOQUANT_PACK_FACTOR
 
 __all__ = [
     "TURBOQUANT_NZ_OPERAND_C0",
@@ -104,24 +102,10 @@ __all__ = [
     "turboquant_strip_cache_to_codes",
 ]
 
-# kCubeTileRows and kOperandC0 of op_kernel/common/turboquant_layout.h. Restated
-# rather than imported because that header is C++;
-# tests/ut/attention/test_turboquant_nz_ingress.py reads the header and fails if
-# either constant drifts from it.
 TURBOQUANT_NZ_TILE_ROWS: int = 64
 TURBOQUANT_NZ_OPERAND_C0: int = 32
 
-# kFp32PerBlock, the fp32 block a scale record is rounded up to.
 TURBOQUANT_FP32_PER_BLOCK: int = 8
-
-
-# ---------------------------------------------------------------------------
-# The decode's addressing, as scalar formulas
-# ---------------------------------------------------------------------------
-#
-# The host-readable statement of what ReadPlane issues. Deliberately scalar and
-# allocation-free: the tests use these as the oracle for the vectorised repack
-# below, so the two must not share code.
 
 
 def turboquant_nz_packed_byte(slot: int, kv_head: int, column: int, num_kv_heads: int, packed_bytes: int) -> int:
@@ -162,11 +146,6 @@ def turboquant_nz_scale_index(slot: int, kv_head: int, kv: int, num_kv_heads: in
     ``ReadPlane`` bursts from, ``scaleCacheGm_[row * scaleSlotFloats]``.
     """
     return slot * turboquant_nz_scale_slot_floats(num_kv_heads) + kv * num_kv_heads + kv_head
-
-
-# ---------------------------------------------------------------------------
-# The conversion
-# ---------------------------------------------------------------------------
 
 
 def _check_geometry(block_size: int, head_size: int) -> None:
@@ -216,7 +195,6 @@ def turboquant_strip_cache_to_codes(
     panel = (num_blocks, num_kv_heads, block_size, packed_bytes)
     codes_key = TurboQuantEmulator.unpack(key_cache.reshape(panel))
 
-    # [page, head, strip, channel, token % 16] -> [page, head, token, channel].
     strip_bytes = TURBOQUANT_STRIP_TOKENS // TURBOQUANT_PACK_FACTOR
     value_strips = value_cache.reshape(num_blocks, num_kv_heads, strips_per_page, head_size, strip_bytes)
     codes_value = (
@@ -241,21 +219,15 @@ def turboquant_codes_to_nz_tiled(codes: torch.Tensor) -> torch.Tensor:
     tiles_per_page = block_size // TURBOQUANT_NZ_TILE_ROWS
     groups = packed_bytes // TURBOQUANT_NZ_OPERAND_C0
 
-    # [page, head, token, channel] -> [tile, head, tileRow, channel]. The global
-    # slot's tile index is page * tiles_per_page + token // kCubeTileRows, so the
-    # tile axis comes out of the page axis and the token axis together.
     tiled = (
         codes.reshape(num_blocks, num_kv_heads, tiles_per_page, TURBOQUANT_NZ_TILE_ROWS, head_size)
         .permute(0, 2, 1, 3, 4)
         .reshape(num_blocks * tiles_per_page, num_kv_heads, TURBOQUANT_NZ_TILE_ROWS, head_size)
     )
 
-    # The weave: interleave channel c with channel c + packed_bytes so that
-    # pack()'s (low, high) pair per byte is exactly the decode's pair.
     low, high = tiled[..., :packed_bytes], tiled[..., packed_bytes:]
     woven = TurboQuantEmulator.pack(torch.stack((low, high), dim=-1).reshape(*tiled.shape[:-1], head_size))
 
-    # [tile, head, tileRow, column] -> [tile, head, group, tileRow, byte].
     return (
         woven.reshape(woven.shape[0], num_kv_heads, TURBOQUANT_NZ_TILE_ROWS, groups, TURBOQUANT_NZ_OPERAND_C0)
         .permute(0, 1, 3, 2, 4)
@@ -279,8 +251,6 @@ def turboquant_scales_to_nz_tiled(scale_cache: torch.Tensor) -> torch.Tensor:
     slot_floats = turboquant_nz_scale_slot_floats(num_kv_heads)
     lanes = TURBOQUANT_PACK_FACTOR * num_kv_heads
 
-    # (plane, page, head, token) -> (page, token, plane, head), so a record's
-    # lane index is kv * num_kv_heads + kv_head.
     records = scale_cache.permute(1, 3, 0, 2).reshape(num_blocks * block_size, lanes)
     out = scale_cache.new_zeros((num_blocks * block_size, slot_floats))
     out[:, :lanes] = records

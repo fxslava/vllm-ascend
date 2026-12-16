@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU contracts for static graph plans sized to available Cube cores."""
 
 from types import SimpleNamespace
@@ -17,8 +15,10 @@ from tests.ut.attention.test_turboquant_capture_contract import (
     _LaunchWatcher,
     _layer,
 )
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TurboQuantKernelStage,
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
@@ -28,8 +28,6 @@ from vllm_ascend.attention.turboquant_config import (
     turboquant_decode_tiling_words,
     turboquant_decode_workspace_floats,
 )
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 
 
 @pytest.mark.parametrize(

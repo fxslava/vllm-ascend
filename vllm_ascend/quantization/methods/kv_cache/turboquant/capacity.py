@@ -1,12 +1,10 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Private V2 allocation accounting. Shared dense and DSA planners stay outside this path."""
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from vllm_ascend.turboquant.layout import FixedReserve, StateGeometry
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import FixedReserve, StateGeometry
 
 
 def group_layers(group: Any) -> Iterator[tuple[str, Any]]:

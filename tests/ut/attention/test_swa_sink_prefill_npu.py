@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Hardware acceptance gate for mask arithmetic and tiled FIA prefill.
 
 BF16 must match the dense FP64 oracle at 0 ULP. Quantized caches use their
@@ -12,17 +10,19 @@ import pytest
 import torch
 import torch_npu
 
-from tests.attention.turboquant_digital_twin import (
-    make_digital_twin_backend,
-    make_digital_twin_cache,
-    make_digital_twin_metadata_builder,
+from tests.helpers.turboquant_attention import (
+    _attention,
+    _oracle,
+    _recover_history,
+    _visible_positions,
+    check_precision_serving,
+    make_turboquant_backend,
+    make_turboquant_cache,
+    make_turboquant_metadata_builder,
 )
-from tests.ut.attention.test_swa_sink_prefill import _attention, _visible_positions
-from tests.ut.attention.test_turboquant_digital_twin import _recover_history
-from tests.ut.attention.test_turboquant_precision import _oracle, check_precision_serving
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillBuffers, SwaSinkPrefillConfig, prefill_tiles
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_reference_cache import decode_e8_labels
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.reference_cache import decode_e8_labels
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
@@ -56,7 +56,6 @@ def test_swa_sink_prefill_fia_accuracy(monkeypatch, mode, context, queries):
     plan = buffers.build([queries], [context], int(queries == 1), queries, True, is_prefilling=[mode != "off"])
     output = torch.empty_like(query)
     for rows, mask in prefill_tiles(plan, plan.requests[0]):
-        # Check the NPU out= mask operations themselves at exact precision.
         assert torch.equal((~mask[..., :context]).cpu().view(rows.stop - rows.start, context), visible[rows])
         context_out, _ = torch_npu.npu_fused_infer_attention_score(
             query=query[rows],
@@ -89,11 +88,11 @@ def test_precision_window_fia_on_device(monkeypatch, codec):
         torch.randn(length, h, width, generator=generator).bfloat16() for h in (heads, kv_heads, kv_heads)
     )
     device = torch.device("npu")
-    backend = make_digital_twin_backend(heads, kv_heads, width)
-    builder = make_digital_twin_metadata_builder(backend, device, max_reqs=1, max_len=length, precision_window=window)
+    backend = make_turboquant_backend(heads, kv_heads, width)
+    builder = make_turboquant_metadata_builder(backend, device, max_reqs=1, max_len=length, precision_window=window)
     if codec == 2:
         assert builder._standalone_e8 and backend.adapter.standalone_e8
-    cache = make_digital_twin_cache(backend, 3, 1, device)[:-2] + tuple(
+    cache = make_turboquant_cache(backend, 3, 1, device)[:-2] + tuple(
         torch.empty((1, window, kv_heads, width), device=device, dtype=query.dtype) for _ in range(2)
     )
     pages = torch.tensor([[2, 1]], dtype=torch.int32)

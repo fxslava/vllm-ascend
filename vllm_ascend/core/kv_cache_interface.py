@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 import inspect
 from collections.abc import Iterable
 from dataclasses import dataclass, fields, replace
@@ -25,18 +22,19 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
-from vllm_ascend.attention.turboquant_hybrid_cache import SWA_SINK_BLOCK_SIZE
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import E8MambaPool
+from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import SWA_SINK_BLOCK_SIZE
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_LABEL_ROW_BYTES,
     E8_PACK_FACTOR,
     TURBOQUANT_E8_QUANT_MODE,
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_PLANES,
     TURBOQUANT_SCALE_DTYPE,
+    BlockGeometry,
+    FixedReserve,
     turboquant_packed_bytes,
 )
-from vllm_ascend.turboquant.capacity import E8MambaPool
-from vllm_ascend.turboquant.layout import BlockGeometry, FixedReserve
 
 
 @dataclass(kw_only=True)
@@ -86,19 +84,10 @@ def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
     return {name: value} if name in inspect.signature(owner).parameters else {}
 
 
-# The architectures bounded replay was written for. Upstream wires the feature
-# into ``vllm/models/deepseek_v41/`` alone -- the DeepSeek-V4 tree never reads
-# the switch -- so the architecture name is the honest test for "this model may
-# replay". Both of this project's spellings for the target are listed: missing
-# the one a checkpoint declares is a switch that can never be turned on.
-#
-# The DSpark draft is deliberately left out. Its SWA cache is a different class
-# (``DeepseekV41DSparkSWACache``) that does not carry the field, so a draft
-# checkpoint would pass a gate that then replays nothing.
 BOUNDED_REPLAY_ARCHITECTURES = frozenset(
     {
-        "DeepseekV41ForCausalLM",  # this repository's registry key
-        "DeepseekV41ForConditionalGeneration",  # the VL spelling
+        "DeepseekV41ForCausalLM",
+        "DeepseekV41ForConditionalGeneration",
     }
 )
 
@@ -130,14 +119,7 @@ def resolve_bounded_replay(vllm_config: VllmConfig, cache_config: CacheConfig | 
     side and ``npu_sparse_flash_mla``'s band path for the clamp.
     """
     if not supports_bounded_replay(getattr(vllm_config, "model_config", None)):
-        # Upstream wires the feature into the DeepSeek-V4.1 tree only -- the V4
-        # tree's attention layer never reads the switch -- so a V4 model is
-        # silent here too: the feature is not part of this model, and no user
-        # can have turned it on for it.
         return False
-    # The switch is absent from release lanes without bounded replay. PCP and
-    # DP share the same cache contract; decoder batch coordination is handled
-    # by DecoderReplayState rather than disabling the cache feature here.
     return bool(getattr(cache_config, "swa_bounded_replay", False))
 
 
@@ -183,17 +165,12 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
     if kv_transfer_config is None:
         return True
 
-    # Connectors loaded through a custom module path are not identified by the
-    # registry name, so conservatively fall back to the legacy layout.
     if getattr(kv_transfer_config, "kv_connector_module_path", None) is not None:
         return False
 
     connector = getattr(kv_transfer_config, "kv_connector", None)
     extra = getattr(kv_transfer_config, "kv_connector_extra_config", {})
     if connector == "MultiConnector":
-        # A single child receives the original cache tensors unchanged. Keep
-        # composite/nested/custom connectors on the legacy layout until their
-        # transfer and completion contracts have been validated separately.
         if not isinstance(extra, dict):
             return False
         children = extra.get("connectors")
@@ -206,8 +183,6 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
         extra = child.get("kv_connector_extra_config", {})
 
     if connector == "MooncakeConnectorV2":
-        # The layerwise worker has a separate transfer contract; preserve the
-        # same exclusion for direct and wrapped connectors.
         return isinstance(extra, dict) and not extra.get("use_layerwise", False)
     return connector == "MooncakePullConnector"
 
@@ -221,34 +196,17 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     separate :class:`AscendSFAIndexerCacheSpec`.
     """
 
-    # TP ranks hold the full latent vector, including quantization scales.
     max_tp_shards: int | None = 1
 
-    # Per-rank query heads used by FlashMLA layout selection. Auxiliary MLA
-    # caches without query heads use the one-latent-head cache contract.
     num_heads: int = 1
     scale_dim: int = 0
     scale_dtype: torch.dtype = torch.int8
-    # Sparse C8 changes the main cache into one packed byte tensor. Keep that
-    # main-cache property here; indexer-specific C8 properties belong to the
-    # indexer spec.
     cache_sparse_sfa_c8: bool = False
     cache_sparse_sfa_turboquant: bool = False
-    # HIF8 C8 (Ascend 950PR/950DT) marks layers whose latent KV cache is
-    # per-tensor-quantized to HIF8 with a static scale. Unlike C8/TQ above it
-    # does NOT repack the cache: the geometry stays the plain MLA latent
-    # layout (kv_lora_rank bytes per token, no embedded scale, empty RoPE
-    # view for NoPE models); only the payload dtype becomes uint8 HIF8
-    # bytes. The flag exists for group-merge uniformity checks.
     cache_sparse_sfa_hif8: bool = False
     store_on_host: bool = False
-    # Ascend kernels consume padded pages through an explicit physical block
-    # stride. vLLM main removed this field from AttentionSpec, but it remains
-    # part of the Ascend runner/backend contract.
     indexes_kv_by_block_stride: bool = False
 
-    # AttentionGroup replaces block_size with the kernel size for builders.
-    # Keep the manager page size for DCP table expansion and address mapping.
     block_table_block_size: int | None = None
 
     def copy_with_new_block_size(self, block_size: int) -> Self:
@@ -287,8 +245,6 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
     @classmethod
     def merge(cls, specs: list[Self]) -> Self:
-        # Uniformity probes may include indexer specs, which share the upstream
-        # MLA base class but do not have the main cache's layout metadata.
         assert all(isinstance(spec, AscendMLAAttentionSpec) for spec in specs), (
             "All attention layers in the same KV cache group must be AscendMLAAttentionSpec."
         )
@@ -328,17 +284,12 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             cache_sparse_sfa_hif8=first_spec.cache_sparse_sfa_hif8,
             store_on_host=first_spec.store_on_host,
             indexes_kv_by_block_stride=first_spec.indexes_kv_by_block_stride,
-            # A merged mixed group must remain in the target lookup. Per-layer
-            # draft ownership is retained by UniformTypeKVCacheSpecs where
-            # target and draft have distinct physical layouts.
             is_draft=all(spec.is_draft for spec in specs),
         )
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         max_model_len = vllm_config.model_config.max_model_len
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
-        # Note(hc): each dcp rank only need save
-        # (max_model_len//dcp_world_size) tokens locally.
         if self.dcp_sharded and dcp_world_size > 1:
             max_model_len = cdiv(max_model_len, dcp_world_size)
         return cdiv(max_model_len, self.block_size) * self.page_size_bytes
@@ -353,7 +304,6 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     indexer retains its own physical cache region, separate from the MLA cache.
     """
 
-    # Indexer keys and their scales are replicated across TP ranks.
     max_tp_shards: int | None = 1
     scale_dim: int = 0
     scale_dtype: torch.dtype = torch.int8
@@ -372,9 +322,6 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     @property
     def state_content_size_bytes(self) -> int:
-        # The V2 layout planner derives strides from stored row bytes. Include
-        # replicated K/scale regions so its descriptors cover the full page;
-        # the indexer reshape still exposes component-major K/scale views.
         return self.sfa_dcp_replicated_indexer_size * (
             self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype)
         )
@@ -410,8 +357,6 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             "the same dtype, scale layout, quantization method, LI quant flags "
             "and DCP replication size."
         )
-        # Preserve Core's role, padding and stride alignment, and reuse its
-        # standard-field validation before restoring the Ascend-only fields.
         return replace(
             super().merge(specs),
             scale_dim=scale_dim_set.pop(),
@@ -427,8 +372,7 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
     """Sliding window attention with MLA cache format."""
 
     cache_dtype_str: str | None = None
-    # DeepseekV4-only: see MLAAttentionSpec.model_version.
-    alignment: int | None = None  # Default to None for no padding.
+    alignment: int | None = None
     model_version: str | None = None
     indexes_kv_by_block_stride: bool = False
     bounded_replay: bool = False
@@ -483,12 +427,10 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
         return False
 
     def get_num_kernel_states(self, kernel_block_size: int) -> int:
-        # One logical pool block owns the whole ring, including lookahead.
         return self.ring_capacity
 
     @property
     def unpadded_page_size_bytes(self) -> int:
-        # The tail stores a fixed K/gate pair; the parent handles page padding.
         return 2 * self.ring_capacity * self.head_size * get_dtype_size(self.dtype)
 
     def __post_init__(self) -> None:
@@ -550,7 +492,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
     tile. Each packet contains its own FP32 row scales.
 
     The arithmetic itself lives in
-    :mod:`vllm_ascend.attention.turboquant_layout` so the page this spec asks
+    :mod:`vllm_ascend.quantization.methods.kv_cache.turboquant.layout` so the page this spec asks
     the allocator for and the bytes the backend writes into it are the same
     numbers. The type is what the runner recognizes: a layer described by this
     spec gets the packet or three-plane carve
@@ -563,9 +505,6 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
     compressed history page to the common recurrent page size.
     """
 
-    # Declared defaults of the shared layout contract, so a group merge can
-    # assert that two layers pack alike; pinned against turboquant_layout by
-    # tests/ut/worker/test_turboquant_hybrid_alloc.py.
     pack_factor: int = TURBOQUANT_PACK_FACTOR
     num_planes: int = TURBOQUANT_PLANES
     scale_dtype: torch.dtype = TURBOQUANT_SCALE_DTYPE
@@ -647,10 +586,6 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
 
     @property
     def unpadded_page_size_bytes(self) -> int:
-        # FullAttentionSpec would size the page from the unpacked head size and
-        # add a second scale budget for a per-token-head quant mode. Both planes
-        # and the scales are already counted here, and ``page_size_bytes``
-        # applies ``page_size_padded`` on top of this number.
         return self.real_page_size_bytes
 
     @classmethod

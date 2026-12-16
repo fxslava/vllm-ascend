@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PyTorch reference codec and reusable rotation operands."""
 
 from __future__ import annotations
@@ -9,7 +7,8 @@ from typing import Final
 
 import torch
 
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_telemetry import trace_turboquant_phase
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     _FP32_EXPONENT_BIAS,
     _FP32_EXPONENT_MASK,
     _FP32_MANTISSA_BITS,
@@ -32,16 +31,13 @@ from vllm_ascend.attention.turboquant_config import (
     TURBOQUANT_TABLE_DTYPE,
     TurboQuantOpsConfig,
 )
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_GROUP,
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_PLANES,
 )
-from vllm_ascend.attention.turboquant_telemetry import trace_turboquant_phase
-from vllm_ascend.turboquant.plan import TurboQuantPlan, resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan
 
-# Bound the [rows, channels, thresholds] FP32 comparison scratch while batching
-# the reference encoder's NPU launches across token/head rows.
 TURBOQUANT_LM_ROWS_PER_CHUNK: Final[int] = 128
 
 
@@ -151,8 +147,6 @@ class TurboQuantEmulator:
         return values
 
     def rotate(self, activations: torch.Tensor) -> torch.Tensor:
-        # Factor Pi as outer Hadamard @ signs @ inner Hadamard. A dense GEMM
-        # can change FP32 accumulation order when a writer splits/pads a batch.
         panel = activations.to(torch.float32).reshape(*activations.shape[:-1], self.groups, self.group)
         panel = self._hadamard_last_dim(panel) * self.pi_signs.reshape(self.groups, self.group)
         return self._hadamard_last_dim(panel.transpose(-1, -2)).transpose(-1, -2).reshape(activations.shape)
@@ -203,7 +197,6 @@ class TurboQuantEmulator:
             lanes = min(num_channels, TURBOQUANT_LM_REDUCTION_LANES)
             chunks = squared_values.reshape(*squared_values.shape[:-1], -1, lanes).unbind(-2)
             squared_values = chunks[0]
-            # Keep the production D=256 left-to-right quarter fold unchanged.
             for chunk in chunks[1:]:
                 squared_values = squared_values + chunk
             indices = torch.arange(lanes, device=row.device)

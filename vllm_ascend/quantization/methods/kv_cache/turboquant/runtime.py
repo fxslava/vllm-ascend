@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-local V2 cache views and scheduler mirrors for packed GQA."""
 
 import math
@@ -8,15 +6,18 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.attention.turboquant_hybrid_cache import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, group_layers
+from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import (
     SWA_SINK_BF16_BLOCKS,
     SWA_SINK_BLOCK_SIZE,
     TurboQuantSwaSinkSlots,
     swa_sink_bf16_plane_views,
 )
-from vllm_ascend.attention.turboquant_layout import turboquant_carve_planes, turboquant_plane_views
-from vllm_ascend.turboquant.capacity import CacheCapacityPlan, group_layers
-from vllm_ascend.turboquant.layout import StateGeometry
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
+    StateGeometry,
+    turboquant_carve_planes,
+    turboquant_plane_views,
+)
 
 
 def allocate_pages(capacity: CacheCapacityPlan, blocks: int, allocate: Callable[[int], torch.Tensor]):
