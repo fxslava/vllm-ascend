@@ -48,6 +48,26 @@ def _bool_env(name: str, default: bool) -> bool:
 # begin-env-vars-definition
 
 
+def _turboquant_quant_mode() -> int:
+    """Resolve the serving spelling and its legacy alias without hiding conflicts."""
+    modes = {"0": 0, "UNIFORM": 0, "1": 1, "INT4": 1, "LM4": 1, "2": 2, "E8": 2}
+    selected = None
+    for name in ("TURBOQUANT_QUANT_MODE", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"):
+        raw = os.getenv(name)
+        if raw is None:
+            continue
+        mode = modes.get(raw.strip().upper())
+        if mode is None:
+            raise ValueError(f"{name} must be 0/UNIFORM, 1/INT4/LM4, or 2/E8, got {raw!r}")
+        if selected is not None and mode != selected:
+            raise ValueError(
+                "TURBOQUANT_QUANT_MODE conflicts with VLLM_ASCEND_TURBOQUANT_QUANT_MODE; "
+                "unset the legacy variable and select one codebook"
+            )
+        selected = mode
+    return 0 if selected is None else selected
+
+
 env_variables: dict[str, Callable[[], Any]] = {
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
@@ -90,6 +110,17 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Non-sensitive TurboQuant launch options. Disabled by default (1 enables GQA).
+    "ENABLE_TURBOQUANT": lambda: os.getenv("ENABLE_TURBOQUANT", "0") == "1",
+    # Uniform (0, default), LM4 (1), or E8 (2). Both spellings must agree.
+    "TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
+    "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
+    # Optional native stages (none, all, or comma-separated stages) and operator namespace.
+    "TURBOQUANT_KERNEL_STAGES": lambda: os.getenv("TURBOQUANT_KERNEL_STAGES", "none"),
+    "TURBOQUANT_OPS_NAMESPACE": lambda: os.getenv("TURBOQUANT_OPS_NAMESPACE", "turboquant_ops"),
+    # Slot validation (0/1, default off) and FIA version override (default auto).
+    "VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS": lambda: _bool_env("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS", False),
+    "TURBOQUANT_FIA_VERSION": lambda: os.getenv("TURBOQUANT_FIA_VERSION", "auto"),
 }
 
 # end-env-vars-definition
