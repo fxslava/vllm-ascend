@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build persistent TurboQuant launch buffers and scheduler metadata."""
 
 from __future__ import annotations
@@ -11,29 +9,11 @@ import torch
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionCGSupport
 
-from vllm_ascend.attention import turboquant_e8
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendAttentionState,
     AscendMetadata,
 )
-from vllm_ascend.attention.turboquant_config import (
-    TURBOQUANT_FIA_DUMMY_KV_LEN,
-    TURBOQUANT_FUSED_CONTEXT_LIMIT,
-    TURBOQUANT_KERNEL_BLOCK_SIZE,
-    TURBOQUANT_OP_BUILD_DECODE_TILING,
-    TURBOQUANT_OP_FUSED_DECODE,
-    TURBOQUANT_OP_RESHAPE_AND_CACHE,
-    TURBOQUANT_STAGING_SLOTS,
-    TurboQuantDecodePlan,
-    TurboQuantKernelStage,
-    turboquant_decode_buffer_bounds,
-    turboquant_decode_heads_per_task,
-    turboquant_decode_plan,
-    turboquant_decode_query_rot_floats,
-    turboquant_decode_workspace_floats,
-)
-from vllm_ascend.attention.turboquant_e8 import E8_OPS_NAMESPACE, E8BatchPlan, E8ReaderBuffers, prepare_batch
 from vllm_ascend.attention.turboquant_hybrid_metadata import TurboQuantHybridChunk, TurboQuantHybridMetadataBuffers
 from vllm_ascend.attention.turboquant_ingestion import TurboQuantStripPlan, turboquant_plan_strip_ingestion
 from vllm_ascend.attention.turboquant_ops import (
@@ -52,8 +32,31 @@ from vllm_ascend.attention.turboquant_telemetry import (
     create_dispatch_observer,
     trace_turboquant_phase,
 )
-from vllm_ascend.turboquant.capabilities import supports_decode_capture
-from vllm_ascend.turboquant.plan import TurboQuantPlan, resolve_plan, runtime_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capabilities import supports_decode_capture
+from vllm_ascend.quantization.methods.kv_cache.turboquant.e8 import (
+    E8_OPS_NAMESPACE,
+    E8BatchPlan,
+    E8ReaderBuffers,
+    prepare_batch,
+)
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
+    TURBOQUANT_FIA_DUMMY_KV_LEN,
+    TURBOQUANT_FUSED_CONTEXT_LIMIT,
+    TURBOQUANT_KERNEL_BLOCK_SIZE,
+    TURBOQUANT_OP_BUILD_DECODE_TILING,
+    TURBOQUANT_OP_FUSED_DECODE,
+    TURBOQUANT_OP_RESHAPE_AND_CACHE,
+    TURBOQUANT_STAGING_SLOTS,
+    TurboQuantDecodePlan,
+    TurboQuantKernelStage,
+    turboquant_decode_buffer_bounds,
+    turboquant_decode_heads_per_task,
+    turboquant_decode_plan,
+    turboquant_decode_query_rot_floats,
+    turboquant_decode_workspace_floats,
+)
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan, runtime_plan
 
 
 @dataclass
@@ -74,11 +77,7 @@ class AscendTurboQuantMetadata(AscendMetadata):
     tq_history_lens: torch.Tensor | None = None
     bf16_window_block_table: torch.Tensor | None = None
     bf16_window_lens: torch.Tensor | None = None
-    # Each 32-byte query row holds three BF16 pages, a request row, three
-    # lengths (context, history, window), and its BF16 write slot.
     turboquant_hybrid_query_descriptors: torch.Tensor | None = None
-    # Each 32-byte demotion row starts with query index, BF16 source page,
-    # and compressed destination page. Remaining words are reserved.
     turboquant_hybrid_demotion_descriptors: torch.Tensor | None = None
     precision_requests: tuple[PrecisionRequest, ...] | None = None
     precision_positions: torch.Tensor | None = None
@@ -349,9 +348,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 "turboquant_prefill_workspace": getattr(self, "_prefill_workspace", None),
             }
         if getattr(common_attn_metadata, "offload_dummy", False):
-            # Dummy/capture runs bypass scheduler allocation. Invalidate the
-            # shared source before deriving a cast or strip plan: a stale live
-            # slot here would overwrite a previous request's cache during capture.
             common_attn_metadata.slot_mapping.fill_(-1)
             if getattr(self, "_standalone_e8", False):
                 seq_lens = torch.zeros_like(seq_lens)
@@ -372,14 +368,10 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             live_tokens = int(common_attn_metadata.num_actual_tokens)
             if not 0 <= live_tokens <= tokens:
                 raise RuntimeError("TurboQuant live decode token count exceeds the padded capture extent")
-            # Copy/cast before replay into storage shared by every layer and
-            # capture size. Padded rows must never write to the cache.
             slot_mapping = self._decode_slot_mapping[:tokens]
             slot_mapping.copy_(source[:tokens])
             slot_mapping[live_tokens:].fill_(-1)
         elif (live_tokens := getattr(common_attn_metadata, "num_actual_tokens", 0)) > 0:
-            # Match the backend's phase selection, which counts the padded
-            # seq_lens_list entries when it distinguishes mixed from decode.
             prepare_strip_plan = False
             if live_tokens > tokens and self._prefill_kernel_enabled:
                 load_turboquant_extension()
@@ -390,8 +382,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             host_blocks = getattr(common_attn_metadata, "turboquant_block_table_cpu", None)
             dummy = getattr(common_attn_metadata, "offload_dummy", False)
             trusted_prefill_slots = host_blocks is not None and not dummy
-            # Snapshot planned slots even for an int32 source. The runner can
-            # reuse its slot buffer and the plan must describe the launch's slots.
             ingestion_slot_mapping = source.to(torch.int32, copy=prepare_strip_plan)
             if prepare_strip_plan:
                 if dummy:
@@ -424,8 +414,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         if not any(r.history_length for r in decode):
             return
         tokens = len(decode)
-        # Reordered batches normally place decode first. Only interleaved
-        # chunks require a compact table and a query index vector.
         rows = [r.rows.start for r in decode]
         indices = [r.table_index for r in decode]
         if indices == list(range(tokens)):
@@ -434,7 +422,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         else:
             tables = table.index_select(0, torch.tensor(indices, device=table.device))
             history = lengths[indices]
-        # Padded scheduler tables can exceed the width used to size native scratch.
         tables = tables[:, : self.max_num_blocks_per_req].contiguous()
         context, _ = self._refresh_context_lens(common, (history - self._precision.window).clamp_min(0))
         fields.update(
@@ -508,7 +495,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         remaining = num_tokens
         for length in query_lens[:num_reqs].tolist():
             if remaining == 0:
-                break  # FIA/graph padding requests do not own live write slots.
+                break
             if length < 0 or length > remaining:
                 raise ValueError("TurboQuant live query lengths do not cover the current request/token count")
             lengths.append(length)

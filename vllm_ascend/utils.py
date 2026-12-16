@@ -1,22 +1,3 @@
-#
-# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
-# Copyright 2023 The vLLM team.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# This file is a part of the vllm-ascend project.
-# Adapted from vllm-project/vllm/vllm/worker/worker.py
-#
-
 from __future__ import annotations
 
 import functools
@@ -25,13 +6,14 @@ import math
 import os
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import regex as re
 import torch
-import torch_npu  # noqa: F401
+import torch_npu
 from packaging.version import InvalidVersion, Version
 from safetensors.torch import load_file
 from vllm.logger import logger
@@ -39,15 +21,11 @@ from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
-from vllm_ascend.device.device_config import (  # noqa: F401
-    AscendDeviceType,
-    check_ascend_device_type,
-    get_ascend_device_type,
-    is_950,
-)
+from vllm_ascend.device.device_config import AscendDeviceType as AscendDeviceType
+from vllm_ascend.device.device_config import check_ascend_device_type as check_ascend_device_type
+from vllm_ascend.device.device_config import get_ascend_device_type as get_ascend_device_type
+from vllm_ascend.device.device_config import is_950 as is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
-from vllm_ascend.turboquant.config import TURBOQUANT_KV_CACHE_DTYPE as TURBOQUANT_KV_CACHE_DTYPE
-from vllm_ascend.turboquant.config import turboquant_enabled as turboquant_enabled
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -58,9 +36,6 @@ COMPILATION_PASS_KEY = "graph_fusion_manager"
 ASCEND_QUANTIZATION_METHOD = "ascend"
 COMPRESSED_TENSORS_METHOD = "compressed-tensors"
 FP8_METHOD = "fp8"
-# Scheme-registry namespace for the ``fp8_mode: "native"`` execution of an
-# ``fp8`` checkpoint. Not a quantization config: the mode switch and its
-# validation stay in the "fp8" config so it cannot be selected directly.
 NATIVE_FP8_METHOD = "fp8_native"
 SOC_VERSION_INFERENCE_SERIES = ["Ascend310P3"]
 REGISTERED_ASCEND_OPS = {}
@@ -94,8 +69,6 @@ _IS_ROT_WEIGHT_USED = None
 
 def get_max_replicated_pcp_prefill(pcp_size: int) -> int:
     """Largest prefill that cannot give each rank a full head and a nonempty tail."""
-    # At 3P - 1 tokens the P heads take 2P tokens, leaving only P - 1 tails.
-    # From 3P on, the P tails all fit even when the head width rounds up.
     return 3 * pcp_size - 1
 
 
@@ -111,15 +84,11 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
         return max_num_tokens
     spec = vllm_config.speculative_config
 
-    # PCP: bound replicated decodes, including uneven whole-request sharding.
-    # Shared config keeps this bound identical across pipeline stages.
     max_replicated_query = 1 + spec.num_speculative_tokens if spec is not None else 1
-    # PCP + DCP also replicates prefills too short for a tail on every rank.
     if vllm_config.parallel_config.decode_context_parallel_size > 1:
         max_replicated_query = max(max_replicated_query, get_max_replicated_pcp_prefill(pcp_size))
     replicated_tokens = min(max_num_tokens, max_num_reqs * max_replicated_query)
     remaining_tokens = max_num_tokens - replicated_tokens
-    # DualChunkSwap rounds two chunks per request on each PCP rank.
     profile_tokens = min(
         max_num_tokens,
         replicated_tokens + (remaining_tokens + pcp_size - 1) // pcp_size + 2 * max_num_reqs,
@@ -127,14 +96,11 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
 
     from vllm.config import CUDAGraphMode
 
-    # Graph mode: the largest enabled prefill capture is a local lower bound.
     compilation_config = vllm_config.compilation_config
     if not vllm_config.model_config.enforce_eager and compilation_config.cudagraph_mode in (
         CUDAGraphMode.PIECEWISE,
         CUDAGraphMode.FULL_AND_PIECEWISE,
     ):
-        # Capture sizes are already PCP-local, including graph padding.
-        # Older vLLM versions use the shared token grid instead of a prefill grid.
         prefill_sizes = getattr(compilation_config, "prefill_cudagraph_capture_token_sizes", None)
         if prefill_sizes is None:
             prefill_sizes = compilation_config.cudagraph_capture_sizes
@@ -157,7 +123,6 @@ def extract_dsv4_layer_index(config: Any, layer_name: str) -> int:
     from vllm.model_executor.models.utils import extract_layer_index
 
     layer_idx = extract_layer_index(layer_name)
-    # TODO(zzzzwwjj): the layer idx of mtp should be aligned with vLLM
     if ".mtp." in f".{layer_name}." and layer_idx < config.num_hidden_layers:
         return config.num_hidden_layers + layer_idx
     return layer_idx
@@ -196,8 +161,6 @@ def dsv4_skips_indexer_topk(config: Any, layer_idx: int, pp_start_layer: int | N
         assert pattern[0] == "F", "index_topk_pattern must start with 'F'"
         skip_topk = indexer_seq_idx < len(pattern) and pattern[indexer_seq_idx] == "S"
     if skip_topk and pp_start_layer is not None:
-        # C128 and dense stage-start layers cannot initialize this buffer.
-        # Override only the first local C4, not the rest of the reuse group.
         return any(ratio == 4 for ratio in compress_ratios[pp_start_layer:layer_idx])
     return skip_topk
 
@@ -207,8 +170,6 @@ def is_deepseek_v41(hf_config: Any) -> bool:
     model_types = ("deepseek_v41", "deepseek_v41_text")
     if isinstance(hf_config, dict):
         return hf_config.get("model_type") in model_types or is_deepseek_v41(hf_config.get("text_config"))
-    # SpeculativeConfig may overwrite the instance model_type for DSpark.
-    # The upstream flattened config class still identifies the V4.1 checkpoint.
     return (
         getattr(type(hf_config), "model_type", None) in model_types
         or getattr(hf_config, "model_type", None) in model_types
@@ -434,46 +395,34 @@ def device_print(
         )
 
 
-# Minimum number of dimensions a matmul weight needs for both k and n dims to exist.
 MIN_MATMUL_WEIGHT_NDIMS = 2
-# Size of a singleton dimension (k=1 or n=1), unsupported by aclnnMatmulWeightNZ.
 SINGLETON_DIM_SIZE = 1
 
 
 def _should_trans_nz(weight: torch.Tensor) -> bool:
-    # FP32 cannot use NZ.
     if weight.dtype == torch.float32:
         return False
 
-    # meta tensor only keeps shape/dtype meta info without physical memory, it is not necessary to trans it to NZ
     if weight.is_meta:
         return False
 
-    # aclnnMatmulWeightNZ does not support matrices whose reduction/output
-    # dimension is one (k=1 or n=1). Keep these weights in ND format so the
-    # subsequent linear/matmul dispatch does not select the NZ-only path.
     if weight.ndim >= MIN_MATMUL_WEIGHT_NDIMS and (
         weight.shape[-1] == SINGLETON_DIM_SIZE or weight.shape[-2] == SINGLETON_DIM_SIZE
     ):
         return False
 
-    # Some hardware profiles require NZ weight layout.
     if get_current_hardware_profile().weight_layout_policy is WeightLayoutPolicy.FORCE_NZ:
         return True
 
-    # Get config value instead of env
     config = get_ascend_config()
     nz_mode = config.weight_nz_mode
 
-    # NZ is disabled when mode is 0.
     if not nz_mode:
         return False
 
-    # BF16/FP16 convert only when nz_mode == 2.
     if weight.dtype in {torch.bfloat16, torch.float16}:
         return nz_mode == 2
 
-    # Quantized or other supported dtypes convert by default.
     return True
 
 
@@ -489,11 +438,6 @@ def is_internal_npu_format(tensor: torch.Tensor) -> bool:
     return int(torch_npu.get_npu_format(tensor)) not in (0, ACL_FORMAT_FRACTAL_ND)
 
 
-# NZ conversion policy:
-# - 310P: always convert supported weights to FRACTAL_NZ
-# - non-310P: follow additional_config.weight_nz_mode
-# - FP32: never convert
-# - meta tensor: never convert
 def maybe_trans_nz(
     weight: torch.Tensor,
     customize_dtype: torch.dtype | None = None,
@@ -537,12 +481,6 @@ def maybe_trans_nz_with_scale(
 
 
 def _round_up(x: int, align: int):
-    # round up x to align, for example, if align is 16, x will be rounded up to 16, 32, 48, etc.
-    # input: 15, 16 -> output: 16
-    # input: 17, 16 -> output: 32
-    # input: 30, 16 -> output: 32
-    # input: 33, 16 -> output: 48
-    # ...
     return (x + align - 1) // align * align
 
 
@@ -567,45 +505,26 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
 
 
 def _custom_pad(x, pad_dims):
-    # pad the input tensor to the shape of pad_dims
-    # input: (13, 30), pad_dims: [0, 2, 0, 3]
-    # output: (16, 32)
     return torch.nn.functional.pad(x, pad_dims)
 
 
 def _custom_reshape(x, target_shape):
-    # reshape the input tensor to the shape of target_shape
-    # input: (16, 32), target_shape: [1, 16, 2, 16]
-    # output: (1, 16, 2, 16)
     return x.reshape(target_shape)
 
 
 def _custom_transpose(x, dim1, dim2):
-    # transpose the input tensor
-    # input: (1, 16, 2, 16), dim1: 1, dim2: 2
-    # output: (1, 2, 16, 16)
     return x.transpose(dim1, dim2)
 
 
 def nd_to_nz_2d(in_tensor: torch.Tensor) -> torch.Tensor:
-    # in_tensor: (13, 30)
     aux_dims = [1, 0, 0, 16]
-    # aux_dims[1]: 16
     aux_dims[1] = _round_up(in_tensor.size(0), 16)
-    # aux_dims[2]: 2
     aux_dims[2] = _round_up(in_tensor.size(1), 16) // 16
 
-    # after: aux_dims: [1, 16, 2, 16]
-
     pad_dims = [0, 0, 0, 0]
-    # pad_dims[1]: 2
     pad_dims[1] = _round_up(in_tensor.size(1), 16) - in_tensor.size(1)
-    # pad_dims[3]: 3
     pad_dims[3] = _round_up(in_tensor.size(0), 16) - in_tensor.size(0)
 
-    # after: pad_dims: [0, 2, 0, 3]
-
-    # return: (1, 2, 16, 16)
     return _custom_transpose(_custom_reshape(_custom_pad(in_tensor, pad_dims), aux_dims), 1, 2).contiguous()
 
 
@@ -625,20 +544,15 @@ def nd_to_nz_spec(mask_tensor: torch.Tensor) -> torch.Tensor:
 def aligned_16(tensor: torch.Tensor):
     """Aligned tensor for 310P"""
 
-    # Get the size of the current 0th dimension
     n = tensor.size(0)
 
-    # Calculate the aligned size
     n_aligned = ((n + 15) // 16) * 16
 
-    # If already aligned, return the original tensor
     if n == n_aligned:
         return tensor
 
-    # Create a new tensor with shape (n_aligned, H, W) and fill it with zeros
     new_tensor = torch.zeros(n_aligned, *tensor.shape[1:], dtype=tensor.dtype, device=tensor.device)
 
-    # Copy the original tensor to the first N positions of the new tensor
     new_tensor[:n] = tensor
 
     return new_tensor
@@ -656,8 +570,6 @@ def enable_custom_op():
     if _CUSTOM_OP_ENABLED is not None:
         return _CUSTOM_OP_ENABLED
 
-    # There are some customed operators which aren't implemented
-    # with batch invariant in vllm-ascend, we need to disable them.
     if envs.VLLM_BATCH_INVARIANT or not get_current_hardware_profile().supports(HardwareCapability.RUNTIME_CUSTOM_OPS):
         _CUSTOM_OP_ENABLED = False
         return _CUSTOM_OP_ENABLED
@@ -665,23 +577,16 @@ def enable_custom_op():
     try:
         if not torch.compiler.is_compiling():
             bootstrap_custom_op_env()
-        # isort: off
-        # register custom ops into torch_library here
-        import vllm_ascend.vllm_ascend_C  # type: ignore  # noqa: F401
+        import_module("vllm_ascend.meta_registration")
+        import_module("vllm_ascend.vllm_ascend_C")
 
-        # register the meta implementation for custom kernel if necessary
-        import vllm_ascend.meta_registration  # type: ignore  # noqa: F401
-
-        # isort: on
         _CUSTOM_OP_ENABLED = True
     except ImportError as e:
-        # Prefer the extension's rpath for vendor op_api loading. Only fall back
-        # to mutating LD_LIBRARY_PATH when the import proves it is still needed.
         if (not torch.compiler.is_compiling()) and "libcust_opapi.so" in str(e):
             try:
                 bootstrap_custom_op_env(include_vendor_lib=True)
-                import vllm_ascend.meta_registration  # type: ignore  # noqa: F401
-                import vllm_ascend.vllm_ascend_C  # type: ignore  # noqa: F401
+                import_module("vllm_ascend.meta_registration")
+                import_module("vllm_ascend.vllm_ascend_C")
 
                 _CUSTOM_OP_ENABLED = True
             except ImportError:
@@ -712,7 +617,6 @@ def find_hccl_library() -> str:
     """
     so_file = envs_ascend.HCCL_SO_PATH
 
-    # manually load the hccl library
     if so_file:
         logger.info("Found hccl from environment variable HCCL_SO_PATH=%s", so_file)
     else:
@@ -735,8 +639,6 @@ def current_stream() -> torch.npu.Stream:
     """
     global _CURRENT_STREAM
     if _CURRENT_STREAM is None:
-        # when this function is called before any stream is set,
-        # we return the default stream.
         _CURRENT_STREAM = torch.npu.current_stream()
     return _CURRENT_STREAM
 
@@ -744,8 +646,6 @@ def current_stream() -> torch.npu.Stream:
 def global_stream() -> torch.npu.Stream:
     global _GLOBAL_STREAM
     if _GLOBAL_STREAM is None:
-        # when this function is called before any stream is set,
-        # we return the default stream.
         _GLOBAL_STREAM = torch_npu.npu.Stream()
     return _GLOBAL_STREAM
 
@@ -753,8 +653,6 @@ def global_stream() -> torch.npu.Stream:
 def shared_experts_calculation_stream() -> torch.npu.Stream:
     global _SHARED_EXPERTS_CALCULATION_STREAM
     if _SHARED_EXPERTS_CALCULATION_STREAM is None:
-        # when this function is called before any stream is set,
-        # we return the default stream.
         _SHARED_EXPERTS_CALCULATION_STREAM = torch_npu.npu.Stream()
     return _SHARED_EXPERTS_CALCULATION_STREAM
 
@@ -781,10 +679,7 @@ def attention_calculation_stream() -> torch.npu.Stream:
 
 
 def adapt_patch(is_global_patch: bool = False):
-    if is_global_patch:
-        from vllm_ascend.patch import platform  # noqa: F401
-    else:
-        from vllm_ascend.patch import worker  # noqa: F401
+    import_module("vllm_ascend.patch.platform" if is_global_patch else "vllm_ascend.patch.worker")
 
 
 def setup_ascend_local_comm_res(user_device_id: int, kv_transfer_config: Any | None) -> None:
@@ -801,7 +696,6 @@ def setup_ascend_local_comm_res(user_device_id: int, kv_transfer_config: Any | N
     if not local_comm_res_path:
         return
 
-    # Import lazily: the platform module also imports utils.
     from vllm.platforms import current_platform
 
     npu_id = current_platform.visible_device_id_to_physical_device_id(user_device_id)
@@ -831,9 +725,6 @@ def vllm_version_is(target_vllm_version: str):
 
         vllm_version = vllm.__version__
     try:
-        # Strip any PEP 440 local version segment (e.g. "0.30.0+empty" built
-        # with VLLM_TARGET_DEVICE=empty): it is a build artifact and must not
-        # change the version identity for `vllm_version_is` comparisons.
         parsed = Version(vllm_version)
         return Version(parsed.public) == Version(target_vllm_version)
     except InvalidVersion:
@@ -872,7 +763,6 @@ def get_max_hidden_layers(hf_config) -> int:
     return max(layer_counts)
 
 
-# Update cudagraph capture sizes for vllm config
 def update_cudagraph_capture_sizes(vllm_config: VllmConfig, cudagraph_capture_sizes: list[int]):
     valid_max_size = cudagraph_capture_sizes[-1] if cudagraph_capture_sizes else 0
     if (
@@ -911,7 +801,6 @@ def update_cudagraph_capture_sizes(vllm_config: VllmConfig, cudagraph_capture_si
     vllm_config.compilation_config.post_init_cudagraph_sizes()
 
 
-# TODO(wxy): Move to ops module
 def dispose_tensor(x: torch.Tensor):
     x.set_(torch.empty((0,), device=x.device, dtype=x.dtype))
 
@@ -1009,7 +898,6 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         except AssertionError:
             vllm_config = None
 
-    # Override selected ops when the compatibility implementations are required.
     if get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS):
         from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
         from vllm_ascend._310p.fused_moe.fused_moe import AscendMoERunner310, AscendRoutedExperts310
@@ -1052,7 +940,6 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
         CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
 
-    # NOTE: Keep this at last to ensure all custom actions are registered
     _ASCEND_CUSTOMOP_IS_REIGISTERED = True
 
 
@@ -1062,10 +949,6 @@ def register_ascend_fla_customop():
     Registration happens once inside the imported module, under Python's
     module import lock. Repeated calls keep the same class and registry key.
     """
-    # Separate this from general registration to avoid FLA initializing an NPU
-    # context during plugin discovery in the API process.
-    # TODO: Merge back into register_ascend_customop once supported vLLM FLA or
-    # Triton Ascend versions fix import-time NPU initialization.
     from vllm_ascend.ops.fused_rms_norm_gated import AscendFusedRMSNormGated
 
     REGISTERED_ASCEND_OPS["FusedRMSNormGated"] = AscendFusedRMSNormGated
@@ -1078,8 +961,6 @@ def lmhead_tp_enable() -> bool:
 
 def requires_lmhead_dp_sync(vllm_config: VllmConfig) -> bool:
     """V2 reduced LMHead padding requires real, synchronized DP token buckets."""
-    # TODO: Merge the requires_lmhead_dp_sync interface into
-    # should_skip_allreduce_across_dp_group in a future refactor.
     return vllm_config.parallel_config.decode_context_parallel_size == 1 and lmhead_tp_enable()
 
 
@@ -1137,14 +1018,6 @@ def enable_sp(vllm_config=None) -> bool:
     if bool(vllm_config.parallel_config.use_sequence_parallel_moe):
         return True
 
-    # Dense-family sequence parallelism: the predicate is owned by the
-    # Qwen3.5 patch (vllm_ascend.patch.worker.patch_qwen3_5). The lazy import
-    # keeps this module free of the patch module's import-time monkey
-    # patches. Mirror the STANDARD_WORKER_PATCHES gate from
-    # patch/worker/__init__.py: patch_qwen3_5 imports vllm_ascend.attention.gdn
-    # (fla_npu) at module level, which 310P runners do not install, so
-    # devices excluded from the standard worker patch bundle must not
-    # import it from here either.
     from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
     if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
@@ -1181,7 +1054,6 @@ def pad_sequence_parallel_tokens(hidden_states: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.pad(hidden_states, pad)
 
 
-# TODO remove it after vllm has this func
 def shared_expert_dp_enabled() -> bool:
     return get_ascend_config().enable_shared_expert_dp
 
@@ -1207,11 +1079,6 @@ def is_drafter_moe_model(vllm_config: VllmConfig):
     if _IS_DRAFTER_MOE_MODEL is None:
         speculative_config = vllm_config.speculative_config
         if speculative_config.method == "extract_hidden_states":
-            # The extract_hidden_states drafter is a cache-only attention layer
-            # (never MoE), but its hf_config is copied from the possibly-MoE
-            # target, so the expert-key scan below would misclassify it. Skip
-            # the scan to keep the drafter DP sync free of a spurious
-            # all_reduce that idle DP ranks never match.
             _IS_DRAFTER_MOE_MODEL = False
             return _IS_DRAFTER_MOE_MODEL
         model_configs = speculative_config.draft_model_config.hf_text_config.to_dict()
@@ -1251,13 +1118,9 @@ def is_vl_model(vllm_config: VllmConfig = None):
         vllm_config = get_current_vllm_config_or_none()
     if _IS_VL_MODEL is None and vllm_config and vllm_config.model_config:
         model_config = vllm_config.model_config
-        # Primary: vllm's own VL detection — hf_config is the top-level
-        # (multimodal) config; hf_text_config is the language-model sub-config.
-        # They are the same object for pure-text models.
         if model_config.hf_config is not model_config.hf_text_config:
             _IS_VL_MODEL = True
         else:
-            # Fallback: check well-known config keys
             hf_config = model_config.hf_config.to_dict()
             if "thinker_config" in hf_config or "vision_config" in hf_config:
                 _IS_VL_MODEL = True
@@ -1354,9 +1217,6 @@ def get_hccl_config_for_pg_options(group_name: str) -> dict | None:
     Returns:
         HCCL pg_options or None for mc2 group
     """
-    # FIXME: Current mc2 operators only perform communication space partitioning
-    # based on HCCL_BUFFSIZE configuration. Using pg_options with mc2 group would
-    # result in memory misalignment problems.
     if group_name and "mc2" in group_name:
         return None
     if group_name == SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME:
@@ -1394,14 +1254,6 @@ def is_pd_decode_recompute_scheduler_enabled(vllm_config: VllmConfig | None = No
     """
     try:
         if vllm_config is None:
-            # No caller-provided config: fall back to the upstream runtime
-            # context (non-raising). Previously this used the reach-through
-            # `get_ascend_config().vllm_config` as a second fallback, but
-            # vllm_config is no longer a member of AscendConfig (Plan B).
-            # get_current_vllm_config_or_none returns None outside an engine
-            # context — which is the exact case where the old fallback also
-            # could not supply a usable runtime config, so `vllm_config is None`
-            # below handles it identically.
             from vllm.config import get_current_vllm_config_or_none
 
             vllm_config = get_current_vllm_config_or_none()
@@ -1427,8 +1279,6 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     speculative_config = vllm_config.speculative_config
     uniform_decode_query_len = 1 if not speculative_config else 1 + speculative_config.num_speculative_tokens
 
-    # Use max cudagraph capture size if available, otherwise the maximal uniform
-    # decode token count.
     if compilation_config.cudagraph_capture_sizes:
         potential_max_tokens = max(
             compilation_config.max_cudagraph_capture_size,
@@ -1452,9 +1302,6 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     return potential_max_tokens
 
 
-# potential_max_tokens is computed once in the model runner __init__ and reused by
-# both the skip-allreduce decision and the o_proj static-exchange buffer sizing, so
-# neither path recomputes it.
 _potential_max_tokens: int | None = None
 
 
@@ -1467,7 +1314,6 @@ def set_potential_max_tokens(vllm_config) -> None:
 
 
 def get_potential_max_tokens() -> int:
-    # Set once in NPUModelRunner.__init__ before any caller reads it.
     assert _potential_max_tokens is not None
     return _potential_max_tokens
 
@@ -1492,28 +1338,17 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
     ascend_config = get_ascend_config()
-    # 1. When mc2_comm_alg == "hierarchy", dispatch/combine op don't support dynamic bs;
-    # 2. When use mega_moe, op don't support dynamic global_bs;
-    # we need to do allreduce and pad token across dp every step.
-    # TODO(zzzzwwjj): remove it when op can support dynamic bs.
     if ascend_config.get_mc2_comm_alg() == "hierarchy" or is_mega_moe_supported():
         return False
 
-    # For dense models, since we don't actually need dp communication, we simply skip it.
-    # This usually happens when main model is moe while eagle draft model is dense.
     is_context_moe_model = is_drafter_moe_model(vllm_config) if is_draft_model else is_moe_model(vllm_config)
     if not is_context_moe_model:
         return True
     if getattr(ascend_config.finegrained_tp_config, "qkv_iproj_tensor_parallel_size", 1) > 1:
-        # MoE target/draft QKV exchanges need a uniform capacity. Dense
-        # drafters returned above and do not execute these projections.
         return False
-    # Projection collectives belong to the target's execution plan. A dense
-    # drafter does not run them and must retain its rank-local K=0 fast path.
     if not is_draft_model and ascend_config.finegrained_tp_config.requires_graph(vllm_config):
         return False
 
-    # Only applicable to MoE models on KV consumer ranks.
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
     if not is_kv_consumer:
         return False
@@ -1528,12 +1363,7 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
         return select_moe_comm_method(n, vllm_config) in {MoECommType.MC2, MoECommType.FUSED_MC2}
 
     scheduler_config = vllm_config.scheduler_config
-    # potential_max_tokens is read from the set/get global (computed once in init).
-    # if mc2 is used in decode max potential tokens case, we can skip allreduce in decode only case.
     decode_can_skip = needs_mc2(get_potential_max_tokens())
-    # For prefill, use the scheduler's max_num_batched_tokens for a single batch.
-    # if mc2 is used in prefill max potential tokens case and prefill and decode have the same cudagraph mode,
-    # we can skip allreduce in chunked prefill case.
     prefill_must_use_mc2 = needs_mc2(scheduler_config.max_num_batched_tokens)
     uniform_cudagraph_mode = not vllm_config.compilation_config.cudagraph_mode.separate_routine()
     chunked_prefill_can_skip = prefill_must_use_mc2 and uniform_cudagraph_mode
@@ -1546,33 +1376,20 @@ def has_layer_idx(model_instance: torch.nn.Module) -> bool:
     return hasattr(model_instance, "model") and hasattr(model_instance.model, "start_layer")
 
 
-# C8_MXFP (FP8 KV + E8M0 scales) on Ascend A5 uses 512-token kernel blocks for
-# the QFA path (the QFA D=256 requirement doc allows block sizes 512/1024).
 A5_C8_MXFP_KV_CACHE_BLOCK_SIZE = 512
 
-# Enabled with ``--kv-cache-dtype mxfp8``, like the other Ascend C8 KV cache
-# flavors. The ModelSlim checkpoint recipe (fa_v.scale weights) is loaded when
-# present; it is not the switch.
 C8_MXFP_KV_CACHE_DTYPE = "mxfp8"
 
 
 def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
-    # Tolerate partially constructed configs (e.g. SimpleNamespace in tests):
-    # a missing cache_config means the mxfp8 KV cache dtype is not enabled.
     cache_config = getattr(vllm_config, "cache_config", None)
     return cache_config is not None and cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
 
 
-# HIF8 C8 for sparse-attention MLA models (e.g. GLM-5.3-Flash): both the latent
-# KV cache and the absorbed query are quantized to HIF8 with per-tensor scales (Ascend
-# 950PR/950DT). Enabled with ``--kv-cache-dtype hif8``; the ModelSlim
-# ``QK_HIF8_PER_TENSOR`` recipe (fa_q/fa_k scale) must be present.
 HIF8_C8_KV_CACHE_DTYPE = "hif8"
 
 
 def is_hif8_c8_kv_quant(vllm_config: VllmConfig) -> bool:
-    # Tolerate partially constructed configs (e.g. SimpleNamespace in tests):
-    # a missing cache_config means the hif8 KV cache dtype is not enabled.
     cache_config = getattr(vllm_config, "cache_config", None)
     return cache_config is not None and cache_config.cache_dtype == HIF8_C8_KV_CACHE_DTYPE
 
@@ -1585,9 +1402,6 @@ def refresh_block_size(vllm_config):
     scheduler_config = vllm_config.scheduler_config
     model_config = vllm_config.model_config
 
-    # A separate draft model shares the target model's CacheConfig and must use
-    # its resolved cache layout. Model-free proposers may alias the target as
-    # draft_model_config, so exclude that case.
     spec_cfg = vllm_config.speculative_config
     if (
         spec_cfg is not None
@@ -1602,8 +1416,6 @@ def refresh_block_size(vllm_config):
     if cache_config.block_size is None:
         cache_config.block_size = 128
 
-    # Hybrid page padding is handled by the upstream cache planner. C8 only
-    # constrains the scheduler block to contain whole 512-token kernel blocks.
     if is_c8_mxfp_kv_quant(vllm_config):
         kernel_size = A5_C8_MXFP_KV_CACHE_BLOCK_SIZE
         if cache_config.block_size % kernel_size:
@@ -1616,8 +1428,6 @@ def refresh_block_size(vllm_config):
         return
 
     if model_config.hf_config.model_type == "deepseek_v4":
-        # CacheConfig resolves an omitted --block-size on its own default above, so
-        # block_size cannot be None here.
         if cache_config.block_size not in [32, 64, 128]:
             logger.warning(
                 "For deepseek_v4 model, block size should be 32, 64 or 128. "
@@ -1627,8 +1437,6 @@ def refresh_block_size(vllm_config):
         return
 
     if model_config.is_hybrid:
-        # Hybrid attention+mamba models rely on the model-specific sizing
-        # logic rather than the generic platform default.
         return
 
     if cache_config.block_size != 128:
@@ -1787,9 +1595,6 @@ def singleton(cls):
 
 
 def enable_sfa_dcp_force_tmajor_restore() -> bool:
-    # Read from the validated AscendConfig singleton (additional-config key
-    # sfa_dcp_force_tmajor_restore), so the value
-    # benefits from @config type validation (bool lax coercion).
     from vllm_ascend.ascend_config import get_ascend_config
 
     return get_ascend_config().sfa_dcp_force_tmajor_restore
@@ -1826,8 +1631,6 @@ def check_gdn_layer(vllm_config) -> bool:
     for config in (hf_config, getattr(hf_config, "text_config", None)):
         if config is None:
             continue
-        # Most hybrid models expose layer_types. Kimi Linear/K3 instead
-        # exposes the equivalent is_linear_attn property.
         layer_types = getattr(config, "layer_types", None) or []
         if "linear_attention" in layer_types or bool(getattr(config, "is_linear_attn", False)):
             return True
@@ -1842,7 +1645,6 @@ def get_rope_dim(vllm_config):
         rope_dim = model_config.hf_text_config.qk_rope_head_dim
     else:
         rope_dim = model_config.get_head_size()
-        # For models using partial rope like Qwen3-Next.
         if hasattr(model_config.hf_text_config, "partial_rotary_factor"):
             rope_dim = int(rope_dim * model_config.hf_text_config.partial_rotary_factor)
         elif hasattr(model_config.hf_text_config, "rotary_dim"):
@@ -1856,7 +1658,6 @@ def calc_split_factor(num_list: list[int]):
     return [total / num for num in num_list]
 
 
-# NOTE: The last two dimensions of ND are transferred to NZ
 def trans_nd_to_nz(cache_tensor: torch.Tensor):
     assert len(cache_tensor.shape) >= 2
     batch = cache_tensor.shape[:-2]
@@ -1870,11 +1671,9 @@ def trans_nd_to_nz(cache_tensor: torch.Tensor):
 
     nz_shape = list(batch) + [math.ceil(b / b0), math.ceil(a / a0), a0, b0]
 
-    # Generate the axis order for the transpose operation.
     offset = len(cache_tensor.shape) - 2
     base = [2, 0, 1, 3]
     array_trans = [i for i in range(offset)] + [i + offset for i in base]
-    # Perform shape transformation and transpose operation.
     *_, n1, m1, m0, n0 = nz_shape
     cache_tensor = cache_tensor.reshape(nz_shape[:-4] + [m1, m0, n1, n0])
     cache_tensor = cache_tensor.permute(*array_trans)
@@ -1929,8 +1728,7 @@ def get_compressed_pos_and_indices(
             2. Length of compressed position ids for each individual request
     """
     if not use_compress:
-        return None, None, None  # type: ignore[return-value]
-    # Assert input validity
+        return None, None, None
     assert num_computed_tokens.shape == num_scheduled_tokens.shape, (
         "num_computed_tokens and num_scheduled_tokens must have the same shape"
     )
@@ -1945,14 +1743,12 @@ def get_compressed_pos_and_indices(
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
     for kv_cache_group_id, kv_cache_group_spec in enumerate(kv_cache_groups):
-        # Calculate compressed length of historical & total tokens
         if isinstance(kv_cache_group_spec.kv_cache_spec, UniformTypeKVCacheSpecs):
             kv_cache_spec = next(iter(kv_cache_group_spec.kv_cache_spec.kv_cache_specs.values()))
         else:
             kv_cache_spec = kv_cache_group_spec.kv_cache_spec
         compress_ratio = getattr(kv_cache_spec, "compress_ratio", 1)
 
-        # Note(qcs): some models use compress_ratio=0 as non-compression tag.
         if compress_ratio > 1:
             compressed_historical_len = num_computed_tokens // compress_ratio
             compressed_total_len = (num_computed_tokens + num_scheduled_tokens) // compress_ratio
@@ -1960,10 +1756,8 @@ def get_compressed_pos_and_indices(
             compressed_historical_len = num_computed_tokens
             compressed_total_len = num_computed_tokens + num_scheduled_tokens
 
-        # The number of new compressed position ids for each request
         num_new_compressed_pos = compressed_total_len - compressed_historical_len
 
-        # Core vectorized calculation (no for-loop)
         pos_starts = compressed_historical_len
         prefix_offsets = np.concatenate([[0], np.cumsum(num_new_compressed_pos[:-1])])
         compressed_pos_ids = np.arange(np.sum(num_new_compressed_pos)) + np.repeat(
@@ -2090,6 +1884,4 @@ def _is_glm_model(model_config) -> bool:
     return "glm" in str(model_type).lower()
 
 
-# The C++ adapter requires block_size % 16 == 0: 16 is the kernel's strip
-# height (the DaVinci M0 fractal), so a page must be a whole number of strips.
 TURBOQUANT_BLOCK_SIZE_MULTIPLE = 16

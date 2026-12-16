@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Resolve experimental SWA policy and build masks for explicit restricted visibility."""
 
 from __future__ import annotations
@@ -9,11 +7,11 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.attention.turboquant_layout import TURBOQUANT_E8_QUANT_MODE, turboquant_enabled
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import TURBOQUANT_E8_QUANT_MODE
+from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
 
 SWA_SINK_PREFILL_CONFIG_KEY = "swa_sink_prefill"
 SWA_SINK_PREFILL_TILE_ROWS = 128
-# FIA ignores this argument for dense K/V; retain the backend's ABI default.
 SWA_SINK_PREFILL_DENSE_BLOCK_SIZE = 128
 SWA_SINK_MASK_ALIGNMENT = 32
 SWA_SINK_MAX_POSITION = (1 << 31) - 1
@@ -42,14 +40,15 @@ class SwaSinkPrefillConfig:
                 raise ValueError(f"swa_sink_prefill.{name} must be an integer in [{minimum}, {SWA_SINK_MAX_POSITION}]")
 
     @classmethod
-    def from_vllm_config(cls, config: Any) -> SwaSinkPrefillConfig:
-        # The base attention backend and runner share the GQA engine snapshot.
+    def from_vllm_config(cls, config: Any, *, gqa_enabled: bool | None = None) -> SwaSinkPrefillConfig:
         prefill = getattr(getattr(config, "_ascend_turboquant_plan", None), "prefill", None)
         if isinstance(prefill, cls):
             return prefill
+        if gqa_enabled is None:
+            gqa_enabled = turboquant_enabled(config)
         additional = getattr(config, "additional_config", None)
         if additional is None:
-            return cls(_gqa=turboquant_enabled(config))
+            return cls(_gqa=gqa_enabled)
         if not isinstance(additional, dict):
             raise TypeError("additional_config must be a dictionary")
         raw = additional.get(SWA_SINK_PREFILL_CONFIG_KEY, {})
@@ -58,8 +57,7 @@ class SwaSinkPrefillConfig:
         unknown = raw.keys() - {"enabled", "sink_tokens", "swa_window", "mode"}
         if unknown:
             raise ValueError(f"Unknown swa_sink_prefill parameters: {sorted(unknown)}")
-        result = cls(**raw, _gqa=turboquant_enabled(config))
-        # Keep the original default for floating and explicitly masked prefill.
+        result = cls(**raw, _gqa=gqa_enabled)
         if "swa_window" not in raw and not result.precision:
             result = cls(**raw, swa_window=256, _gqa=result._gqa)
         if result.enabled:
@@ -183,7 +181,6 @@ class SwaSinkPrefillBuffers:
     def log_execution(self, max_prefill_context: int, block_size: int | None) -> None:
         if self._logged_causal_equivalent and self._logged_window_exclusion:
             return
-        # A contiguous causal prefix first loses a key at context S+W+1.
         threshold = self.config.sink_tokens + self.config.swa_window
         causal_equivalent = max_prefill_context <= threshold
         if causal_equivalent:
@@ -230,7 +227,6 @@ class SwaSinkPrefillBuffers:
         start = 0
         max_prefill_context = 0
         for index, (end, context) in enumerate(zip(cumulative_queries, contexts)):
-            # Ignore the runner's synthetic padding request.
             end = min(end, num_actual_tokens)
             if end > start:
                 if not end - start <= context <= self.max_model_len:

@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for the TurboQuant three-plane page layout.
 
 Deliberately imports nothing but ``torch`` and the leaf layout module: the page
@@ -10,7 +8,7 @@ arithmetic, and this file is where that arithmetic is pinned.
 import pytest
 import torch
 
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_PLANES,
     turboquant_carve_planes,
@@ -38,13 +36,11 @@ def _page_budget(num_blocks: int = NUM_BLOCKS, block_size: int = BLOCK_SIZE) -> 
 def test_page_is_two_packed_planes_and_the_scales():
     assert turboquant_packed_bytes(HEAD_SIZE) == HEAD_SIZE // TURBOQUANT_PACK_FACTOR
     assert turboquant_packed_plane_bytes(BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE) == BLOCK_SIZE * NUM_KV_HEADS * 32
-    # One fp32 scale per (plane, head, token).
     assert turboquant_scale_plane_bytes(BLOCK_SIZE, NUM_KV_HEADS) == TURBOQUANT_PLANES * NUM_KV_HEADS * BLOCK_SIZE * 4
     assert turboquant_page_size_bytes(BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE) == (
         TURBOQUANT_PLANES * turboquant_packed_plane_bytes(BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE)
         + turboquant_scale_plane_bytes(BLOCK_SIZE, NUM_KV_HEADS)
     )
-    # A dense BF16 page of the same geometry: the packed page is the point.
     dense_page = BLOCK_SIZE * NUM_KV_HEADS * 2 * HEAD_SIZE * 2
     assert turboquant_page_size_bytes(BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE) * 3 < dense_page
 
@@ -76,7 +72,6 @@ def test_carve_splits_the_page_budget_without_overlap():
     base = buffer.data_ptr()
     assert [plane.data_ptr() - base for plane in (raw_k, raw_v, raw_scale)] == [0, packed, 2 * packed]
 
-    # Each plane is a window on the one allocation, and only its own window.
     raw_k.fill_(1)
     raw_scale.fill_(3)
     assert int(raw_v.abs().sum()) == 0
@@ -120,7 +115,6 @@ def test_plane_views_write_through_to_the_carved_bytes():
     packed_shape = (NUM_BLOCKS, BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE // TURBOQUANT_PACK_FACTOR)
     assert tuple(key.shape) == tuple(value.shape) == packed_shape
     assert (key.dtype, value.dtype, scale.dtype) == (torch.int8, torch.int8, torch.float32)
-    # What the backend asserts about the allocator's third plane.
     assert tuple(scale.shape) == turboquant_scale_cache_shape(key.shape[0], key.shape[1], key.shape[2])
 
     key[1, 2, 0, 3] = 5

@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The TurboQuant op schemas, and that the Python stubs match them.
 
 A ``TORCH_LIBRARY_FRAGMENT`` schema string is only checked when the library
@@ -24,38 +22,27 @@ import pytest
 import torch
 
 from vllm_ascend.attention import turboquant_v1
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
+from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_OP_AIC_CAPACITY,
     TURBOQUANT_OP_BUILD_DECODE_TILING,
     TURBOQUANT_OP_FUSED_DECODE,
     TURBOQUANT_OP_RESHAPE_AND_CACHE,
     TURBOQUANT_OP_RESHAPE_SCATTER,
 )
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
 
-# Anchored to the module under test, not to this file, so the checkout is found
-# whether pytest collects this from tests/ut/attention or from a copy beside a
-# stubbed-vllm conftest that loads the real module by path.
 _REPO = pathlib.Path(turboquant_v1.__file__).parents[2]
 BINDINGS = _REPO / "csrc" / "attention" / "turboquant" / "bindings" / "torch_bindings.cpp"
 
-# Which `_kernel_*` method of the adapter calls each op. The stub's parameters
-# are the call it makes, so they must be the schema's arguments in the schema's
-# order.
 OP_STUBS = {
     TURBOQUANT_OP_RESHAPE_AND_CACHE: "_kernel_cache_prefill",
     TURBOQUANT_OP_RESHAPE_SCATTER: "_kernel_cache_decode",
     TURBOQUANT_OP_FUSED_DECODE: "_kernel_fused_decode",
 }
 
-# Every op the fragment declares. The tiling builder is not in OP_STUBS because
-# it has no adapter stub: it is called once per step by
-# AscendTurboQuantMetadataBuilder, not once per operation by the ops adapter, so
-# its call site is checked separately below.
 BINDING_OPS = frozenset(OP_STUBS) | {TURBOQUANT_OP_BUILD_DECODE_TILING}
 
-# A C++ string literal, which ops.def() may build from adjacent literals.
 _LITERAL = r'"(?:[^"\\]|\\.)*"'
 
 
@@ -166,7 +153,7 @@ def test_the_tiling_builder_is_called_with_the_schema_in_order() -> None:
 
 @pytest.mark.parametrize("op_name", [TURBOQUANT_OP_BUILD_DECODE_TILING, TURBOQUANT_OP_FUSED_DECODE])
 def test_decode_threshold_defaults_match_production(op_name):
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_FUSED_CONTEXT_LIMIT
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_FUSED_CONTEXT_LIMIT
 
     threshold = next(arg for arg in _schemas()[op_name].arguments if arg.name == "fused_context_limit")
     assert threshold.default_value == TURBOQUANT_FUSED_CONTEXT_LIMIT == 4096

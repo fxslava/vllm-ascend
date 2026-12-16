@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for the golden NZ-tiled cache writer and reader.
 
 The batch-writer kernel is built with ``TURBOQUANT_INGRESS_NZ=1`` and writes
@@ -30,14 +28,14 @@ import pytest
 import torch
 
 from tests.helpers.turboquant import make_activations, make_adapter, make_cache
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import TurboQuantKernelStage, TurboQuantValueLayout
 from vllm_ascend.attention.turboquant_nz_ingress import (
     turboquant_codes_to_nz_tiled,
     turboquant_nz_packed_byte,
     turboquant_nz_scale_index,
     turboquant_scales_to_nz_tiled,
 )
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TurboQuantKernelStage, TurboQuantValueLayout
 
 NUM_BLOCKS = 4
 BLOCK_SIZE = 128

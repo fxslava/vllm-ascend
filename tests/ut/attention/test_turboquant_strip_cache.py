@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The golden model's strip cache, against the pre-ingress writers' formula.
 
 The audited writers do not produce the golden model's cache, and since the NZ
@@ -33,15 +31,19 @@ import pytest
 import torch
 
 from tests.helpers.turboquant import make_activations, make_adapter, make_cache
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import TURBOQUANT_STRIP_TOKENS, TurboQuantOpsConfig, TurboQuantValueLayout
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
+    TURBOQUANT_STRIP_TOKENS,
+    TurboQuantOpsConfig,
+    TurboQuantValueLayout,
+)
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_KEY_PLANE,
     TURBOQUANT_VALUE_PLANE,
     turboquant_packed_bytes,
     turboquant_scale_cache_shape,
 )
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
 
 HEAD_SIZE = 64
 NUM_KV_HEADS = 2
@@ -138,7 +140,6 @@ def test_a_per_token_write_preserves_the_rest_of_the_strip(block_size):
     whole = _caches(block_size)
     adapter.reshape_scatter_decode(key, value, *whole, torch.arange(num_tokens, dtype=torch.int32), emulator)
 
-    # The same content, written one token at a time in a scrambled order.
     piecemeal = _caches(block_size)
     order = torch.randperm(num_tokens, generator=torch.Generator().manual_seed(5))
     for t in order.tolist():
@@ -174,11 +175,6 @@ def test_token_major_is_untouched_by_all_this():
         for t in range(16):
             assert torch.equal(cache[0, t], packed[t]), (plane, t)
             assert torch.equal(caches[2][plane, 0, :, t], scales[t])
-
-
-# ---------------------------------------------------------------------------
-# A kernel-written cache, read back by the golden gather
-# ---------------------------------------------------------------------------
 
 
 def _oracle_strip_cache(key, value, caches, slot_mapping, emulator):
@@ -297,15 +293,11 @@ def test_stages_scatter_writes_through_the_kernel_and_reads_back_golden(monkeypa
     key, value = _acts(block_size, 31)
     slots = torch.arange(block_size, dtype=torch.int32)
 
-    # The kernel owns the write, so the planes stay as the (stubbed) op left
-    # them -- untouched. That the op was reached is the assertion.
     kernel_caches = _caches(block_size)
     adapter.reshape_scatter_decode(key, value, *kernel_caches, slots, emulator)
     assert len(calls) == 1, "the scatter stage did not reach the kernel"
     assert all(torch.equal(c, torch.zeros_like(c)) for c in kernel_caches)
 
-    # The decode stage is off, so the fused decode has to decline and let the
-    # backend fall through to the golden gather plus FIA.
     assert (
         adapter.fused_decode(
             query=torch.randn(1, 2, HEAD_SIZE),
@@ -319,10 +311,6 @@ def test_stages_scatter_writes_through_the_kernel_and_reads_back_golden(monkeypa
             num_kv_heads=NUM_KV_HEADS,
             scale=0.125,
             output=torch.zeros(1, 2, HEAD_SIZE),
-            # The stage gate is the first statement in fused_decode, so a
-            # decline happens before any of the three launch buffers is looked
-            # at. Empty tensors say that and pin it: if the gate ever moved
-            # below them, this call would raise instead of returning None.
             tiling=torch.empty(0, dtype=torch.int32),
             workspace=torch.empty(0, dtype=torch.float32),
             query_rot=torch.empty(0, dtype=torch.float32),
@@ -330,10 +318,6 @@ def test_stages_scatter_writes_through_the_kernel_and_reads_back_golden(monkeypa
         is None
     )
 
-    # And the reader this configuration leans on inverts the NZ layout the
-    # staged writer puts the cache in: a golden NZ write, read back exactly.
-    # The NZ scale record pads to a whole fp32 block, so this needs
-    # 2 * num_kv_heads to be one -- 4 heads here, not the suite's 2.
     nz_heads = 4
     nz_shape = (block_size, nz_heads, HEAD_SIZE)
     generator = torch.Generator().manual_seed(31)

@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Live TurboQuant cache contracts: writers, then prefill -> first decode steps.
 
 Qwen3.5-27B A8W8 full attention uses 24 query heads, 4 KV heads and D=256.
@@ -52,7 +50,9 @@ BUILD_TILING_OP = "npu_turboquant_build_decode_tiling"
 
 def _npu_device():
     try:
-        import torch_npu  # noqa: F401
+        from importlib import import_module
+
+        import_module("torch_npu")
 
         if torch.npu.is_available() and torch.npu.device_count():
             return torch.device("npu:0")
@@ -69,7 +69,6 @@ requires_npu = pytest.mark.skipif(DEVICE is None, reason="requires an Ascend NPU
 @pytest.mark.parametrize("fold", ["key", "value"])
 def test_lm4_batched_prefill_matches_rowwise_device_encoding(fold):
     emulator = _backend().TurboQuantEmulator(HEAD_SIZE, DEVICE)
-    # Cross the bounded reference encoder's row chunk and include a zero row.
     panel = torch.randn(259, HEAD_SIZE, device=DEVICE)
     panel[0].zero_()
     batched_codes, batched_scales = emulator.quantize_lloyd_max(panel, fold)
@@ -79,7 +78,6 @@ def test_lm4_batched_prefill_matches_rowwise_device_encoding(fold):
 
 
 def _backend():
-    # Lazy imports keep standalone CPU collection independent of vLLM.
     from vllm_ascend.attention import turboquant_v1
 
     return turboquant_v1
@@ -119,9 +117,6 @@ def _activations(tokens, seed):
 
 
 def _compare(actual, expected, *, writer_reference=False, poison_mask=None):
-    # The supplied NPU run showed one-ULP Lloyd-Max scale differences even
-    # though the source reduction trees agree. Codes, poison and snapshots
-    # remain exact; the precise device arithmetic difference is unconfirmed.
     budget = int(writer_reference and _backend().TURBOQUANT_QUANT_MODE == 1)
     _helpers().assert_cache_equal(actual, expected, scale_max_ulps=budget, poison_mask=poison_mask)
 
@@ -219,7 +214,6 @@ class TestCacheWriters:
         backend = _backend()
         block_size, physical_page = 128, 5
         cache = _caches(block_size)
-        # Use a noncanonical NaN payload so canonicalization also fails.
         cache[2].view(torch.int32).fill_(0x7FC0BEEF)
         initial = _clone_cache(cache)
         written_slot = physical_page * block_size + TILE_ROWS - 1
@@ -238,7 +232,6 @@ class TestCacheWriters:
         after = cache[2].view(-1, 2 * NUM_KV_HEADS)[poison_slots.to(DEVICE)].cpu()
         assert torch.isnan(after).all(), "scatter neutralized an adjacent/remote NaN canary"
         assert torch.equal(after.view(torch.int32), before.view(torch.int32)), "scatter changed a NaN payload"
-        # Read through the layout-aware gather as well as direct GM readback.
         pages = (poison_slots // block_size).to(device=DEVICE, dtype=torch.int32).unsqueeze(1)
         gathered = _adapter().gather(*cache, pages)
         for plane, scales in enumerate((gathered[1], gathered[3])):
@@ -297,8 +290,6 @@ def _build_decode_tiling(
         aic_core_count = turboquant_aic_capacity(DEVICE, NAMESPACE)
     batch = len(contexts)
     heads_per_task = backend.turboquant_decode_heads_per_task(NUM_HEADS, NUM_KV_HEADS)
-    # Match decode_launch_split in common/turboquant_tiling.h: descriptors
-    # cover every (token, split), followed by one dispatch record per block.
     grid = min(aic_core_count, batch * NUM_KV_HEADS * splits)
     tiling_words = backend.turboquant_decode_tiling_words(batch, splits, grid)
     buffers = (
@@ -349,7 +340,7 @@ def _reference_attention_fp32(
     packed_key, key_scales, packed_value, value_scales = adapter.gather(*caches, block_tables)
     key_dense = adapter.dequantize_cache(packed_key, key_scales, emulator, torch.float32)
     value_dense = adapter.dequantize_cache(packed_value, value_scales, emulator, torch.float32)
-    key_dense = key_dense[0, :context].float()  # [S, kv, D]
+    key_dense = key_dense[0, :context].float()
     value_dense = value_dense[0, :context].float()
 
     q = query[0].float().reshape(NUM_KV_HEADS, GROUP_HEADS, HEAD_SIZE)
@@ -416,7 +407,6 @@ def _launch_serving_decode(
 
 
 def _scale_rows(cache, slots, value):
-    # Four KV heads use exactly eight FP32 lanes per physical NZ slot.
     rows = cache[2].view(-1, 2 * NUM_KV_HEADS)
     rows[slots.to(device=rows.device, dtype=torch.long)] = value
 
@@ -483,8 +473,6 @@ def _write_prefill(writer, key, value, cache, golden_cache, tables_host, context
         written = -(-context // STRIP) * STRIP if writer == "batch" else context
         pad = written - context
         rows = slice(start, start + context)
-        # Independently model the public batch adapter's documented last-row
-        # padding, without borrowing its strip-run slicing or slot helpers.
         padded_key = torch.cat((key[rows], key[start + context - 1 : start + context].expand(pad, -1, -1)))
         padded_value = torch.cat((value[rows], value[start + context - 1 : start + context].expand(pad, -1, -1)))
         padded_slots = helpers.slots_from_page_table(tables_host[request : request + 1], [written], block_size).to(
@@ -586,27 +574,18 @@ class TestPrefillDecode:
             except AssertionError as error:
                 if not str(error).startswith("scale_cache:"):
                     raise
-                # Poison survival has already passed. Keep live-scale failures
-                # fatal, but let the independent tail-mask checks run first.
                 writer_scale_errors.append(f"{phase}: {error}")
             tail_slots, exposed_contexts = _assert_prefill_tail(
                 cache, poison, golden, tables_host, contexts, written_ends, block_size
             )
             if finite_spikes:
                 live_slots = helpers.slots_from_page_table(tables_host, contexts, block_size).to(DEVICE)
-                # Lloyd-Max's epsilon and zero-free codebook do not encode an
-                # exact zero row. Zero the live scale records explicitly, after
-                # validating the batch writer, to isolate the decode mask.
-                # Restore all INVALID rows from the finite spike cache too,
-                # including intentional strip padding, so any leaked row is loud.
                 for target in (cache, golden_cache):
                     if payload == "zero-live-spike":
                         _scale_rows(target, live_slots, 0.0)
                     else:
                         target[2].view(-1, 2 * NUM_KV_HEADS)[live_slots.long(), :NUM_KV_HEADS] = 0.0
                     _copy_cache_rows(target, poison, tail_slots)
-                # Expose just ONE previously masked spike, rather than an
-                # entire tile, to prove a single-row leak is observable.
                 exposed_contexts = tuple(context + 1 for context in contexts)
             sanitized = _clone_cache(cache) if step == 0 else None
             if sanitized is not None:
@@ -640,8 +619,6 @@ class TestPrefillDecode:
                 variants = [("poisoned-tail", cache, tables, contexts, False)]
                 if step == 0 and splits in (1, 3):
                     variants.insert(0, ("sanitized-tail", sanitized, tables, contexts, False))
-                # Sensitivity controls need one representative split count, not
-                # another Cartesian sweep of the identical fault mechanisms.
                 if finite_spikes and step == 0 and splits == 3:
                     variants.extend(
                         [
@@ -719,7 +696,6 @@ def test_cross_request_poison_cannot_change_clean_siblings(contexts, poison_requ
     )
     clean_requests = [request for request in range(len(contexts)) if request != poison_request]
     if len(contexts) == 3:
-        # Keep a bit-exact zero sibling as well as a random one in every B=3 case.
         request = clean_requests[-1]
         zero_slots = helpers.slots_from_page_table(tables_host[request : request + 1], [contexts[request]], block_size)
         for target in (cache, golden_cache):
@@ -757,7 +733,6 @@ def test_cross_request_poison_cannot_change_clean_siblings(contexts, poison_requ
             tail_slots = row[0, logical // block_size] * block_size + logical % block_size
             assert tail_slots.numel(), "masked finite-spike control needs a partial tile"
             _copy_cache_rows(cache, spikes, tail_slots)
-            # The poisoned request must also ignore its OWN masked finite tail.
             clean_requests.append(poison_request)
             expected[poison_request] = _reference_attention_fp32(
                 golden,

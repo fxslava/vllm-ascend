@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configuration and launch geometry for TurboQuant attention."""
 
 from __future__ import annotations
@@ -11,8 +9,10 @@ from typing import Any, Final
 import torch
 
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
-from vllm_ascend.attention.turboquant_layout import TURBOQUANT_E8_QUANT_MODE as TURBOQUANT_E8_QUANT_MODE
-from vllm_ascend.turboquant.config import LaunchConfig, resolve_launch, turboquant_quant_mode
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
+    TURBOQUANT_E8_QUANT_MODE as TURBOQUANT_E8_QUANT_MODE,
+)
+from vllm_ascend.quantization.turboquant_launch import LaunchConfig, resolve_launch, turboquant_quant_mode
 
 TURBOQUANT_PI_SEED: Final[int] = 0x5F3759DF
 
@@ -36,8 +36,6 @@ TURBOQUANT_STRIP_TOKENS: Final[int] = 16
 
 TURBOQUANT_NZ_TILE_ROWS: Final[int] = 64
 
-# Must match the C++ decode schema default. Explicit overrides must be passed
-# to both the descriptor builder and launch; a descriptor alone cannot change it.
 TURBOQUANT_FUSED_CONTEXT_LIMIT: Final[int] = 4096
 
 TURBOQUANT_NZ_OPERAND_C0: Final[int] = 32
@@ -106,7 +104,7 @@ TURBOQUANT_DEFAULT_NAMESPACE: Final[str] = "turboquant_ops"
 TURBOQUANT_HYBRID_CONFIG_KEY: Final[str] = "turboquant_hybrid"
 
 
-def turboquant_hybrid_enabled(vllm_config: Any) -> bool:
+def turboquant_hybrid_enabled(vllm_config: Any, prefill: SwaSinkPrefillConfig | None = None) -> bool:
     """Whether the worker needs request-private exact KV storage."""
     policy = getattr(getattr(vllm_config, "_ascend_turboquant_plan", None), "gqa", None)
     if isinstance(getattr(policy, "uses_exact_cache", None), bool):
@@ -122,7 +120,7 @@ def turboquant_hybrid_enabled(vllm_config: Any) -> bool:
     legacy = additional_config.get("turboquant_legacy_sink_tail", False)
     if type(legacy) is not bool or (legacy and enabled):
         raise ValueError("turboquant_legacy_sink_tail must be boolean and cannot accompany turboquant_hybrid")
-    return enabled or legacy or SwaSinkPrefillConfig.from_vllm_config(vllm_config).precision
+    return enabled or legacy or (prefill or SwaSinkPrefillConfig.from_vllm_config(vllm_config)).precision
 
 
 def turboquant_precision_window(vllm_config: Any) -> int:
@@ -132,19 +130,15 @@ def turboquant_precision_window(vllm_config: Any) -> int:
         return policy.precision_window
     if not turboquant_hybrid_enabled(vllm_config) or vllm_config.additional_config.get("turboquant_legacy_sink_tail"):
         return 0
-    policy = SwaSinkPrefillConfig.from_vllm_config(vllm_config)
-    window = policy.swa_window if policy.enabled else SwaSinkPrefillConfig.swa_window
+    return precision_window(vllm_config, SwaSinkPrefillConfig.from_vllm_config(vllm_config))
+
+
+def precision_window(vllm_config: Any, prefill: SwaSinkPrefillConfig) -> int:
+    window = prefill.swa_window if prefill.enabled else SwaSinkPrefillConfig.swa_window
     return min(window, getattr(vllm_config.model_config, "max_model_len", window))
 
 
-def turboquant_e8_precision_enabled(vllm_config: Any) -> bool:
-    """Only packet-based precision windows can use the native E8 block geometry."""
-    return (
-        turboquant_quant_mode(vllm_config) == TURBOQUANT_E8_QUANT_MODE and turboquant_precision_window(vllm_config) > 0
-    )
-
-
-class TurboQuantKernelStage(str, Enum):  # noqa: UP042 - Python 3.10 compatibility
+class TurboQuantKernelStage(str, Enum):
     ROTATE = "rotate"
     QUANTIZE = "quantize"
     SCATTER = "scatter"
@@ -154,13 +148,13 @@ class TurboQuantKernelStage(str, Enum):  # noqa: UP042 - Python 3.10 compatibili
     DECODE = "decode"
 
 
-class TurboQuantValueLayout(str, Enum):  # noqa: UP042 - Python 3.10 compatibility
+class TurboQuantValueLayout(str, Enum):
     TOKEN_MAJOR = "token_major"
     CHANNEL_MAJOR = "channel_major"
     NZ_TILED = "nz_tiled"
 
 
-class TurboQuantIngestionPhase(str, Enum):  # noqa: UP042 - Python 3.10 compatibility
+class TurboQuantIngestionPhase(str, Enum):
     PREFILL = "prefill"
     DECODE = "decode"
 
@@ -281,7 +275,6 @@ TURBOQUANT_KERNEL_OPS: Final[dict[str, TurboQuantKernelStage]] = {
     TURBOQUANT_OP_FUSED_DECODE: TurboQuantKernelStage.DECODE,
 }
 
-# Compatibility default for explicit diagnostics; serving uses a capacity plan.
 TURBOQUANT_DECODE_SPLITS: Final[int] = 8
 
 TURBOQUANT_DECODE_MAX_HEADS_PER_TASK: Final[int] = 16
@@ -290,7 +283,6 @@ TURBOQUANT_DECODE_TILING_WORDS: Final[int] = 16
 
 TURBOQUANT_DECODE_DISPATCH_WORDS: Final[int] = 8
 
-# Legacy diagnostic sizing only; available runtime capacity may exceed 32.
 TURBOQUANT_DECODE_MAX_GRID: Final[int] = 32
 
 TURBOQUANT_DECODE_MAX_SPLITS: Final[int] = 64

@@ -1,20 +1,3 @@
-#
-# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# This file is a part of the vllm-ascend project.
-#
-
 import importlib.util
 import sys
 from types import ModuleType
@@ -22,9 +5,8 @@ from types import ModuleType
 _triton_available = importlib.util.find_spec("triton") is not None
 
 try:
-    import triton.experimental.gluon  # type: ignore[import-untyped]  # noqa: F401
+    importlib.import_module("triton.experimental.gluon")
 except (ImportError, ModuleNotFoundError):
-    # fallback: create stubs for old triton-ascend
     if "triton.experimental" not in sys.modules:
         _experimental = ModuleType("triton.experimental")
         _experimental.__path__ = []
@@ -36,13 +18,9 @@ except (ImportError, ModuleNotFoundError):
         if _gluon_stub not in sys.modules:
             sys.modules[_gluon_stub] = ModuleType(_gluon_stub)
 
-# main2main compat: `_aggregate` was added to triton.language.core in
-# vllm main post-0.26.0. Stub it here so vllm.triton_utils can import it
-# without breaking on triton-ascend 3.2.1. Skip if triton is not
-# installed at all (e.g. 310P or CPU-UT environments).
 if _triton_available:
     try:
-        import triton.language.core as _tl_core  # type: ignore[import-untyped]
+        import triton.language.core as _tl_core
     except Exception:
         pass
     else:
@@ -122,4 +100,4 @@ def register_model():
     register_model()
 
 
-import vllm_ascend.logger  # noqa: E402, F401
+importlib.import_module("vllm_ascend.logger")

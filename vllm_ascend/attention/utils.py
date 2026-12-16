@@ -69,13 +69,9 @@ def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
     return bool(flags.any())
 
 
-# Native npu_attention_update accepts at most 16 output/LSE pairs.
 ATTENTION_UPDATE_MAX_INPUTS = 16
 SFA_QSFA_TILE_SIZE = 128
 MLAPO_MAX_SUPPORTED_TOKENS = 1024
-# FlashMLA's A5 kernel accepts these per-rank query-head counts (N1). Other
-# MLA models keep the FIA-compatible component-major cache layout on A5.
-# N1 is the post-TP local head count, not the global model configuration.
 MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
 
 
@@ -152,7 +148,6 @@ def supports_strided_mla_cache(
             return False
     if getattr(impl, "fa_quant_layer", False) or getattr(impl, "enable_kv_nz", False):
         return False
-    # Wide A5 draft inputs use the prepared scatter adapter instead of PROLOG_V3.
     supports_strided_writer = getattr(impl, "supports_strided_mla_writer", None)
     return supports_strided_writer is not None and supports_strided_writer()
 
@@ -236,9 +231,6 @@ def get_or_register_attention_buffer(
     factory: Callable[[], torch.Tensor],
 ) -> torch.Tensor:
     """Return a shared non-persistent buffer owned by attention modules."""
-    # TODO: Revisit this after torch_npu supports traversing mem-pool
-    # allocations during sleep/wake. The buffer could then be allocated from
-    # the appropriate mem-pool for CaMem to manage its device-memory lifetime.
     static_forward_context = vllm_config.compilation_config.static_forward_context
     modules = []
     for layer_name in layer_names:
@@ -318,9 +310,6 @@ def cache_graph_workspace(
     *,
     use_max_workspace: bool,
 ) -> torch.Tensor:
-    # Most models keep the original first-workspace cache behavior. Models with
-    # mixed attention layer shapes may need the largest workspace for a graph
-    # size because layers can require different FIA workspace sizes.
     current_workspace = graph_params.workspaces.get(num_tokens)
     if use_max_workspace:
         if current_workspace is None or (
@@ -358,9 +347,6 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
         return False
     if not get_current_hardware_profile().supports(HardwareCapability.PAGED_ATTENTION):
         return False
-    # TODO: Remove this fallback when A2/A3 FIA TND supports Gemma4's
-    # 512-dim global attention heads. Decode can use PA directly; prefill is
-    # handled by the device adaptor.
     if head_size == FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE:
         return True
     from vllm.config.compilation import CUDAGraphMode
@@ -375,7 +361,6 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
 
 def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
     """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
-    # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
 
     impl = getattr(layer, "impl", None)
@@ -424,47 +409,29 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     For many of the tensors we keep both NPU and CPU versions.
     """
 
-    # CPU tensor of sequence lengths for host-side operations.
-    # E.g., tensor([128, 256, 64]) for 3 requests with different seq lengths.
     seq_lens_cpu: torch.Tensor = None
 
-    # Host mirror of this cache group's block table, including padded rows.
     turboquant_block_table_cpu: torch.Tensor | None = None
     turboquant_num_blocks: int = 0
-    # Persistent BF16 ring slot for each request, indexed by current batch row.
     turboquant_bf16_slots_cpu: torch.Tensor | None = None
 
-    # CPU tensor of already computed tokens count per request.
-    # E.g., tensor([100, 200, 50]) means req0 has 100 tokens already computed.
     num_computed_tokens_cpu: torch.Tensor = None
 
-    # Number of decode tokens per request, used for speculative decoding.
-    # E.g., 1 for normal decoding, >1 for speculative decoding.
     decode_token_per_req: int = 1
 
-    # Actual query sequence lengths for each token in the batch (CPU list).
-    # E.g., [1, 1, 1, 128] for 3 decode tokens and 1 prefill with 128 tokens.
     actual_seq_lengths_q: list[int] = field(default_factory=list)
 
-    # NPU tensor of position indices for rotary embeddings computation.
-    # E.g., tensor([0, 1, 2, ...]) indicating token positions in sequence.
     positions: torch.Tensor = None
     positions_cpu: torch.Tensor = None
 
-    # Current attention state (e.g., ChunkedPrefill, DecodeOnly).
     attn_state: Any = None
 
-    # Padding size for graph capture, -1 means not in graph mode.
     graph_pad_size: int = -1
 
-    # Total number of tokens including padding, used for padding operations.
     num_input_tokens: int = 0
 
-    # Per-request / per-token request identity used by the Sparse KV offload
-    # resident LRU (request incarnation owners and token->request mapping).
     req_ids_tensor: torch.Tensor | None = None
     token_to_req: torch.Tensor | None = None
-    # CPU views of runner-owned CpuGpuBuffers; never exact sequence lengths.
     req_topk_buffer_slots: torch.Tensor | None = None
     req_topk_buffer_active: torch.Tensor | None = None
     req_topk_buffer_stable_prefixes: torch.Tensor | None = None
@@ -472,32 +439,16 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     copy_sfa_restore_tails: bool = False
     offload_dummy: bool = False
 
-    # vLLM main (#55353) removed the deprecated
-    # CommonAttentionMetadata._seq_lens_cpu / _num_computed_tokens_cpu
-    # fields and (#56157) renamed dcp_local_seq_lens_cpu to
-    # dcp_local_seq_lens_cpu_upper_bound. Ascend keeps its own copies so
-    # NPU attention backends get CPU seq_lens without a GPU->CPU sync.
     _seq_lens_cpu: torch.Tensor | None = None
     _num_computed_tokens_cpu: torch.Tensor | None = None
     dcp_local_seq_lens_cpu: torch.Tensor | None = None
 
-    # Per-request replay start: 0 for every request that is not replaying, else
-    # where that request's replayed run begins. A backend clamps a replaying
-    # request's sliding-window lower bound to it: below that point the window's
-    # KV is not being rebuilt -- the replayed positions are padded on the
-    # cacheable groups -- and only the shared prefix is there. ``None`` means
-    # the same as all zeros; dummy/profiling/capture batches do not fill it.
     replay_start: torch.Tensor | None = None
 
-    # Global PCP view of the current target step and this cache group's index
-    # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
 
-    # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
-        # This only use to eagle now. It will be use to enforce_eager in future.
-        # Helper to slice optional per-request tensors to ``num_actual_reqs``.
         def _slice_reqs(x):
             return x[:num_actual_reqs] if x is not None else None
 
@@ -511,9 +462,6 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             decode_token_per_req=self.decode_token_per_req,
-            # NOTE: keep all tokens for block_table_tensor and slot_mapping otherwise
-            # there will be error about shape mismatch during reshape and cache.
-            # This is really strange since vLLM slices them as well
             block_table_tensor=self.block_table_tensor,
             turboquant_block_table_cpu=self.turboquant_block_table_cpu,
             turboquant_num_blocks=self.turboquant_num_blocks,
@@ -524,20 +472,12 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             positions=self.positions,
             positions_cpu=self.positions_cpu,
             attn_state=self.attn_state,
-            graph_pad_size=-1,  # It should be -1 when not run in fullgraph mode.
+            graph_pad_size=-1,
             num_input_tokens=self.num_input_tokens,
             seq_lens_cpu_upper_bound=self.seq_lens_cpu_upper_bound[:num_actual_reqs]
             if self.seq_lens_cpu_upper_bound is not None
             else None,
             max_seq_len=self.max_seq_len,
-            # Propagate parent-class fields so the unpadded view is a
-            # faithful sub-batch of the original. Missing any of these
-            # would silently break downstream consumers (e.g. NPU
-            # backends preferring ``_seq_lens_cpu`` over ``seq_lens_cpu``,
-            # DCP backends needing ``dcp_local_seq_lens(_cpu)``,
-            # encoder-decoder layers needing ``encoder_seq_lens``, the
-            # mamba ``is_prefilling`` flag, and FastPrefill's
-            # ``logits_indices_padded`` / ``num_logits_indices``).
             _seq_lens_cpu=_slice_reqs(self._seq_lens_cpu),
             _num_computed_tokens_cpu=_slice_reqs(self._num_computed_tokens_cpu),
             dcp_local_seq_lens=_slice_reqs(self.dcp_local_seq_lens),
@@ -622,8 +562,6 @@ def split_decodes_and_prefills(
     num_tokens = common_attn_metadata.num_actual_tokens
     query_start_loc = common_attn_metadata.query_start_loc_cpu
 
-    # PD D + RecomputeScheduler: num_computed may be N-1 after KV recv while
-    # this step is MTP decode (max_query_len <= threshold).
     if is_pd_decode_recompute_scheduler_enabled():
         treat_short_extends_as_decodes = True
 
@@ -705,7 +643,6 @@ def wait_for_kv_layer_from_connector(layer_name: str):
     attn_metadata = forward_context.attn_metadata
     if attn_metadata is None or not connector.has_connector_metadata():
         return
-    # TODO: assert ascendMetadata
     prefetch_gate_ready = False
     for layer_connector in _kv_layer_transfer_connectors(connector, forward_context.no_compile_layers.get(layer_name)):
         layer_connector.wait_for_layer_load(layer_name)
@@ -727,7 +664,6 @@ def maybe_save_kv_layer_to_connector(
     attn_metadata = forward_context.attn_metadata
     if attn_metadata is None or not connector.has_connector_metadata():
         return
-    # TODO: assert ascendMetadata
     for layer_connector in _kv_layer_transfer_connectors(
         connector, forward_context.no_compile_layers.get(layer_name), for_save=True
     ):
@@ -829,8 +765,6 @@ def _select_seq_lens(
     across draft iterations, so building from it skips the NPU->CPU sync at
     ``seq_lens.tolist()`` in the metadata build.
     """
-    # Prefer _seq_lens_cpu (always available, updated during draft
-    # iterations) over seq_lens_cpu (None in async spec decode mode).
     model_config = vllm_config.model_config
     num_reqs = common_attn_metadata.num_reqs
     if common_attn_metadata._seq_lens_cpu is not None:
@@ -843,10 +777,7 @@ def _select_seq_lens(
     if isinstance(kv_cache_spec, CrossAttentionSpec):
         seq_lens = common_attn_metadata.seq_lens
     if speculative_config is not None:
-        # vLLM #63373 moved this capability off the deprecated legacy field.
         parallel_drafting = speculative_config.speculator_config.parallel_drafting
-        # PARD / DFlash (and DSpark on other models) keep the NPU seq_lens;
-        # only DSpark on the GLM5.2 family keeps the CPU mirror above.
         if parallel_drafting and not (speculative_config.use_dspark() and _is_glm_model(model_config)):
             seq_lens = common_attn_metadata.seq_lens
     return seq_lens

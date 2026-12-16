@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Token-granular ownership of a compressed prefix and a private floating KV ring."""
 
 from __future__ import annotations
@@ -10,13 +8,11 @@ from typing import Any
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.attention.turboquant_config import TURBOQUANT_KERNEL_BLOCK_SIZE
-from vllm_ascend.attention.turboquant_e8 import E8RequestPlan, prepare_batch
-from vllm_ascend.turboquant.plan import TurboQuantPlan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.e8 import E8RequestPlan, prepare_batch
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_KERNEL_BLOCK_SIZE
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan
 
-_E8_SLOT_ALIGNMENT = 4  # Native scatter requires 32-byte alignment for int64 mappings.
-# At four D256 KV heads this bounds each FP32 K/V rotation buffer to 2 MiB.
-# Every subspan of the eviction map must start on a DMA boundary.
+_E8_SLOT_ALIGNMENT = 4
 E8_EVICTION_BATCH_ROWS = 256
 
 
@@ -89,12 +85,9 @@ class PrecisionPlanner:
         block = self.block_size
         capacity = common.turboquant_num_blocks
         max_ids = torch.iinfo(torch.int32).max + 1
-        # E8 has int32 page IDs and int64 physical token offsets.
         if not 0 < capacity <= (max_ids if e8 else max_ids // block):
             raise ValueError("Precision window cache exceeds its addressable slot range")
         spans = []
-        # Construct one compact map from the host mirror, shared by every
-        # layer. Avoid launching index arithmetic for each decode request.
         destinations = []
         used_slots, used_pages = set(), set()
         offset = 0
@@ -133,7 +126,6 @@ class PrecisionPlanner:
             ):
                 raise ValueError("Invalid or aliased precision history block")
             used_pages.update(physical)
-            # Reuse the runner's device block table. Only [old, history) changes owner.
             row = table[i : i + 1, :width]
             if e8 and history > old:
                 destinations.extend([-1] * (-len(destinations) % _E8_SLOT_ALIGNMENT))

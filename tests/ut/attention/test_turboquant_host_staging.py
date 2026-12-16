@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 from types import SimpleNamespace
 
 import pytest
@@ -8,9 +5,9 @@ import torch
 
 from tests.helpers.turboquant import make_metadata_builder, register_ops
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.turboquant_config import TURBOQUANT_STAGING_SLOTS
 from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_STAGING_SLOTS
 
 
 @pytest.mark.parametrize("upload_complete", [False, True])
@@ -129,7 +126,7 @@ def test_decode_metadata_refreshes_at_the_third_physical_page(monkeypatch):
     for context in contexts:
         physical_pages = torch.tensor([3, 1, 2], dtype=torch.int32)
         if context > 2048:
-            physical_pages[2] = 7  # Reassigned page ID, same table storage.
+            physical_pages[2] = 7
         table.copy_((physical_pages[:, None] * 8 + torch.arange(8)).reshape(1, -1))
         position = context - 1
         expected_slot = int(physical_pages[position // 1024]) * 1024 + position % 1024

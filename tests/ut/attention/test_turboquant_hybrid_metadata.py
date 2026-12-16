@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU coverage for the sink/tail TurboQuant metadata builder."""
 
 from types import SimpleNamespace
@@ -46,7 +44,6 @@ def make_builder(monkeypatch):
 
 
 def _scheduler_table():
-    # Let logical and physical order differ to expose accidental direct addressing.
     pages = torch.arange(32, dtype=torch.int32).flip(0)
     return torch.stack([pages + 32 * request for request in range(4)])
 
@@ -67,7 +64,6 @@ def _build(builder, contexts, query_lens, slots, *, num_tokens=None, padded_toke
     )
     return builder._build_backend_metadata(
         common,
-        # Only the scheduler's CPU mirror should be used.
         block_table=torch.empty((len(query_lens), 32), dtype=torch.int32, device="meta"),
         query_lens=torch.tensor(query_lens, dtype=torch.int32),
         seq_lens=torch.tensor(contexts, dtype=torch.int32),
@@ -88,8 +84,6 @@ def test_full_prefill_partitions_each_causal_prefix_through_4096(make_builder):
     assert plan[WINDOW_LENS].tolist() == [3 * BLOCK_SIZE]
     assert plan[WINDOW_TABLE].tolist() == [[sink, sink + 2, sink + 1]]
 
-    # Model ownership changes in launch order, including demotion before a
-    # write to the just-released page. Every query sees its full causal prefix.
     hot_pages = {}
     history_pages = {}
     for chunk in plan[CHUNKS]:
@@ -176,7 +170,6 @@ def test_padded_mixed_batch_rebuild_preserves_storage_and_zeros_stale_lengths(ma
         (151, 152),
     ]
 
-    # Swap the live request rows and replace the third row with a dummy.
     fresh = _build(
         builder,
         [518, 386, 1],

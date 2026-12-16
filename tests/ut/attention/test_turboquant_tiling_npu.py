@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +23,7 @@ def tiling_op():
 
 @pytest.mark.parametrize("batch_size", [1, 17])
 def test_queued_tiling_uploads_preserve_sources_and_stream_order(tiling_op, batch_size):
-    from vllm_ascend.attention.turboquant_config import turboquant_tiling_upper_bound_words
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import turboquant_tiling_upper_bound_words
 
     words = turboquant_tiling_upper_bound_words(batch_size, 8)
     device_tiling = torch.full((words,), -1, dtype=torch.int32, device="npu")

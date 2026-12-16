@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU checks for release 34 allocation, physical views and scheduler deltas."""
 
 from collections import namedtuple
@@ -9,9 +7,14 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_ascend.turboquant.capacity import CacheCapacityPlan, E8MambaPool
-from vllm_ascend.turboquant.layout import BlockGeometry
-from vllm_ascend.worker.v2.turboquant import TurboQuantRuntime, allocate_pages, preserve_prompt_rows, state_views
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, E8MambaPool
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import BlockGeometry
+from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import (
+    TurboQuantRuntime,
+    allocate_pages,
+    preserve_prompt_rows,
+    state_views,
+)
 
 
 class Packed(NS):

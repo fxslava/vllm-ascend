@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend allocation notifications for circular state sharing physical pages."""
 
 from collections.abc import Sequence
@@ -10,8 +8,8 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, Ful
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.request import Request
 
-from vllm_ascend.attention.turboquant_hybrid_cache import swa_sink_history_blocks
 from vllm_ascend.core.kv_cache_interface import AscendTurboQuantAttentionSpec
+from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import swa_sink_history_blocks
 
 
 class AscendCircularBufferManager(CircularBufferManager):
@@ -38,9 +36,6 @@ class AscendCircularBufferManager(CircularBufferManager):
             needs_kv_cache_zeroing,
             max_admission_blocks_per_request,
         )
-        # Ascend zeroes every physical backing of a recycled block ID. Ring
-        # allocations must report IDs too, even when the last owner was an
-        # attention group. The upstream ring manager excludes these IDs.
         self._record_new_block_ids = needs_kv_cache_zeroing
 
 
@@ -65,14 +60,11 @@ class AscendTurboQuantAttentionManager(FullAttentionManager):
             super().cache_blocks(request, num_tokens, retention_interval, replay_boundaries=replay_boundaries)
             return
         if getattr(self.kv_cache_spec, "precision_window", 0):
-            # The exact suffix belongs to a live request, never a shared prefix.
             return
         self._pending_publications[request.request_id] = (request, num_tokens)
         self._publish_retired_blocks(request, num_tokens)
 
     def _publish_retired_blocks(self, request: Request, num_tokens: int) -> None:
-        # The scheduler may call this while allocating a future step. Publish
-        # only after the producing forward has succeeded and retired.
         computed_tokens = min(num_tokens, request.num_computed_tokens - getattr(request, "num_in_flight_tokens", 0))
         if computed_tokens < self.block_size:
             return
@@ -100,8 +92,6 @@ class AscendTurboQuantAttentionManager(FullAttentionManager):
         self.num_cached_block[request_id] = num_full_blocks
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-        # A request that finishes on its first output will never allocate
-        # another step to publish the checkpoint produced by that forward.
         pending = self._pending_publications.pop(request_id, None)
         if pending is not None:
             self._publish_retired_blocks(*pending)
@@ -123,9 +113,6 @@ class AscendTurboQuantAttentionManager(FullAttentionManager):
         if getattr(kv_cache_spec, "precision_window", 0):
             return tuple([] for _ in kv_cache_group_ids), 0
         if kv_cache_spec.uses_swa_sink:
-            # A fresh request can restore the full exact sink. A longer hit
-            # would also need exact tail pages at its own restart position,
-            # which the producer's private rotating slots cannot guarantee.
             max_length = min(max_length, kv_cache_spec.block_size)
         blocks, length = super().find_longest_cache_hit(
             block_hashes,

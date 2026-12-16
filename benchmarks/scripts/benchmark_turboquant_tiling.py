@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compare TurboQuant tiling build/upload latency with and without a stream wait.
 
 Run on an ascend950 build:

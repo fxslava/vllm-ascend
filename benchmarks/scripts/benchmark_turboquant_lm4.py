@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Measure reference LM4 prefill submission and completion without model weights.
 
 Run on the serving host with its vLLM/torch_npu environment:
@@ -18,7 +16,7 @@ import time
 
 import torch
 
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 
 
 def measure(encode, panel, synchronize, iterations):
@@ -49,8 +47,6 @@ def main(argv=None):
     if min(args.rows) < 1 or args.iterations < 1:
         parser.error("rows and iterations must be positive")
     if args.device.startswith("npu"):
-        import torch_npu  # noqa: F401  # Register the optional device only when requested.
-
         torch.npu.set_device(args.device)
         synchronize = torch.npu.synchronize
     elif args.device == "cpu":
@@ -65,8 +61,6 @@ def main(argv=None):
             return emulator.quantize_lloyd_max(panel, fold)
 
         def rowwise(panel, encode=batched):
-            # One row per call reproduces the former launch scaling without
-            # maintaining a second implementation of the FP32 codec.
             codes, scales = zip(*(encode(row.unsqueeze(0)) for row in panel))
             return torch.cat(codes), torch.cat(scales)
 

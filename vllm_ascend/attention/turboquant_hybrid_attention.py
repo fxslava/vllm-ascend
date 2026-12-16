@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Softmax statistics shared by the hybrid TurboQuant attention partitions."""
 
 from __future__ import annotations
@@ -22,8 +20,6 @@ def merge_attention(
     first_lse, second_lse = first_lse.float(), second_lse.float()
     lse = torch.logaddexp(first_lse, second_lse)
     maximum = torch.maximum(first_lse, second_lse)
-    # Weights are relative to the maximum so adding log(2) to a large
-    # FP32 LSE cannot round away the denominator for equally weighted inputs.
     offset = torch.where(maximum == -torch.inf, 0.0, maximum)
     first_weight = (first_lse - offset).exp().unsqueeze(-1)
     second_weight = (second_lse - offset).exp().unsqueeze(-1)

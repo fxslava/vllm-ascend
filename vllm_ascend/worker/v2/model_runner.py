@@ -1,22 +1,3 @@
-# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/model_runner.py
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# This file is a part of the vllm-ascend project.
-#
-
 import inspect
 import logging
 from collections.abc import Mapping
@@ -119,7 +100,8 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.platform import QWEN_FA3_TARGETS
-from vllm_ascend.turboquant.config import turboquant_enabled
+from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import preserve_prompt_rows
+from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -149,7 +131,6 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
-from vllm_ascend.worker.v2.turboquant import preserve_prompt_rows
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
@@ -166,12 +147,8 @@ if TYPE_CHECKING:
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
-    # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
 
-    # vLLM #51718 overlays hybrid Attention/Mamba groups in one standardized
-    # backing allocation. Ascend MRV2 preserves that allocation and exposes
-    # backend-specific views; MLA may use a page-strided fused/component view.
     supports_standardized_shared_kv_backing = True
 
     execute_model_state: ExecuteModelState | None
@@ -181,7 +158,6 @@ class NPUModelRunner(GPUModelRunner):
     max_num_tokens: int
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
         model_config = getattr(vllm_config, "model_config", None)
         self._is_diffusion_gemma = getattr(model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion"
@@ -198,14 +174,9 @@ class NPUModelRunner(GPUModelRunner):
                 )
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
-        # Adaptive verification uses this flag to apply FIA-specific query
-        # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
         self._target_uses_flashmla = False
-        # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
-        # FusedMoE can be constructed by the parent initializer and reads this
-        # capacity while setting up MC2 communication.
         set_potential_max_tokens(vllm_config)
         parallel_config = vllm_config.parallel_config
 
@@ -213,9 +184,6 @@ class NPUModelRunner(GPUModelRunner):
         with torch_cuda_wrapper():
             super().__init__(vllm_config, device)
             offload_config = vllm_config.offload_config
-            # FIXME: Enable NZ weight prefetch in graph mode once ND-to-NZ copies
-            # support ACL Graph capture. These copies can currently invoke ACLop,
-            # which torch_npu rejects during capture.
             if self.model_config.enforce_eager and offload_config.offload_backend == "prefetch":
                 set_offloader(create_offloader(offload_config))
         if self.use_pp:
@@ -232,9 +200,6 @@ class NPUModelRunner(GPUModelRunner):
                 assert broadcast_group is not None
                 self.pp_handler.broadcast_group = broadcast_group
                 torch.distributed.destroy_process_group(old_broadcast_group)
-        # These FIA models need post-rejection host counts on every PP stage.
-        # TODO: Remove this extra PP sync when FIA and its metadata builders
-        # use device lengths instead of exact CPU lengths.
         self.sync_spec_pp_cpu_counts = (
             self.use_pp
             and self.num_speculative_steps > 0
@@ -246,11 +211,9 @@ class NPUModelRunner(GPUModelRunner):
                 "Qwen3_5ForConditionalGeneration",
             )
         )
-        # These draft heads consume target aux states collected across PP ranks.
         if spec_pp_support is not None and spec_pp_support.needs_aux_hidden_states:
             self.use_aux_hidden_state_outputs = True
 
-        # Only a real split (size > 1) exchanges across ranks, and graph dispatch keeps it aligned.
         ftpc = self.ascend_config.finegrained_tp_config
         self._finegrained_tp_requires_graph = ftpc.requires_graph(vllm_config) and self.dp_size > 1
 
@@ -272,8 +235,6 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
             self.update_stream = torch.npu.Stream()
 
-        # because we will override these attribute, delete these attribute to
-        # make sure it's collected by python gc immediately.
         del self.req_states
         del self.input_buffers
         del self.speculator
@@ -281,8 +242,6 @@ class NPUModelRunner(GPUModelRunner):
         self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
         self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
-        # AscendRequestState has extra `num_computed_tokens_cpu` attribute.
-        # so reinitialize req_states here.
         self.req_states: AscendRequestState = AscendRequestState(
             max_num_reqs=self.max_num_reqs,
             max_model_len=self.max_model_len,
@@ -294,30 +253,18 @@ class NPUModelRunner(GPUModelRunner):
                 self.speculative_config is not None and self.speculative_config.method in ("ngram", "ngram_gpu")
             ),
         )
-        # The upstream speculator was constructed with the discarded upstream
-        # request state. This construction does not use that speculator: it
-        # binds n-gram to the new state and selects Ascend implementations for
-        # model-based methods through the Ascend factory.
         self.speculator: Any = None
         if self.speculative_config is not None and self.is_last_pp_rank:
             self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
-            # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
-        # AscendInputBuffers has extra `seq_lens_cpu` attribute.
-        # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
             device=self.device,
         )
         if self._is_diffusion_gemma:
-            # Diffusion uses upstream input preparation rather than the FIA
-            # synthetic-request padding path.
-            # TODO: Remove this slice once the FIA synthetic-request padding path is retired.
             self.input_buffers.query_start_loc = self.input_buffers.query_start_loc[: self.max_num_reqs + 1]
 
-        # Pinned D2H staging for corrected device state after spec rejection.
-        # The authoritative host state is the shared NumPy/torch RequestState view.
         self.num_computed_tokens_event = torch.npu.Event()
         self.num_computed_tokens_stream = torch.npu.Stream()
         self.num_computed_tokens_cpu = torch.empty(
@@ -327,21 +274,17 @@ class NPUModelRunner(GPUModelRunner):
             pin_memory=True,
         )
 
-        # Ascend initializes MC2 before the upstream load_model sets decode_query_len.
         bonus_tokens = 1
         if self._is_diffusion_gemma:
             from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaModelState
 
             bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
         self.decode_query_len = self.num_speculative_steps + bonus_tokens
-        # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
-        # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
         set_cos_and_sin(vllm_config, self.max_num_reqs, self.decode_query_len, self.dtype, self.device)
         set_mc2_tokens_capacity(vllm_config, self.max_num_reqs, self.decode_query_len)
         set_mc2_mask(vllm_config, self.device)
         set_potential_max_tokens(vllm_config)
 
-        # msprobe dump (same as v1 NPUModelRunner; not via DFX).
         dump_cfg = self.ascend_config.dump_config_path
         self.debugger = None
         if dump_cfg is not None:
@@ -374,8 +317,6 @@ class NPUModelRunner(GPUModelRunner):
             start_nz_warm_thread,
         )
 
-        # Overlap the one-off NZ cast with weight I/O. Every model goes
-        # through here.
         start_nz_warm_thread("thread")
         try:
             aux_layers = get_pd_dspark_aux_layer_ids(self.vllm_config)
@@ -383,8 +324,6 @@ class NPUModelRunner(GPUModelRunner):
                 try:
                     super().load_model(load_dummy_weights, *args, **kwargs)
                 except BaseException:
-                    # self.model may not exist yet. Close every recorded owner
-                    # without collectives and retain failures for shutdown retry.
                     pending = getattr(self, "_shared_engram_shutdown_pending", [])
                     for owner in owners:
                         try:
@@ -396,16 +335,10 @@ class NPUModelRunner(GPUModelRunner):
                     raise
             self.pd_dspark_aux_layer_ids = aux_layers
         finally:
-            # Join even when weight loading fails: these threads touch the NPU
-            # device and must not outlive this call. Joining here is also before
-            # memory profiling.
             join_nz_warm_thread()
 
         expert_offload.initialize(self)
 
-        # In cudagraph modes the dumper must be started before graph capture so
-        # that aclgraph capture/replay is instrumented (v1 parity: v1 starts
-        # the dumper at the end of load_model).
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
@@ -420,10 +353,6 @@ class NPUModelRunner(GPUModelRunner):
                 or getattr(self.prompt_logprobs_worker, "token_id_scores", {})
             )
         ):
-            # The prompt-logprobs worker issues a second compute_logits with
-            # unpadded rows that desyncs the LM-head collectives and hangs.
-            # vLLM #54335 adds fixed-token scoring through the same unpadded
-            # compute_logits path, so it has the same collective restriction.
             raise NotImplementedError(
                 "prompt logprobs and fixed-token prompt scoring are not supported with lmhead TP."
             )
@@ -433,8 +362,6 @@ class NPUModelRunner(GPUModelRunner):
         output = super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
-        # Close the per-step msprobe dump cycle on the normal last-PP-rank
-        # path (v1 parity: v1 finalizes at the end of sample_tokens).
         self._finalize_dump_data()
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.join_pending()
@@ -442,11 +369,6 @@ class NPUModelRunner(GPUModelRunner):
 
     def pool(self):
         output = super().pool()
-        # Pooling models never go through sample_tokens() in the v2
-        # architecture: the worker calls pool() directly, and the engine skips
-        # sampling whenever execute_model()/pool() returns a non-None output.
-        # Close the dump cycle here, mirroring v1 which finalizes after
-        # _pool() on the pooling path.
         self._finalize_dump_data()
         return output
 
@@ -478,9 +400,7 @@ class NPUModelRunner(GPUModelRunner):
             excluded_cache_components=excluded_cache_components,
         )
         if is_c8_mxfp_kv_quant(self.vllm_config):
-            # The zeroer skips the static V scales (4th tuple component); the
-            # wrapper restores them on pages reassigned from Mamba.
-            self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
+            self.kv_block_zeroer = C8KVBlockZeroer(
                 self.kv_block_zeroer, self._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache
             )
 
@@ -489,13 +409,6 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None,
     ) -> None:
-        # Upstream initialize_kv_cache builds the attention metadata builders
-        # via init_attn_backend; the DSA builder registers its fused Q-RMS
-        # JIT kernel during construction, so hold a registry window open
-        # around the super() call (v1 parity; the v1 runner wraps its
-        # initialize_metadata_builders instead). Runners built without the
-        # upstream __init__ (tests, partial mocks) have no registry; the
-        # window is optional for them.
         registry = getattr(self, "jit_warmup_registry", None)
         window = registry.activate() if registry is not None else nullcontext()
         with window:
@@ -505,8 +418,6 @@ class NPUModelRunner(GPUModelRunner):
             )
 
     def _has_target_flashmla_attention(self) -> bool:
-        # Draft attention has its own graph dispatch. Only target layers may
-        # restrict target batches containing decode-like PD prompt tails.
         draft_layer_names = getattr(self.speculator, "draft_attn_layer_names", ())
         return any(
             any(layer_name not in draft_layer_names for layer_name in group.layer_names)
@@ -520,8 +431,6 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
-        # Match V1's physical buffer plan without mutating the scheduler's
-        # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
         sparse_cfg = self.ascend_config.sparse_kv_offload_config
         configure_dspark_kv_transfer(
@@ -558,8 +467,6 @@ class NPUModelRunner(GPUModelRunner):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
-            # PCP owns the local-row capacity; FIA may append one padding
-            # request for either target or draft metadata.
             max_metadata_reqs = (
                 self.pcp_manager.max_num_local_reqs if self.pcp_manager is not None else self.max_num_reqs
             ) + 1
@@ -586,7 +493,6 @@ class NPUModelRunner(GPUModelRunner):
             max_requests=self.max_num_reqs,
         )
         if sparse_cfg.enabled and self.speculator is not None:
-            # Resident MLA DSpark has no host-pool LRU or LIM tail state.
             self.model_state._offload_draft_attn_groups = (
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
@@ -597,8 +503,6 @@ class NPUModelRunner(GPUModelRunner):
                 if isinstance(module, DeepseekV41Compressor) and module.ratio == 2:
                     module.prepare_ring_compressor(self.max_num_tokens, self.device)
         prepare_v41_source_rope(self)
-        # Recreate along with KV initialization: profiling capture owns a
-        # throwaway model state and must not leak event/buffer bindings.
         self.model_state.device_metadata = (
             TargetDeviceMetadata()
             if uses_a5_packed_cache()
@@ -613,8 +517,6 @@ class NPUModelRunner(GPUModelRunner):
             else None
         )
 
-        # Register the exact bound state-copy layouts; kernel_warmup owns
-        # compilation before model dummy runs and graph capture.
         from vllm_ascend.ops.kda_state_copy_plan import initialize_kda_state_copy
 
         registry = getattr(self, "jit_warmup_registry", None)
@@ -634,11 +536,7 @@ class NPUModelRunner(GPUModelRunner):
 
         self.initialize_spec_cpu_length_sync()
 
-        # Only target-model layers determine whether FIA is in use. This flag
-        # is used for adaptive verification handling.
         draft_layer_names: set[str] = getattr(self.speculator, "draft_attn_layer_names", set())
-        # The speculator owns separate builders and graph buffers for these
-        # layers. Building them with target lengths submits unused schedules.
         if draft_layer_names:
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
         self.use_fia = any(
@@ -690,7 +588,6 @@ class NPUModelRunner(GPUModelRunner):
         expert_offload.shutdown(self)
 
         model = getattr(self, "model", None)
-        # Include private/shared UVA owners, which have no MemFabric client.
         shared_embeddings = list(getattr(self, "_shared_engram_shutdown_pending", None) or [])
         if model is not None:
             owner_ids = {id(owner) for owner in shared_embeddings}
@@ -704,8 +601,6 @@ class NPUModelRunner(GPUModelRunner):
             torch.npu.synchronize()
             breakable_cudagraph.BreakableCUDAGraphWrapper.clear_all_graphs()
             CUDAGraphWrapper.clear_all_graphs()
-        # Drop C8 packet views before the parent collects tensors and
-        # empties the allocator cache.
         entries = getattr(self, "_c8_mxfp_v_scale_caches", None)
         if entries is not None:
             entries.clear()
@@ -783,9 +678,6 @@ class NPUModelRunner(GPUModelRunner):
             if encoder_manager is not None and self.update_stream is not None:
                 encoder_manager.update_stream = self.update_stream
 
-        # EncoderRunner uses vLLM's generic graph_capture(), whose communicator
-        # type check expects the CUDA symbol. Temporarily bind that symbol to
-        # NPUCommunicator, as is already done for decoder ACL graph capture.
         with torch_cuda_wrapper(), communicator_switch():
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
@@ -793,8 +685,6 @@ class NPUModelRunner(GPUModelRunner):
                 return super().capture_model()
             return super().capture_model(profile_only=profile_only)
 
-    # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
-    # wave sync keeps running inside the inference-mode context.
     @torch.inference_mode()
     @runtime_guard_step
     def execute_model(
@@ -811,8 +701,6 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
 
-        # Preemption stores must complete before the parent updates states and
-        # reuses or zeroes the preempted requests' physical KV cache blocks.
         if has_kv_transfer_group():
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
@@ -822,18 +710,10 @@ class NPUModelRunner(GPUModelRunner):
         if runtime is not None and not dummy_run and not is_profile:
             runtime.begin(scheduler_output)
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
-        # Eager PrecisionDebugger is started only for real scheduler steps.
-        # Graph dumping is already active from load_model(), so dummy forwards
-        # only need to flush the graph dumper below without writing a step.
         if dump_forward and not dummy_run:
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
-        # Reduced LMHead padding needs synchronized token buckets for V2,
-        # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
-        # DCP>1 retains full capacity and the original coordination policy.
-        # TODO: Merge the requires_lmhead_dp_sync interface into
-        # should_skip_allreduce_across_dp_group in a future refactor.
         skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(self.vllm_config) and not requires_lmhead_dp_sync(
             self.vllm_config
         )
@@ -864,7 +744,6 @@ class NPUModelRunner(GPUModelRunner):
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
         if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:
-            # Idle ranks join the same LMHead collective size as active ranks.
             if self.execute_model_state is None:
                 raise RuntimeError(
                     "lmhead TP dummy join expects execute_model_state published by the upstream dummy execute_model."
@@ -881,8 +760,6 @@ class NPUModelRunner(GPUModelRunner):
             if dummy_run:
                 self._finalize_dump_data(dump=False)
             elif isinstance(output, IntermediateTensors) and self.is_pooling_model:
-                # Non-last pooling ranks do not reach pool(). Decoding ranks
-                # finalize after sample_tokens(), including non-last PP ranks.
                 self._finalize_dump_data()
 
         return output
@@ -936,7 +813,6 @@ class NPUModelRunner(GPUModelRunner):
                 and select_moe_comm_method(mc2_tokens_capacity, self.vllm_config)
                 in {MoECommType.MC2, MoECommType.FUSED_MC2}
             ):
-                # Use a call-scoped bypass because skip_compiled would require runner-specific ForwardContext plumbing.
                 with disable_compilation(self.get_model()):
                     self._dummy_run(
                         mc2_tokens_capacity,
@@ -965,7 +841,6 @@ class NPUModelRunner(GPUModelRunner):
                     batch_state.decode_graph_eligible,
                 )
         if self._target_uses_flashmla and batch_state is not None:
-            # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
@@ -975,7 +850,6 @@ class NPUModelRunner(GPUModelRunner):
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
-        # Eager dispatch keeps per-rank token counts; the cross-DP o_proj/MLP exchanges would desync.
         if self._finegrained_tp_requires_graph and cg_mode == CUDAGraphMode.NONE:
             raise RuntimeError(
                 "Fine-grained projection / MLP TP require every step on a captured graph: this step dispatched "
@@ -985,7 +859,6 @@ class NPUModelRunner(GPUModelRunner):
             )
 
     def prepare_padding_mask(self, num_tokens: int, num_tokens_after_padding: int) -> torch.Tensor:
-        # EPLB and decoder replay also consume validity when MoE padding skipping is off.
         mask = self.input_buffers.is_padding[:num_tokens_after_padding]
         mask[:num_tokens].fill_(False)
         mask[num_tokens:].fill_(True)
@@ -1048,11 +921,9 @@ class NPUModelRunner(GPUModelRunner):
         ):
             attn_state = AscendAttentionState.ChunkedPrefill
 
-        # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         num_draft_tokens_per_req = None
         if not draft_tokens:
-            # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
@@ -1084,20 +955,13 @@ class NPUModelRunner(GPUModelRunner):
             num_scheduled_tokens_np, cu_num_logits_np = adaptive_verification_manager.compact_batch(
                 num_draft_tokens_per_req, num_scheduled_tokens_np, cu_num_logits_np
             )
-        # Get query_start_loc.
-        # NOTE: For FULL mode we change +1 to +2 to reserve extra space for padding.
-        # See _pad_query_start_loc_for_fia.
-        # Inputs are still global here; eager PCP descriptors carry local counts.
         num_reqs_padded = max(num_reqs, graph_num_reqs or 0)
         query_start_loc_np = np.empty(self.max_num_reqs + 2, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
-        # Pad for full CUDA graph mode.
-        # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
 
         if batch_desc.cg_mode == CUDAGraphMode.FULL and not adaptive_verification_manager:
-            # This is only required for vllm-ascend.
             query_start_loc_np, num_reqs_padded = self._pad_query_start_loc_for_fia(
                 num_tokens_after_padding,
                 num_reqs_padded,
@@ -1131,7 +995,6 @@ class NPUModelRunner(GPUModelRunner):
                 batch_desc.cg_mode,
             )
 
-            # Non-fia backends skip padding query boundary when using adaptive verification
             if self.use_fia:
                 self._sync_adaptive_fia_query_start_loc(
                     query_start_loc_np,
@@ -1162,10 +1025,6 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
 
-        # Graph dispatch may classify a PD prompt-tail step as decode, but
-        # its input still comes from all_token_ids rather than sampled tokens.
-        # Keep input preparation tied to the actual prefill progress so the
-        # prompt tail and MTP lookahead are populated even on a decode graph.
         if np.any(batch_req_state.num_computed_prefill_tokens_np < batch_req_state.prefill_len_np):
             prepare_prefill_inputs(
                 self.input_buffers.input_ids,
@@ -1177,7 +1036,6 @@ class NPUModelRunner(GPUModelRunner):
                 self.req_states.num_computed_tokens.gpu,
             )
 
-        # Prepare positions and seq_lens.
         prepare_pos_seq_lens(
             idx_mapping,
             query_start_loc,
@@ -1189,15 +1047,10 @@ class NPUModelRunner(GPUModelRunner):
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
 
-        # Pad for full CUDA graph mode.
         self.input_buffers.seq_lens_np[num_reqs:] = 0
 
         dcp_local_seq_lens = None
-        # Main computes DCP lengths in the inherited execute_model after PCP
-        # partitioning (vLLM #55212).
 
-        # Some input token ids are directly read from the last sampled tokens
-        # and draft tokens. Also, get the logits indices to sample tokens from.
         logits_indices = combine_sampled_and_draft_tokens(
             self.input_buffers.input_ids,
             idx_mapping,
@@ -1211,8 +1064,6 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state.num_new_sampled_tokens_per_step,
         )
 
-        # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
-        # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
         np.add(
@@ -1224,7 +1075,6 @@ class NPUModelRunner(GPUModelRunner):
 
         prompt_lens = None
         if self.model_config.rswa_window is not None:
-            # prompt_lens is only used in R-SWA case.
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
         if num_tokens_after_padding > num_tokens:
@@ -1264,18 +1114,13 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
-            # TODO: only populated for R-SWA (not supported yet).
             prompt_lens=prompt_lens,
-            # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
         )
-        # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
-        # helper; PCPManager.partition_batch now takes the batch descriptor.
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
-        # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
 
         return input_batch
@@ -1287,10 +1132,7 @@ class NPUModelRunner(GPUModelRunner):
         batch_desc: BatchExecutionDescriptor,
         num_active_loras: int,
     ) -> AscendInputBatch | InputBatch:
-        # vLLM #56456 added num_active_loras to prepare_inputs on main; it
-        # only feeds FastPrefillHelper, which this Ascend path does not use.
         if self._is_diffusion_gemma:
-            # Preserve upstream canvas allocation and its zero bonus tokens.
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
@@ -1307,7 +1149,6 @@ class NPUModelRunner(GPUModelRunner):
 
     def _maybe_extend_slot_mappings(self, input_batch: AscendInputBatch, slot_mappings: torch.Tensor) -> torch.Tensor:
         if input_batch.num_tokens_after_padding > input_batch.num_tokens:
-            # The parent already filled the entire persistent slot buffer.
             slot_mappings = self.block_tables.slot_mappings[:, : input_batch.num_tokens_after_padding]
         return slot_mappings
 
@@ -1333,9 +1174,6 @@ class NPUModelRunner(GPUModelRunner):
 
         num_logits = input_batch.logits_indices.shape[0]
         capacity = getattr(self, "_lmhead_pad_size", None) or self._lmhead_tp_max_num_logits()
-        # V1-style index pad: pad a private copy of the indices (input_batch keeps
-        # the real ones; the V2 sampler gathers penalties by them) so one gather
-        # feeds compute_logits the capacity rows; zero entries gather row 0.
         sample_indices = lmhead_tp_pad_rows(
             input_batch.logits_indices,
             capacity,
@@ -1344,9 +1182,7 @@ class NPUModelRunner(GPUModelRunner):
         logits = self.model.compute_logits(hidden_states[sample_indices])
         logits = logits[:num_logits]
 
-        # A diffusion prefill has no logit rows even when a bitmask row arrived.
         if grammar_output is not None and logits.shape[0] > 0:
-            # Apply grammar bitmask to the logits in-place.
             assert self.structured_outputs_worker is not None
             self.structured_outputs_worker.apply_grammar_bitmask(
                 logits,
@@ -1359,13 +1195,11 @@ class NPUModelRunner(GPUModelRunner):
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)
         else:
-            # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
             sampler_output = self.rejection_sampler(
                 logits,
                 input_batch,
-                # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
             )
 
@@ -1373,16 +1207,8 @@ class NPUModelRunner(GPUModelRunner):
 
     @contextmanager
     def _preserve_dummy_query_tokens(self, num_tokens: int, uniform_decode: bool):
-        # TODO: Remove this workaround once upstream dummy-batch preparation
-        # preserves logical query lengths separately from graph padding.
         dummy_query_tokens: int | None = None
-        if (
-            # FULL modes can also pad requests; only change token-only PIECEWISE padding.
-            self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
-            # PCP prepares and partitions its own dummy input layout.
-            and self.pcp_manager is None
-        ):
-            # Match the logical token count in the upstream dummy scheduler.
+        if self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE and self.pcp_manager is None:
             dummy_query_tokens = max(num_tokens, self.decode_query_len) if uniform_decode else num_tokens
 
         previous_dummy_tokens = self.input_buffers.dummy_num_tokens
@@ -1408,9 +1234,6 @@ class NPUModelRunner(GPUModelRunner):
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
         skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
-        # Adaptive verification profiles eager tail sizes after graph capture.
-        # Use balanced dummy routing, as the initial memory profile does, so a
-        # synthetic router hotspot cannot exhaust one EP rank during startup.
         profile_adaptive_tail = self.adaptive_verification is not None and context_len > 0
         if profile_adaptive_tail and self.ascend_config.xlite_graph_config.enabled:
             logger.warning_once(
@@ -1420,7 +1243,6 @@ class NPUModelRunner(GPUModelRunner):
             )
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
         with (
-            # Preserve scheduled query tokens before PIECEWISE graph padding.
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
             skip_ring_state_update(skip_ring),
             load_balance_ctx,
@@ -1435,10 +1257,6 @@ class NPUModelRunner(GPUModelRunner):
                 is_profile=is_profile,
                 **kwargs,
             )
-        # Flush the dump window opened across dummy forwards without writing
-        # data, so capture/profiling forwards do not leak into the first real
-        # step (v1 parity: v1 finalizes with dump=False at the end of
-        # _dummy_run).
         self._finalize_dump_data(dump=False)
         return output
 
@@ -1449,8 +1267,6 @@ class NPUModelRunner(GPUModelRunner):
             initialize_cpu_lengths(self)
 
         draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
-        # FA3 consumes corrected device lengths. The full class name distinguishes
-        # it from fa_v1 without importing the optional FA3 package.
         self._skip_fa3_cpu_length_sync = bool(draft_backends) and all(
             backend.full_cls_name() == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
             for backend in draft_backends
@@ -1469,7 +1285,7 @@ class NPUModelRunner(GPUModelRunner):
             return True
 
         spec = self.speculative_config
-        if (  # noqa: SIM103
+        if (
             spec is not None
             and self.speculator is not None
             and spec.method == "dflash"
@@ -1489,8 +1305,6 @@ class NPUModelRunner(GPUModelRunner):
             )
             and self.model_config.hf_text_config.model_type == "minimax_m3_text"
         ):
-            # Flash's sparse target uses device lengths, but a mixed target
-            # GQA backend still consumes the shared CPU length mirror.
             backends = [group.backend for groups in self.attn_groups for group in groups]
             return AscendFlashAttentionBackend in backends and all(
                 backend is AscendFlashAttentionBackend
@@ -1501,7 +1315,6 @@ class NPUModelRunner(GPUModelRunner):
         if getattr(self, "_skip_fa3_cpu_length_sync", False):
             architecture = getattr(self.model_config, "architecture", None)
             if architecture in QWEN_FA3_TARGETS:
-                # Only this Qwen hybrid has been validated without the runner's CPU length snapshot.
                 return (
                     architecture == "Qwen3_5ForConditionalGeneration"
                     and spec is not None
@@ -1518,8 +1331,6 @@ class NPUModelRunner(GPUModelRunner):
 
         draft_architectures = spec.draft_model_config.architectures or ()
         use_flashmla = getattr(self.speculator, "use_flashmla", False)
-        # Sharded SFA needs its device metadata producer. Unsharded FP8 SFA/LI
-        # and KDA in local-TP decode read corrected lengths directly on device.
         kimi_k31_device_lengths = (
             self.model_config.architecture == "KimiK31ForConditionalGeneration"
             and "K3DSparkModel" in draft_architectures
@@ -1550,11 +1361,8 @@ class NPUModelRunner(GPUModelRunner):
         ):
             return False
 
-        # Inspect the initialized draft backends instead of repeating selection
-        # rules for hardware, Q dtype and KV dtype. Before set_attn, keep syncing.
         draft_backends = getattr(self.speculator, "attn_backends", {})
         parallel_config = self.parallel_config
-        # Keep unverified parallel, offload and adaptive paths on host counts.
         return (
             bool(draft_backends)
             and (
@@ -1584,9 +1392,6 @@ class NPUModelRunner(GPUModelRunner):
             and isinstance(self.model_state, MambaHybridModelState)
             and self.cache_config.mamba_cache_mode == "align"
         ):
-            # Deferred PP results belong to an older batch than input_block_tables.
-            # Restore its rows before Mamba aligns the accepted recurrent state.
-            # Postprocess skips -1 (freed/unsampled) rows; gather needs valid indices.
             self.block_tables.gather_block_tables(idx_mapping.clamp_min(0), idx_mapping.shape[0])
         with early_num_computed_tokens_copy(self):
             super().postprocess_sampled(
@@ -1595,12 +1400,11 @@ class NPUModelRunner(GPUModelRunner):
                 num_sampled,
                 num_rejected,
                 query_start_loc,
-                draft_tokens,  # type: ignore[call-arg]
+                draft_tokens,
             )
 
     def postprocess_num_computed_tokens(self, input_batch: AscendInputBatch) -> None:
         super().postprocess_num_computed_tokens(input_batch)
-        # Unsampled prefill chunks must also refresh the next step's snapshot.
         if self.sync_spec_pp_cpu_counts:
             self._copy_num_computed_tokens_to_cpu()
 
@@ -1608,7 +1412,6 @@ class NPUModelRunner(GPUModelRunner):
         if self._can_skip_spec_cpu_length_sync():
             return
 
-        # Match this D2H and event with the consumer in _update_seq_lens_cpu.
         default_stream = torch.cuda.current_stream()
         assert self.num_computed_tokens_stream is not None
         assert self.num_computed_tokens_cpu is not None
@@ -1627,18 +1430,13 @@ class NPUModelRunner(GPUModelRunner):
     ):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
 
-        # Wait for and consume the snapshot only when its producer runs.
-        # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
-            # Blocks CPU submission until D2H completes; may stall the async pipeline.
             self.num_computed_tokens_event.synchronize()
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
 
-        # Without a CPU consumer, retain the upstream optimistic upper bound.
-        # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
-        for i, req_id in enumerate(req_ids):  # type: ignore
+        for i, req_id in enumerate(req_ids):
             req_index = self.req_states.req_id_to_index[req_id]
             num_computed_tokens = self.req_states.num_computed_tokens_cpu[req_index]
             self.input_buffers.seq_lens_cpu[i] = num_computed_tokens + num_scheduled_tokens[req_id]
@@ -1657,12 +1455,8 @@ class NPUModelRunner(GPUModelRunner):
         This function is only designed to satisfied the constraint that when the layout is TND,
         the first dimension of `hidden_states` must equal the last element of `actual_seq_lengths_q`.
         """
-        # TODO: need refactor later, related to vllm PR #34043 this pr delete func
-        # relax_for_mixed_batch_cudagraphs, num_reqs no longer equals the actual number of requests.
         descriptor_num_reqs = batch_desc_num_reqs if batch_desc_num_reqs is not None else num_reqs_padded
         query_len = uniform_query_len or self.decode_query_len
-        # This checks query lengths, not request phase: short prefills can also
-        # match. Graph dispatch is responsible for excluding incompatible prefills.
         has_uniform_decode_query_lens = np.all(np.diff(query_start_loc_np[: num_reqs + 1]) == query_len)
         matches_uniform_decode_graph_shape = (
             has_uniform_decode_query_lens and num_tokens_padded == descriptor_num_reqs * query_len
@@ -1674,14 +1468,9 @@ class NPUModelRunner(GPUModelRunner):
         ):
             num_reqs_padded = num_reqs
         else:
-            # Preserve the captured request shape for uniform decode graphs.
-            # GDN full graphs capture metadata at request granularity, so
-            # collapsing all padded tokens into one request changes the graph
-            # topology between capture and replay.
             num_reqs_padded = descriptor_num_reqs
 
         if has_uniform_decode_query_lens and num_tokens_padded == num_reqs_padded * query_len:
-            # Uniform-batch case: num_reqs must be no greater than num_reqs_padded
             assert num_reqs <= num_reqs_padded
 
             last_loc = query_start_loc_np[num_reqs]
@@ -1689,10 +1478,8 @@ class NPUModelRunner(GPUModelRunner):
                 np.arange(1, num_reqs_padded + 1 - num_reqs) * query_len + last_loc
             )
         else:
-            # Mixed-batch case: num_reqs must equal num_reqs_padded
             assert num_reqs == num_reqs_padded
 
-            # Insert a dummy request instead of setting query_start_loc[num_reqs] = num_tokens_padded directly
             query_start_loc_np[num_reqs_padded + 1] = num_tokens_padded
             num_reqs_padded = num_reqs_padded + 1
 
@@ -1752,8 +1539,6 @@ class NPUModelRunner(GPUModelRunner):
         num_scheduled_draft_tokens: int,
         num_admitted_draft_tokens: int,
     ) -> None:
-        # compact_batch already gives exact host boundaries for full and zero
-        # budgets. Partial budgets may redistribute them on device.
         if 0 < num_admitted_draft_tokens < num_scheduled_draft_tokens:
             query_start_loc_np[: num_reqs + 1] = query_start_loc[: num_reqs + 1].cpu().numpy()
         query_start_loc_np[num_reqs + 1 :] = int(query_start_loc_np[num_reqs])
@@ -1787,7 +1572,7 @@ def graph_manager_wrapper(model_runner):
     """Context manager to override graph manager."""
     original_graph_manager = vllm_model_runner.ModelCudaGraphManager
 
-    def factory(  # type: ignore[misc]
+    def factory(
         vllm_config: VllmConfig,
         device: torch.device,
         cudagraph_mode: CUDAGraphMode,
@@ -1818,9 +1603,6 @@ def graph_manager_wrapper(model_runner):
 
 @contextmanager
 def early_num_computed_tokens_copy(model_runner):
-    # TODO: delete this context manager and its call site once device-side
-    # tiling is integrated and all affected target/draft consumers can use
-    # device-resident sequence lengths; the CPU snapshot is then unneeded.
     issue_copy = model_runner.speculator is not None or model_runner.sync_spec_pp_cpu_counts
     model_state = model_runner.model_state
     orig_postprocess_state = model_state.postprocess_state
@@ -1838,6 +1620,5 @@ def early_num_computed_tokens_copy(model_runner):
     finally:
         model_state.postprocess_state = orig_postprocess_state
 
-    # Non-last PP stages receive rejections without owning a speculator.
     if issue_copy:
         model_runner._copy_num_computed_tokens_to_cpu()

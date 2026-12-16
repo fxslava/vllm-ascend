@@ -1,17 +1,14 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import TurboQuantValueLayout, turboquant_decode_plan
-from vllm_ascend.attention.turboquant_layout import turboquant_scale_block_views
 from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
 from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend, AscendTurboQuantBackendImpl
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TurboQuantValueLayout, turboquant_decode_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import turboquant_scale_block_views
 
 NUM_BLOCKS = 4
 BLOCK_SIZE = 128
@@ -23,8 +20,6 @@ def _cache():
     packed_shape = (NUM_BLOCKS, BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE // 2)
     key = torch.arange(NUM_BLOCKS, dtype=torch.int8).view(-1, 1, 1, 1).expand(packed_shape).clone()
     value = key + 17
-    # Distinct scales in every lane expose both incomplete copies and writes
-    # to unrelated pages. The shape alone does not describe their byte layout.
     scales = torch.arange(2 * NUM_BLOCKS * NUM_KV_HEADS * BLOCK_SIZE, dtype=torch.float32)
     return key, value, scales.view(2, NUM_BLOCKS, NUM_KV_HEADS, BLOCK_SIZE)
 
@@ -91,7 +86,6 @@ def _slot_validation_inputs():
         num_actual_tokens=5,
         slot_mapping=torch.tensor([383, 1152, 641, 642, 643, -1], dtype=torch.int32),
     )
-    # Unused table columns and the padded slot are deliberately dirty.
     table = torch.tensor([[2, 9, -1], [5, -1, -1]], dtype=torch.int32)
     queries = torch.tensor([2, 3, 7], dtype=torch.int32)
     contexts = torch.tensor([129, 4, 1], dtype=torch.int32)
@@ -152,7 +146,7 @@ def test_slot_validation_ignores_a_trailing_fia_padding_request():
 def test_slot_validation_refreshes_when_the_same_buffer_is_reused():
     builder, metadata, table, queries, contexts = _slot_validation_inputs()
     builder._validate_slot_mapping(metadata, table, queries, contexts)
-    metadata.slot_mapping[2] = 769  # A valid slot, but in another physical page.
+    metadata.slot_mapping[2] = 769
     with pytest.raises(ValueError, match=r"request=1, token_row=2, position=1, actual_slot=769, expected_slot=641"):
         builder._validate_slot_mapping(metadata, table, queries, contexts)
 

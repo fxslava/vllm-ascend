@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PyTorch reference writes, gathers and indexing for TurboQuant cache layouts."""
 
 from __future__ import annotations
@@ -9,15 +7,20 @@ from collections.abc import Callable
 import numpy as np
 import torch
 
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_prefill_workspace import (
+    E8_CODEBOOK_SIZE,
+    E8_SCORE_ROWS,
+    TurboQuantPrefillWorkspace,
+)
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_NZ_FP32_PER_BLOCK,
     TURBOQUANT_NZ_OPERAND_C0,
     TURBOQUANT_NZ_TILE_ROWS,
     TURBOQUANT_STRIP_TOKENS,
     TurboQuantValueLayout,
 )
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_HEAD_SIZE,
     E8_LABEL_ROW_BYTES,
     E8_LABELS_PER_ROW,
@@ -28,11 +31,6 @@ from vllm_ascend.attention.turboquant_layout import (
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_SCALE_DTYPE_SIZE,
     TURBOQUANT_VALUE_PLANE,
-)
-from vllm_ascend.attention.turboquant_prefill_workspace import (
-    E8_CODEBOOK_SIZE,
-    E8_SCORE_ROWS,
-    TurboQuantPrefillWorkspace,
 )
 
 E8_LATTICE_DIMENSIONS = 8
@@ -66,7 +64,6 @@ def e8_label_coordinates(labels: torch.Tensor) -> torch.Tensor:
 
     def repair(candidate: torch.Tensor, parity: torch.Tensor) -> torch.Tensor:
         positive = candidate >= 0
-        # The last negative tie or first nonnegative tie wins, with nonnegative preferred.
         priority = (candidate.abs() << 8) | torch.where(positive, 128 + (7 - coords), coords)
         winner = priority.argmax(dim=-1, keepdim=True)
         return candidate + (coords == winner) * parity * torch.where(positive, -8, 8)
@@ -116,7 +113,6 @@ def encode_e8_rotated(rotated: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     for begin in range(0, len(queries), _E8_GOLDEN_QUERY_CHUNK):
         end = begin + _E8_GOLDEN_QUERY_CHUNK
         distance = np.square(queries[begin:end, None, :] - points[None, :, :])
-        # Adjacent-pair FP64 summation and the smallest label on ties are part of the golden.
         while distance.shape[-1] > 1:
             distance = distance[..., 0::2] + distance[..., 1::2]
         labels[begin:end] = distance[..., 0].argmin(axis=1)
@@ -140,8 +136,6 @@ def encode_e8_rotated_device(
     workspace: TurboQuantPrefillWorkspace | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Search the packet codebook on the activation device, with bounded scratch space."""
-    # In D256 the unnormalized rotation has norm gain 16. Match the
-    # encoder's FP32 row scale reduction before the nearest-label search.
     inv_sqrt_head_size = E8_HEAD_SIZE**-0.5
     values = rotated.float().reshape(-1, E8_HEAD_SIZE) * inv_sqrt_head_size
     groups = values.square().view(values.shape[0], 2, -1, E8_LATTICE_DIMENSIONS).unbind(2)
@@ -158,8 +152,6 @@ def encode_e8_rotated_device(
     labels = torch.empty(normalized.shape[0], dtype=torch.int16, device=rotated.device)
     for start in range(0, normalized.shape[0], E8_SCORE_ROWS):
         queries = normalized[start : start + E8_SCORE_ROWS].to(points.dtype)
-        # Elide the query norm, which is constant across every candidate.
-        # argmax resolves ties in ascending UINT16 label order.
         if workspace is not None and workspace.scores.dtype == points.dtype:
             rows = queries.shape[0]
             scores = workspace.scores[:rows]
@@ -539,8 +531,6 @@ def reconstruct_live_nz(
     dense = workspace.dense[:, :context]
     for plane, cache in enumerate((key_cache, value_cache)):
         torch.index_select(cache.view(blocks, -1), 0, pages, out=packed)
-        # NZ pairs channels c and c+D/2. Unpack those halves directly
-        # instead of converting to adjacent pairing and unpacking again.
         rows = packed.view(-1, heads, packed_bytes // c0, tile, c0).permute(0, 3, 1, 2, 4)
         rows = rows.reshape(-1, heads, packed_bytes)[:context]
         codes = torch.cat(((rows << 4) >> 4, rows >> 4), dim=-1)

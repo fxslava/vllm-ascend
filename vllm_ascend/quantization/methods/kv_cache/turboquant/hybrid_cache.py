@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 """Storage and ownership for TurboQuant's exact BF16 sink and tail."""
 
 from collections.abc import Iterable

@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 import dataclasses
 import weakref
 from collections.abc import Callable
@@ -59,8 +56,6 @@ class ACLGraphEntry:
     aclgraph: torch.npu.NPUGraph | None = None
     output: Any | None = None
 
-    # for aclgraph debugging, track the input addresses
-    # during capture, and check if they are the same during replay
     input_addresses: list[int] | None = None
 
 
@@ -108,8 +103,6 @@ class ACLGraphWrapper:
         self.vllm_config = vllm_config
         self.runtime_mode = runtime_mode
 
-        # A NONE runtime mode does not use ACL Graph, so avoid initializing
-        # graph-specific state (including the Ascend config lookup).
         assert self.runtime_mode != CUDAGraphMode.NONE
 
         self.compilation_config = vllm_config.compilation_config
@@ -124,8 +117,6 @@ class ACLGraphWrapper:
         if cudagraph_options is None:
             cudagraph_options = CUDAGraphOptions()
         self.aclgraph_options = cudagraph_options
-        # the entries for different batch descriptors that we need to capture
-        # aclgraphs for.
         self.concrete_aclgraph_entries: dict[BatchDescriptor, ACLGraphEntry] = {}
         self.enable_enpu = enable_enpu
         self.use_eagle = use_eagle
@@ -141,11 +132,9 @@ class ACLGraphWrapper:
         self.attn_backend = attn_backend
 
     def update_draft_model_metadata(self, draft_model_metadata: list[dict[str, Any]]):
-        # This has been prepared for the update full graph of MRV1.
         self.draft_model_metadata = draft_model_metadata
 
     def __getattr__(self, key: str):
-        # allow accessing the attributes of the runnable.
         if hasattr(self.runnable, key):
             return getattr(self.runnable, key)
         if self.is_debugging_mode:
@@ -155,12 +144,10 @@ class ACLGraphWrapper:
         raise AttributeError(f"Attribute {key} not found. Set VLLM_LOGGING_LEVEL=DEBUG for more details.")
 
     def unwrap(self) -> Callable:
-        # in case we need to access the original runnable.
         return self.runnable
 
     def __call__(self, *args, **kwargs):
         if not is_forward_context_available():
-            # Standalone modules can run outside the model's forward context.
             return self.runnable(*args, **kwargs)
 
         forward_context = get_forward_context()
@@ -168,26 +155,15 @@ class ACLGraphWrapper:
         aclgraph_runtime_mode = forward_context.cudagraph_runtime_mode
 
         if aclgraph_runtime_mode == CUDAGraphMode.NONE or aclgraph_runtime_mode != self.runtime_mode:
-            # CUDAGraphMode.NONE could mean the profile run, a warmup run, or
-            # running without aclgraphs.
-            # We do not trigger capture/replay if the runtime mode is not
-            # matches. This enables properly dispatching to the correct
-            # CUDAGraphWrapper when nesting multiple instances with different
-            # runtime modes.
             return self.runnable(*args, **kwargs)
 
         if batch_descriptor not in self.concrete_aclgraph_entries:
-            # create a new entry for this batch descriptor
             self.concrete_aclgraph_entries[batch_descriptor] = ACLGraphEntry(batch_descriptor=batch_descriptor)
 
         entry = self.concrete_aclgraph_entries[batch_descriptor]
 
         if entry.aclgraph is None:
             if self.aclgraph_options.debug_log_enable:
-                # Since we capture aclgraph for many different shapes and
-                # capturing is fast, we don't need to log it for every
-                # shape. E.g. we only log it for the first subgraph in
-                # piecewise mode.
                 logger.debug("Capturing ACL graph (%s, %s)", self.runtime_mode.name, entry.batch_descriptor)
             input_addresses = [x.data_ptr() for x in args if isinstance(x, torch.Tensor)]
             entry.input_addresses = input_addresses
@@ -195,19 +171,9 @@ class ACLGraphWrapper:
 
             with ExitStack() as stack:
                 if self.aclgraph_options.gc_disable:
-                    # during every model forward for piecewise aclgraph
-                    # mode, we will capture many pieces of aclgraphs
-                    # (roughly one per layer). running gc again and again
-                    # across layers will make the aclgraph capture very slow.
-                    # therefore, we only run gc for the first graph,
-                    # and disable gc for the rest of the graphs.
                     stack.enter_context(patch("gc.collect", lambda: None))
                     stack.enter_context(patch("torch.npu.empty_cache", lambda: None))
 
-                # mind-exploding: carefully manage the reference and memory.
-
-                # Sync offloader's copy stream before capture.
-                # Ensure any pre-capture prefetches from offloader are complete.
                 from vllm.model_executor.offloader.base import get_offloader
 
                 get_offloader().sync_prev_onload()
@@ -215,21 +181,10 @@ class ACLGraphWrapper:
                 forward_context.capturing = True
                 try:
                     with torch.npu.graph(aclgraph, pool=self.graph_pool):
-                        # `output` is managed by pytorch's aclgraph pool
                         with super_kernel_scope("full_model", self.enable_super_kernel):
                             output = self.runnable(*args, **kwargs)
-                        # Join offloader's copy stream after forward to avoid
-                        # unjoined stream error. The last layer's start_prefetch
-                        # forks copy_stream, but wait_prefetch only happens in
-                        # the next forward pass.
                         get_offloader().join_after_forward()
                         if self.aclgraph_options.weak_ref_output:
-                            # by converting it to weak ref,
-                            # the original `output` will immediately be released
-                            # to save memory. It is only safe to do this for
-                            # the last graph in piecewise aclgraph mode, because
-                            # the output of the last graph will not be used by
-                            # any other acl graph.
                             output = weak_ref_tensors(output)
                 except RuntimeError as exc:
                     if _is_old_hdk_capture_error(exc):
@@ -250,9 +205,6 @@ class ACLGraphWrapper:
                         ) from exc
                     raise
                 finally:
-                    # The next FX partition can be an eager attention op.
-                    # FULL retains the flag until the runner has skipped
-                    # post-forward updates for its initial capture.
                     if self.runtime_mode == CUDAGraphMode.PIECEWISE:
                         forward_context.capturing = was_capturing
 
@@ -264,8 +216,6 @@ class ACLGraphWrapper:
                 )
                 logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
 
-            # here we always use weak ref for the workspaces
-            # to save memory
             global _graph_params
             global _draft_graph_params
             global _draft_graph_prefill_params
@@ -273,20 +223,14 @@ class ACLGraphWrapper:
             weak_ref_workspaces(_draft_graph_params)
             weak_ref_workspaces(_draft_graph_prefill_params)
 
-            # here we always use weak ref for the output
-            # to save memory
             entry.output = weak_ref_tensors(output)
             entry.aclgraph = aclgraph
 
             compilation_counter.num_cudagraph_captured += 1
 
-            # important: we need to return the output, rather than
-            # the weak ref of the output, so that pytorch can correctly
-            # manage the memory during acl graph capture
             return output
 
         if self.is_debugging_mode:
-            # check if the input addresses are the same
             new_input_addresses = [x.data_ptr() for x in args if isinstance(x, torch.Tensor)]
             assert new_input_addresses == entry.input_addresses, (
                 f"Input addresses for aclgraphs are different "
@@ -294,15 +238,6 @@ class ACLGraphWrapper:
                 f"got {new_input_addresses}"
             )
 
-        # In async scheduling or multi-threaded (MT) scenarios, it is possible that
-        # the CPU's record event (from update_attn_params) for the iteration i completes
-        # before the grph replay of iteration i-1.
-        # To ensure proper ordering, we must call synchronize here before replaying,
-        # so that update_attn_params only executes after the previous graph replay has fully completed.
-        # If we do not in main model and in full-graph mode when using merge-eagle-graph,
-        # we do not need to synchronize.
-        # When enable_enpu is on, model_runner orders update vs replay; skip here.
-        # When FULL + EAGLE draft (merge path), replay does not need this barrier.
         is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
         need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
         if not self.enable_enpu and need_sync:
@@ -353,9 +288,6 @@ def update_full_graph_params(
     if use_updatable_graph(attn_backend):
         return
 
-    # vLLM >= 0.27.1 (main) makes get_current_vllm_config() raise
-    # AssertionError outside set_current_vllm_config(); the SFA backend
-    # resolution in get_impl_cls() needs the config.
     from vllm.config import set_current_vllm_config
 
     with set_current_vllm_config(vllm_config):

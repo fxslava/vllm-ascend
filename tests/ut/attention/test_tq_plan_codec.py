@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -8,8 +5,8 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
-from vllm_ascend.turboquant.plan import GQACodec, bind_plan, resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, bind_plan, resolve_plan
 
 
 @pytest.mark.parametrize("mode", ["UNIFORM", "LM4"])

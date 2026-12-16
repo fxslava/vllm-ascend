@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Device-free contracts for profiler selection and inference isolation."""
 
 from __future__ import annotations
@@ -242,7 +240,6 @@ def test_backend_configures_only_its_supported_activities(monkeypatch, device):
     profiler.ProfilerActivity = SimpleNamespace(CPU="cpu", NPU="npu")
     if device == "cpu":
         monkeypatch.setattr(torch, "profiler", profiler)
-        # CPU profiling must work even when torch_npu cannot be imported.
         monkeypatch.setitem(sys.modules, "torch_npu", None)
     else:
         monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(profiler=profiler))

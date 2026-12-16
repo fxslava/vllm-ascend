@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
 import inspect
 import struct
 from hashlib import sha256
@@ -13,16 +12,17 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tests.helpers.turboquant import make_metadata_builder
 from tests.ut.attention.test_turboquant_op_schemas import _schema_strings, _schemas, _source
-from vllm_ascend.attention import turboquant_e8 as e8
-from vllm_ascend.attention import turboquant_metadata, turboquant_reference_cache, turboquant_v1
-from vllm_ascend.attention.turboquant_config import TurboQuantOpsConfig
-from vllm_ascend.attention.turboquant_layout import (
+from vllm_ascend.attention import turboquant_metadata, turboquant_v1
+from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as e8
+from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TurboQuantOpsConfig
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     e8_cache_shape,
     e8_packed_plane_bytes,
     turboquant_carve_planes,
     turboquant_plane_views,
 )
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
 
 
 def test_e8_packet_bytes_and_strided_views():
@@ -36,7 +36,6 @@ def test_e8_packet_bytes_and_strided_views():
     assert got_scales.stride() == (1088, 1)
     torch.testing.assert_close(got_labels, labels)
     torch.testing.assert_close(got_scales, scales)
-    # Byte checks independently pin the UINT16 little-endian alphabet and scale offset.
     assert packed[0, :4].tolist() == [0, 0, 1, 0]
     assert packed[1, 4096:4100].tolist() == list(struct.pack("<f", 8.0))
     assert got_labels.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()

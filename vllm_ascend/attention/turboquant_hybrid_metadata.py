@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Partition the scheduler's live TurboQuant requests for sink/tail attention."""
 
 from __future__ import annotations
@@ -11,9 +9,9 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm_ascend.attention.turboquant_config import TURBOQUANT_STAGING_SLOTS
-from vllm_ascend.attention.turboquant_e8 import E8ReaderBuffers, E8RequestPlan, prepare_batch
-from vllm_ascend.attention.turboquant_hybrid_cache import (
+from vllm_ascend.quantization.methods.kv_cache.turboquant.e8 import E8ReaderBuffers, E8RequestPlan, prepare_batch
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_STAGING_SLOTS
+from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import (
     SWA_SINK_BF16_BLOCKS,
     SWA_SINK_BLOCK_SIZE,
     SWA_SINK_TAIL_BLOCKS,
@@ -22,7 +20,7 @@ from vllm_ascend.attention.turboquant_hybrid_cache import (
 
 _BLOCK_SIZE = SWA_SINK_BLOCK_SIZE
 _WINDOW_PAGES = SWA_SINK_BF16_BLOCKS
-_DESCRIPTOR_WORDS = 8  # 32-byte alignment for every descriptor row.
+_DESCRIPTOR_WORDS = 8
 _REQUEST, _CONTEXT_LEN, _HISTORY_LEN, _WINDOW_LEN, _WRITE_SLOT = range(_WINDOW_PAGES, _DESCRIPTOR_WORDS)
 _INT32_MAX = torch.iinfo(torch.int32).max
 
@@ -119,11 +117,8 @@ class TurboQuantHybridMetadataBuffers:
         self._upload_events: list[Any | None] = [None] * TURBOQUANT_STAGING_SLOTS
         self._pending_uploads: deque[tuple[Any, _Buffers]] = deque()
 
-        # The history table excludes the sink and the two BF16 tail pages.
-        # Round up so each individual request table is launch-aligned.
         history_pages = swa_sink_history_blocks(max_model_len, _BLOCK_SIZE)
         history_width = max(_DESCRIPTOR_WORDS, -(-history_pages // _DESCRIPTOR_WORDS) * _DESCRIPTOR_WORDS)
-        # FIA may append one dummy request to satisfy its padded TND extent.
         num_rows = max_num_reqs + 1
         demotion_rows = max_num_reqs + max_num_tokens // _BLOCK_SIZE
         shapes = (
@@ -170,8 +165,6 @@ class TurboQuantHybridMetadataBuffers:
         if num_tokens:
             self._validate_scheduler_mirrors(block_table, request_slots, num_blocks)
 
-        # Each live request can demote on its first query, then once per
-        # full block. DMA the same padded shape for a given launch extent.
         num_demotions = min(num_reqs, self._max_num_reqs) + num_padded_tokens // _BLOCK_SIZE
         staging_slot = self._step % TURBOQUANT_STAGING_SLOTS
         self._step += 1
@@ -179,8 +172,6 @@ class TurboQuantHybridMetadataBuffers:
             self._pending_uploads.popleft()
         pending = self._upload_events[staging_slot]
         if pending is not None and not pending.query():
-            # Pinned staging can still be read by an earlier nonblocking copy.
-            # A fresh buffer keeps this step independent of its completion.
             self._host[staging_slot] = self._allocate_host()
         staging = self._host[staging_slot]
         host = staging.prefix(num_reqs, num_padded_tokens, num_demotions)
@@ -337,7 +328,6 @@ class TurboQuantHybridMetadataBuffers:
                 demote = chunk_history_count > 0 and offset == 0
                 destination_page = int(physical_history[chunk_history_count - 1]) if demote else -1
                 if demote:
-                    # This is the dense page the new chunk will recycle.
                     demotions[demotion_index, :3] = (query_start, write_page, destination_page)
                     demotion_slots[demotion_index] = destination_page * _BLOCK_SIZE + block_offsets
                 chunks.append(
@@ -375,8 +365,6 @@ class TurboQuantHybridMetadataBuffers:
             return {}, None
         request_rows = [chunks[index].request for index in indices]
         history_lens = torch.tensor([chunks[index].history_length for index in indices], dtype=torch.int32)
-        # Every query in a chunk attends to the same full compressed blocks.
-        # One virtual query per chunk shares its packet IDs and reader scratch.
         plan = prepare_batch(
             host_history_table[request_rows],
             history_lens,

@@ -1,5 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for the TurboQuant codec and its backend descriptor.
 
 Two properties are pinned here, both of which an innocent-looking edit can
@@ -21,14 +19,14 @@ import pytest
 import torch
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from vllm_ascend.attention import turboquant_codec
-from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator, _exp2_fp32
-from vllm_ascend.attention.turboquant_config import (
+from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend
+from vllm_ascend.quantization.methods.kv_cache.turboquant import codec as turboquant_codec
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator, _exp2_fp32
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_HEADROOM_BITS,
     TURBOQUANT_NIBBLE_MAX,
     TURBOQUANT_NIBBLE_MIN,
 )
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend
 
 HEAD_SIZE = 64
 CPU = torch.device("cpu")
@@ -204,8 +202,6 @@ def test_lloyd_max_batched_prefill_is_bit_identical_to_row_encoding(fold, head_s
     thresholds = torch.tensor(turboquant_codec.TURBOQUANT_LM_THRESHOLDS)
     expected_codes, expected_scales = [], []
     for row in panel.reshape(-1, head_size):
-        # The previous row-at-a-time encoder, using the scalar reduction
-        # separately checked against a Python FP32 oracle above.
         rms = torch.sqrt(emulator._lloyd_max_sumsq(row, fold) + turboquant_codec.TURBOQUANT_LM_EPS)
         rms = rms * emulator.inv_sqrt_len
         margins = thresholds.unsqueeze(0) + (row * (-1.0 / rms)).unsqueeze(-1)
@@ -277,9 +273,5 @@ def test_rotation_matches_its_matrix_and_is_independent_of_ingestion_batch(head_
 def test_backend_name_is_the_enum_member_it_registers_as():
     name = AscendTurboQuantBackend.get_name()
     assert name == "TURBOQUANT"
-    # vLLM indexes the enum with whatever get_name returns; a name that is not a
-    # member raises there, which is why this backend does not carry its own.
     assert AttentionBackendEnum[name] is AttentionBackendEnum.TURBOQUANT
-    # ... and the member resolves back to this class rather than to vLLM's own
-    # unrelated TurboQuant backend, because the module registered an override.
     assert AttentionBackendEnum.TURBOQUANT.get_class() is AscendTurboQuantBackend
