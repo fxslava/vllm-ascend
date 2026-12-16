@@ -13,6 +13,7 @@ from tests.cpu_tq.policy import (
     TurboQuantEmulator,
     bind_plan,
     resolve_plan,
+    runtime_plan,
 )
 from tests.cpu_tq.policy import (
     turboquant_config as config,
@@ -235,3 +236,26 @@ def test_visibility_defaults_and_runner_guards(launch):
     request.speculative_config = object()
     with pytest.raises(ValueError, match="speculative"):
         resolve_plan(request)
+
+
+def test_bound_precision_dispatch(launch):
+    launch.setenv("ENABLE_TURBOQUANT", "1")
+    request = engine(turboquant_hybrid=True)
+    plan = bind_plan(request)
+    request.additional_config.clear()
+    request.model_config.max_model_len = 8
+    launch.setenv("ENABLE_TURBOQUANT", "0")
+    assert runtime_plan(request) is plan
+    assert runtime_plan(request, plan) is plan
+    assert config.turboquant_hybrid_enabled(request)
+    assert config.turboquant_precision_window(request) == 96
+    plan.validate_dispatch(precision=True, sink_tail=False)
+    for precision, sink_tail in ((False, False), (False, True), (True, True)):
+        with pytest.raises(ValueError, match="retention policy"):
+            plan.validate_dispatch(precision=precision, sink_tail=sink_tail)
+    with pytest.raises(ValueError, match="bound engine"):
+        runtime_plan(request, resolve_plan(engine()))
+    with pytest.raises(ValueError, match="exact retention"):
+        plan.for_spec(SimpleNamespace(uses_swa_sink=False, precision_window=1))
+    with pytest.raises(ValueError, match="exact retention"):
+        plan.for_spec(SimpleNamespace(precision_window=-1))

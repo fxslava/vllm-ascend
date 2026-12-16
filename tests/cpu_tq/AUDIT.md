@@ -1,15 +1,15 @@
 # TurboQuant CPU coverage audit
 
-Compared release 5e7e865d9 with feature ae6b3bc30, shim a999ca057 and
-integration d3043d4d2. [Run the focused suite](README.md) with the isolated
-interpreter. The suite grew from 9 to 38 cases. It uses no checkpoint, engine,
+Compared release 5e7e865d9 with feature c7df0c12c, shim a999ca057 and
+integration d95c2a44a. [Run the focused suite](README.md) with the isolated
+interpreter. The suite grew from 9 to 41 cases, including two cases from the concurrent feature merge. It uses no checkpoint, engine,
 accelerator runtime or remote services. The tiny hybrid test uses randomly
 initialized Qwen3.5 layers and a tokenizer stub. It tests cache behavior,
 not language quality.
 
 ## Scope and evidence
 
-The feature commit adds the shared package marker, config and plan, four
+The feature branch adds the shared package marker, config and plan, four
 attention modules, environment readers and a test. The additional modules
 in the reference working copy under C:/vllm-ascend are outside that commit.
 The matrix distinguishes tested functions from missing ports. Test names
@@ -19,6 +19,7 @@ refer to functions under tests/ut/attention. Proposed tests are marked Next.
 | --- | --- | --- | --- | --- |
 | envs.py, turboquant/config.py | Explicit enable, latent dtype, legacy INT4 dtype, canonical and legacy codec flags | Yes | The INT4 string maps to LM4. Uniform uses 0 or UNIFORM. | test_cache_predicates, test_launch_snapshot, test_conflicting_cache_modes |
 | turboquant/plan.py | Bound snapshot, spec mismatch, block specialization, E8 precision exception | Yes | Real selector and registration probes remain outside the harness | test_retention_and_spec, test_launch_snapshot, test_e8_precision_and_spec |
+| Runtime plan and dispatch | Frozen precision window, injected plan conflict, invalid spec windows and retention flags | Yes for validation | No slot builder or cache write ordering | test_bound_precision_dispatch, test_engine_retention_controls_metadata |
 | attention/turboquant_config.py | Kernel stages, FIA version, slot validation flag, split and scratch bounds | Partial | Flag parsing does not validate live slot IDs or native tiling | test_launch_snapshot, test_decode_capacity |
 | attention/swa_sink_prefill.py | Auto visibility versus precision, invalid options, incompatible runner, parallelism and speculation | Yes for policy | No production mask builder in this port | test_visibility_defaults_and_runner_guards, test_invalid_retention |
 | attention/turboquant_layout.py | Three-plane INT4, E8 packet geometry, raw bytes, alignment, padding and page counts | Yes for geometry | Head-major RAM pages are a different physical layout from native views | test_padded_budget, test_invalid_e8_geometry, test_inconsistent_plane_counts |

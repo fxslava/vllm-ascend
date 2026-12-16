@@ -16,7 +16,7 @@ try:
     from vllm_ascend.attention import turboquant_config, turboquant_layout
     from vllm_ascend.attention.turboquant_codec import TurboQuantEmulator
     from vllm_ascend.attention.turboquant_layout import turboquant_page_size_bytes
-    from vllm_ascend.turboquant.plan import GQACodec, Retention, bind_plan, resolve_plan
+    from vllm_ascend.turboquant.plan import GQACodec, Retention, bind_plan, resolve_plan, runtime_plan
 finally:
     if standalone:
         for name in set(sys.modules) - previous:
@@ -31,6 +31,7 @@ __all__ = [
     "TurboQuantEmulator",
     "bind_plan",
     "resolve_plan",
+    "runtime_plan",
     "turboquant_config",
     "turboquant_layout",
     "turboquant_page_size_bytes",
