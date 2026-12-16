@@ -189,3 +189,14 @@ def test_the_python_stub_passes_the_schema_in_order(op_name: str) -> None:
     stub = getattr(TurboQuantOpsAdapter, OP_STUBS[op_name])
     parameters = [name for name in inspect.signature(stub).parameters if name != "self"]
     assert parameters == [a.name for a in schema.arguments], f"{OP_STUBS[op_name]} and the {op_name} schema disagree"
+
+
+def test_external_build_includes_registered_bindings_and_kernel_sources():
+    _source()
+    build = (_REPO / "cmake" / "turboquant.cmake").read_text(encoding="utf-8")
+    sources = re.findall(r"\$\{VLLM_ASCEND_TURBOQUANT_SOURCE_DIR\}/([^\s)]+\.cpp)", build)
+    root = BINDINGS.parent.parent
+    assert "bindings/torch_bindings.cpp" in sources
+    assert len(set(sources)) == len(sources)
+    assert all((root / source).is_file() for source in sources)
+    assert {source.relative_to(root).as_posix() for source in root.glob("bindings/*.cpp")} <= set(sources)
