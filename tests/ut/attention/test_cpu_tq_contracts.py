@@ -226,8 +226,8 @@ def test_visibility_defaults_and_runner_guards(launch):
     launch.setenv("ENABLE_TURBOQUANT", "1")
     assert resolve_plan(request).gqa.retention is Retention.PRECISION
     request.use_v2_model_runner = True
-    with pytest.raises(ValueError, match="v1 model runner"):
-        resolve_plan(request)
+    # Release 34 uses V2 exclusively. A legacy flag must not change retention.
+    assert resolve_plan(request).gqa.retention is Retention.PRECISION
     request.use_v2_model_runner = False
     request.parallel_config.decode_context_parallel_size = 2
     with pytest.raises(ValueError, match="unsharded"):

@@ -1,5 +1,20 @@
 # TurboQuant CPU coverage audit
 
+## Release 34 V2 update
+
+Feature a97eb1937 adds the packed backend, selector, V2 cache allocation,
+metadata, retention and graph policy. The legacy runner flag no longer
+rejects precision mode. The CPU Qwen harness still runs the Transformers
+reference path. It does not exercise engine scheduling or NPU operators.
+Run the device-free suite separately to check the V2 helpers and read
+operator schemas from the original checkout without building kernels.
+
+```powershell
+& C:\Ascend\r34-env\Scripts\python.exe tests/ut/attention/run_turboquant_device_free.py -q --tq-bindings C:\vllm-ascend\csrc\attention\turboquant\bindings\torch_bindings.cpp
+```
+
+## Historical coverage before the V2 port
+
 Compared release 5e7e865d9 with feature c7df0c12c, shim a999ca057 and
 integration d95c2a44a. [Run the focused suite](README.md) with the isolated
 interpreter. The suite grew from 9 to 41 cases, including two cases from the concurrent feature merge. It uses no checkpoint, engine,
