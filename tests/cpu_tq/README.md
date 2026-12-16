@@ -15,6 +15,10 @@ $env:TURBOQUANT_QUANT_MODE = 'LM4'
 & $python -m tests.cpu_tq.qwen $model
 $prompt = ('This sentence is only padding. ' * 22) + 'List the first five positive integers, separated by commas.'
 & $python -m tests.cpu_tq.qwen $model --prompt $prompt --steps 20
+$env:TURBOQUANT_QUANT_MODE = 'E8'
+& $python -m tests.cpu_tq.qwen $model
+$env:TURBOQUANT_QUANT_MODE = 'UNIFORM'
+& $python -m tests.cpu_tq.qwen $model
 $env:ENABLE_TURBOQUANT = '0'
 & $python -m tests.cpu_tq.qwen $model
 ```
@@ -23,9 +27,10 @@ The test process skips the plugin entry point and the repository fixtures
 that import vLLM. The runtime temporarily installs CPU stream substitutes.
 Transformers runs the text model in FP32 with PyTorch SDPA and linear
 attention reference operations. The six full-attention layers append to
-128-token RAM pages. With GQA packing enabled, the reference codec stores
+128-token RAM pages. In LM4 and Uniform modes, the reference codec stores
 two signed four-bit codes per byte plus FP32 scales and reconstructs the
-prefix for each attention call. Uniform and LM4 modes are supported.
+prefix for each attention call. E8 uses 64-token packets with 16-bit labels and FP32 scales. The CPU reference
+encodes and unpacks packets and applies inverse rotation before SDPA.
 The other 18 layers use Transformers convolution and recurrent states.
 
 The JSON output counts allocated KV capacity including padding and reports
@@ -34,7 +39,7 @@ and other process memory. The final sampled token has not been fed back into
 the model, so cached length equals prompt length plus generated length minus one.
 
 This is single-request greedy decoding. It does not exercise vLLM scheduling,
-NPU page layout, native dispatch, E8, beam reordering or graph capture.
+native NZ writes, native dispatch, beam reordering or graph capture.
 The policy and codec were ported selectively from the local codex/swa-sink
 working copy, including uncommitted planner sources. The original source
 branches remain independent of this integration.

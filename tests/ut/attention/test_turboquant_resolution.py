@@ -32,7 +32,13 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     e8_packed_plane_bytes,
     turboquant_page_size_bytes,
 )
-from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, Retention, bind_plan, resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import (
+    GQACodec,
+    Retention,
+    bind_plan,
+    resolve_plan,
+    validate_gqa,
+)
 from vllm_ascend.quantization.turboquant_launch import freeze_launch, turboquant_enabled
 
 
@@ -101,6 +107,29 @@ def test_cross_config_retention_and_graph(monkeypatch):
             assert not supports_decode_capture(False, lambda: False)
     monkeypatch.delenv("ENABLE_TURBOQUANT")
     assert resolve_plan(config) == dense
+
+
+@pytest.mark.parametrize("mode", ["LM4", "UNIFORM"])
+def test_int4_geometry_and_native_decode_requirements(monkeypatch, mode):
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", mode)
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    config = engine()
+    config.kv_transfer_config = None
+    config.cache_config.block_size = 128
+    config.model_config.get_head_size = lambda: 96
+    with pytest.raises(ValueError, match="power of two"):
+        validate_gqa(config)
+    config.model_config.get_head_size = lambda: 64
+    validate_gqa(config)
+    config.model_config.get_head_size = lambda: 256
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "decode")
+    with pytest.raises(ValueError, match="NZ cache writer"):
+        validate_gqa(config)
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
+    bind_plan(config)
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "decode")
+    validate_gqa(config)
 
 
 def test_conflicting_policies():

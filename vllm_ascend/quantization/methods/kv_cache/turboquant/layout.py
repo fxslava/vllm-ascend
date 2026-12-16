@@ -56,10 +56,10 @@ E8_PACKET_BYTES: Final[int] = E8_SCALE_OFFSET + E8_PACKET_ROWS * TURBOQUANT_SCAL
 
 def e8_cache_shape(num_blocks: int, block_size: int, num_kv_heads: int, head_size: int) -> tuple[int, ...]:
     """One E8 plane in physical block, 64-token tile, KV head, byte order."""
-    if head_size != E8_HEAD_SIZE or block_size <= 0 or block_size % E8_PACKET_ROWS or num_kv_heads <= 0:
-        raise ValueError(
-            f"TurboQuant E8 requires D={E8_HEAD_SIZE}, a multiple of {E8_PACKET_ROWS} tokens, and KV heads"
-        )
+    if block_size not in E8_BLOCK_SIZES:
+        raise ValueError(f"TurboQuant E8 requires a block size in {E8_BLOCK_SIZES}")
+    if head_size != E8_HEAD_SIZE or num_kv_heads <= 0:
+        raise ValueError(f"TurboQuant E8 requires D={E8_HEAD_SIZE} and positive KV heads")
     return (num_blocks, block_size // E8_PACKET_ROWS, num_kv_heads, E8_PACKET_BYTES)
 
 
@@ -309,8 +309,6 @@ class BlockGeometry:
     def from_spec(cls, spec: Any) -> "BlockGeometry":
         shape = spec.block_size, spec.num_kv_heads, spec.head_size
         if spec.uses_e8:
-            if spec.block_size not in E8_BLOCK_SIZES:
-                raise ValueError(f"TurboQuant E8 requires a block size in {E8_BLOCK_SIZES}")
             plane = e8_packed_plane_bytes(*shape)
             scales = 0
         else:

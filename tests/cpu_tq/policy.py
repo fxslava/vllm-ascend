@@ -15,6 +15,7 @@ if standalone:
         package.__path__ = [str(root.joinpath(*name.split(".")))]
         sys.modules[name] = package
 try:
+    from vllm_ascend.quantization.methods.kv_cache.turboquant import e8, reference_cache
     from vllm_ascend.quantization.methods.kv_cache.turboquant import gqa as turboquant_config
     from vllm_ascend.quantization.methods.kv_cache.turboquant import layout as turboquant_layout
     from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
@@ -39,6 +40,8 @@ __all__ = [
     "Retention",
     "TurboQuantEmulator",
     "bind_plan",
+    "e8",
+    "reference_cache",
     "resolve_plan",
     "runtime_plan",
     "turboquant_config",

@@ -11,7 +11,16 @@ import torch
 from transformers import AutoTokenizer, DynamicCache, Qwen3_5ForCausalLM
 from transformers.cache_utils import DynamicLayer
 
-from tests.cpu_tq.policy import GQACodec, Retention, TurboQuantEmulator, bind_plan, turboquant_page_size_bytes
+from tests.cpu_tq.policy import (
+    GQACodec,
+    Retention,
+    TurboQuantEmulator,
+    bind_plan,
+    e8,
+    reference_cache,
+    turboquant_layout,
+    turboquant_page_size_bytes,
+)
 from tests.cpu_tq.runtime import RamPages, cpu_runtime
 
 
@@ -25,26 +34,82 @@ def cpu_plan(limit):
     plan = bind_plan(config)
     if plan.ops.kernel_stages or plan.gqa.retention != Retention.FULL:
         raise ValueError("CPU harness requires full retention and no native kernel stages")
-    if plan.gqa.enabled and plan.gqa.codec == GQACodec.E8:
-        raise ValueError("CPU harness supports uniform or LM4 packing only")
+    if not plan.gqa.enabled and plan.gqa.codec != GQACodec.UNIFORM:
+        raise ValueError("A packed codec requires ENABLE_TURBOQUANT=1")
     return plan
+
+
+class E8Pages:
+    """Single-request packet storage in physical block, tile, head, byte order."""
+
+    def __init__(self, plan, limit, codec, codebook):
+        self.codec = codec
+        self.codebook = codebook
+        self.limit = limit
+        self.block_size = plan.block_size
+        self.num_blocks = -(-limit // self.block_size)
+        self.length = 0
+        self.planes = None
+
+    @property
+    def nbytes(self):
+        return 0 if self.planes is None else self.planes.nbytes
+
+    def _read(self, plane, length, dtype):
+        labels, scales = e8.unpack_packets(plane.flatten(0, 2))
+        heads = plane.size(2)
+
+        def rows(data):
+            return data.unflatten(0, (-1, heads)).transpose(1, 2).flatten(0, 1)[:length]
+
+        rotated = reference_cache.decode_e8_labels(rows(labels), rows(scales))
+        return self.codec.inverse_rotate(rotated).transpose(0, 1).unsqueeze(0).to(dtype)
+
+    def update(self, key, value):
+        if key.ndim != 4 or key.shape != value.shape or key.size(0) != 1 or key.dtype != value.dtype:
+            raise ValueError("E8 RAM pages require matching single-request K/V")
+        if key.device.type != "cpu" or value.device.type != "cpu":
+            raise ValueError("E8 RAM pages require CPU tensors")
+        _, heads, count, dim = key.shape
+        end = self.length + count
+        if not count or end > self.limit:
+            raise ValueError("Invalid E8 cache length")
+        shape = turboquant_layout.e8_cache_shape(self.num_blocks, self.block_size, heads, dim)
+        if self.planes is None:
+            self.planes = torch.zeros((2, *shape), dtype=torch.uint8)
+        elif self.planes.shape[1:] != shape:
+            raise ValueError("E8 cache geometry changed")
+        slots = torch.arange(self.length, end)
+        reference_cache.write_e8_device_slots(
+            key[0].transpose(0, 1), value[0].transpose(0, 1), *self.planes, slots, self.codec, self.codebook
+        )
+        self.length = end
+        return tuple(self._read(plane, end, key.dtype) for plane in self.planes)
 
 
 class RamAttentionLayer(DynamicLayer):
     """Keep only packed bytes and scales between steps when the plan enables GQA."""
 
-    def __init__(self, plan, limit, codec):
+    def __init__(self, plan, limit, codec, codebook=None):
         super().__init__()
         self.codec = codec
-        self.data = RamPages(plan.block_size, limit)
-        self.scales = RamPages(plan.block_size, limit)
+        if plan.gqa.enabled and plan.ops.uses_e8:
+            if codec is None or codebook is None:
+                raise ValueError("E8 requires rotation and a codebook")
+            self.data = E8Pages(plan, limit, codec, codebook)
+            self.scales = None
+        else:
+            self.data = RamPages(plan.block_size, limit)
+            self.scales = RamPages(plan.block_size, limit)
         self.length = 0
 
     def get_seq_length(self):
         return self.length
 
     def update(self, key_states, value_states, *args, **kwargs):
-        if self.codec is None:
+        if isinstance(self.data, E8Pages):
+            key, value = self.data.update(key_states, value_states)
+        elif self.codec is None:
             key, value = self.data.update(0, key_states, value_states)
         else:
             k, ks = self.codec.encode(key_states)
@@ -59,7 +124,7 @@ class RamAttentionLayer(DynamicLayer):
 
     @property
     def nbytes(self):
-        return self.data.nbytes + self.scales.nbytes
+        return self.data.nbytes + (self.scales.nbytes if self.scales else 0)
 
 
 @torch.inference_mode()
@@ -75,11 +140,12 @@ def generate(model, tokenizer, prompt, steps, device):
         raise ValueError("Invalid generation length")
     plan = cpu_plan(limit)
     codec = TurboQuantEmulator(config.head_dim, device, plan=plan) if plan.gqa.enabled else None
+    codebook = reference_cache.e8_encoder_codebook(device) if plan.ops.uses_e8 else None
     cache = DynamicCache(config=config)
     full = []
     for index, kind in enumerate(config.layer_types):
         if kind == "full_attention":
-            layer = RamAttentionLayer(plan, limit, codec)
+            layer = RamAttentionLayer(plan, limit, codec, codebook)
             cache.layers[index] = layer
             full.append(layer)
 
@@ -100,7 +166,12 @@ def generate(model, tokenizer, prompt, steps, device):
     if not full or any(layer.length != length for layer in full):
         raise RuntimeError("Full attention cache length mismatch")
     if codec:
-        page_size = turboquant_page_size_bytes(plan.block_size, config.num_key_value_heads, config.head_dim)
+        geometry = plan.block_size, config.num_key_value_heads, config.head_dim
+        page_size = (
+            2 * turboquant_layout.e8_packed_plane_bytes(*geometry)
+            if plan.ops.uses_e8
+            else turboquant_page_size_bytes(*geometry)
+        )
         if any(layer.nbytes != layer.data.num_blocks * page_size for layer in full):
             raise RuntimeError("Unexpected packed cache size")
     states = []

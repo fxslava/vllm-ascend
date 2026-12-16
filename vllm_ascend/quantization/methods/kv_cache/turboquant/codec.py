@@ -36,7 +36,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_PLANES,
 )
-from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, TurboQuantPlan, resolve_plan
 
 TURBOQUANT_LM_ROWS_PER_CHUNK: Final[int] = 128
 
@@ -79,7 +79,7 @@ class TurboQuantEmulator:
         *,
         plan: TurboQuantPlan | None = None,
     ) -> None:
-        if head_size % group:
+        if head_size <= 0 or group <= 0 or head_size % group:
             raise ValueError(f"head_size {head_size} must be a multiple of the group width {group}")
         groups = head_size // group
         if groups & (groups - 1):
@@ -235,15 +235,19 @@ class TurboQuantEmulator:
 
     def quantize(self, rotated: torch.Tensor, fold: str = "key") -> tuple[torch.Tensor, torch.Tensor]:
         """Encode cache rows using the same quantizer as the active writers."""
-        if self.quant_mode == 1:
+        if self.quant_mode == GQACodec.LM4:
             return self.quantize_lloyd_max(rotated, fold)
-        return self.quantize_uniform(rotated)
+        if self.quant_mode == GQACodec.UNIFORM:
+            return self.quantize_uniform(rotated)
+        raise ValueError("E8 requires the packet encoder, not INT4 quantization")
 
     def dequantize(self, codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
         """Reconstruct the active cache codebook in fp32."""
-        if self.quant_mode == 1:
+        if self.quant_mode == GQACodec.LM4:
             return self.dequantize_lloyd_max(codes, scales)
-        return self.dequantize_uniform(codes, scales)
+        if self.quant_mode == GQACodec.UNIFORM:
+            return self.dequantize_uniform(codes, scales)
+        raise ValueError("E8 requires the packet decoder, not INT4 dequantization")
 
     @staticmethod
     def pack(codes: torch.Tensor) -> torch.Tensor:

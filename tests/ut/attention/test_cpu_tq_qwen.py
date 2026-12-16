@@ -8,7 +8,7 @@ import pytest
 import torch
 from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
 
-from tests.cpu_tq.policy import TurboQuantEmulator
+from tests.cpu_tq.policy import TurboQuantEmulator, reference_cache, turboquant_layout
 from tests.cpu_tq.qwen import RamAttentionLayer, cpu_plan, generate
 from tests.cpu_tq.runtime import cpu_runtime
 
@@ -41,7 +41,8 @@ def test_refuse_unsupported_dispatch(launch):
         cpu_plan(128)
     launch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
     launch.setenv("TURBOQUANT_QUANT_MODE", "E8")
-    with pytest.raises(ValueError, match="LM4"):
+    launch.setenv("ENABLE_TURBOQUANT", "0")
+    with pytest.raises(ValueError, match="ENABLE_TURBOQUANT"):
         cpu_plan(128)
 
 
@@ -49,6 +50,7 @@ def test_refuse_unsupported_dispatch(launch):
 def test_hybrid_cached_generation(launch, enabled, codec, bytes_per_row):
     """Run real linear and full layers without checkpoint downloads or a vLLM engine."""
     launch.setenv("ENABLE_TURBOQUANT", enabled)
+    launch.setenv("TURBOQUANT_QUANT_MODE", "UNIFORM" if codec == "dense" else codec)
     config = Qwen3_5TextConfig(
         vocab_size=32,
         hidden_size=128,
@@ -82,3 +84,26 @@ def test_hybrid_cached_generation(launch, enabled, codec, bytes_per_row):
                 logits = model(input_ids=prefix, use_cache=False).logits
                 assert int(logits[0, -1].argmax()) == token
                 prefix = torch.cat((prefix, torch.tensor([[token]])), dim=1)
+
+
+def test_e8_packet_append_and_reference(launch):
+    launch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    plan = cpu_plan(129)
+    device = torch.device("cpu")
+    codec = TurboQuantEmulator(256, device, plan=plan)
+    with pytest.raises(ValueError, match="codebook"):
+        RamAttentionLayer(plan, 129, codec)
+    layer = RamAttentionLayer(plan, 129, codec, reference_cache.e8_encoder_codebook(device))
+    generator = torch.Generator().manual_seed(17)
+    key, value = torch.randn(2, 1, 2, 129, 256, generator=generator)
+    key[:, :, 0] = 0
+    layer.update(key[:, :, :128], value[:, :, :128])
+    actual = layer.update(key[:, :, 128:], value[:, :, 128:])
+    assert layer.nbytes == 4 * turboquant_layout.e8_packed_plane_bytes(128, 2, 256)
+    for result, source in zip(actual, (key, value)):
+        selected = source[:, :, [0, 63, 64, 127, 128]]
+        labels, scales = reference_cache.encode_e8_rotated(codec.rotate(selected))
+        expected = codec.inverse_rotate(reference_cache.decode_e8_labels(labels, scales))
+        torch.testing.assert_close(result[:, :, [0, 63, 64, 127, 128]], expected)
+    with pytest.raises(ValueError, match="length"):
+        layer.update(key, value)

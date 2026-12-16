@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.helpers.turboquant import OpRecorder, make_cache, make_metadata_builder, register_ops
+from tests.helpers.turboquant import OpRecorder, make_activations, make_cache, make_metadata_builder, register_ops
 from tests.ut.attention.test_turboquant_capture_contract import (
     _ALLOWED,
     _ARG,
@@ -133,11 +133,13 @@ def test_single_split_hybrid_history_uses_existing_dense_lse_path(monkeypatch):
 
 
 @pytest.mark.parametrize("stages", ["none", "reshape_and_cache", "decode"])
-def test_non_native_metadata_needs_no_capacity_operator(monkeypatch, stages):
+@pytest.mark.parametrize("heads,kv_heads", [(24, 4), (8, 2)])
+def test_non_native_metadata_needs_no_capacity_operator(monkeypatch, stages, heads, kv_heads):
     from vllm_ascend.attention import turboquant_metadata
     from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
 
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", stages)
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
     monkeypatch.setattr(
         AscendAttentionMetadataBuilder, "__init__", lambda self, *args: setattr(self, "max_num_blocks_per_req", 2)
     )
@@ -149,15 +151,37 @@ def test_non_native_metadata_needs_no_capacity_operator(monkeypatch, stages):
     register_ops(monkeypatch, npu_turboquant_build_decode_tiling=lambda *args: pytest.fail("non-native tiling"))
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=1),
-        model_config=SimpleNamespace(get_num_attention_heads=lambda _: 24),
+        model_config=SimpleNamespace(get_num_attention_heads=lambda _: heads),
         parallel_config=SimpleNamespace(),
     )
-    spec = SimpleNamespace(num_kv_heads=4, head_size=256, block_size=128)
+    spec = SimpleNamespace(num_kv_heads=kv_heads, head_size=256, block_size=128)
     builder = turboquant_metadata.AscendTurboQuantMetadataBuilder(spec, ["attention"], config, torch.device("cpu"))
     assert builder._aic_core_count == 0
     assert (builder._decode_plans[1].num_splits, builder._decode_plans[1].grid) == (1, 0)
     assert builder._tiling.numel() == 0
     builder._refresh_tiling(torch.tensor([16], dtype=torch.int32), 1)
+
+
+def test_lm4_reference_qwen_prefill_and_decode_cross_noncontiguous_pages():
+    adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=1))
+    emulator = adapter.get_or_create_emulator(256, torch.device("cpu"))
+    cache = make_cache(3, 128, 2, 256, poison=True)
+    key, value = make_activations(129, 2, 256, seed=13, dtype=torch.bfloat16)
+    adapter.reshape_and_cache_prefill(key[:-1], value[:-1], *cache, torch.arange(256, 384), emulator)
+    adapter.reshape_scatter_decode(key[-1:], value[-1:], *cache, torch.tensor([0]), emulator)
+    table = torch.tensor([[2, 0]], dtype=torch.int32)
+    packed_key, key_scales, packed_value, value_scales = adapter.gather(*cache, table)
+    for source, packed, scales, fold in (
+        (key, packed_key, key_scales, "key"),
+        (value, packed_value, value_scales, "value"),
+    ):
+        prefill = emulator.encode(source[:-1], fold=fold)
+        decode = emulator.encode(source[-1:])
+        assert torch.equal(packed[0, :129], torch.cat([prefill[0], decode[0]]))
+        assert torch.equal(scales[0, :129], torch.cat([prefill[1], decode[1]]))
+        restored = adapter.dequantize_cache(packed[0, :129], scales[0, :129], emulator, source.dtype)
+        assert torch.isfinite(restored).all()
+        assert (restored.float() - source.float()).square().mean() < 0.1
 
 
 def test_native_decode_rejects_missing_hardware_plan():

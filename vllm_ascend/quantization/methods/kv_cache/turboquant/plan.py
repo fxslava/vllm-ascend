@@ -12,6 +12,7 @@ from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_E8_QUANT_MODE,
     TURBOQUANT_KERNEL_BLOCK_SIZE,
+    TurboQuantKernelStage,
     TurboQuantOpsConfig,
     precision_window,
     turboquant_hybrid_enabled,
@@ -258,6 +259,19 @@ def validate_gqa(vllm_config: Any) -> None:
             f"ENABLE_TURBOQUANT=1 needs head_size to be a positive multiple of {TURBOQUANT_GROUP} "
             f"(the INT8 K0 of one Hadamard factor), but this model has head_size={head_size}."
         )
+
+    groups = head_size // TURBOQUANT_GROUP
+    if groups & (groups - 1):
+        raise ValueError(f"TurboQuant needs a power of two Hadamard groups, got {groups} for head_size={head_size}")
+
+    if not uses_e8:
+        ops = resolve_plan(vllm_config).ops
+        writers = (TurboQuantKernelStage.RESHAPE_AND_CACHE, TurboQuantKernelStage.SCATTER)
+        if ops.enables(TurboQuantKernelStage.DECODE) and not any(ops.enables(stage) for stage in writers):
+            raise ValueError(
+                "TurboQuant fused decode requires an NZ cache writer. Enable scatter or reshape_and_cache "
+                "with decode, or set TURBOQUANT_KERNEL_STAGES=none for reference execution."
+            )
 
     block_size = vllm_config.cache_config.block_size
     if uses_e8 and block_size is not None and block_size not in E8_BLOCK_SIZES:

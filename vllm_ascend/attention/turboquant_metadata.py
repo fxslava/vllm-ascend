@@ -100,6 +100,7 @@ class TurboQuantQueryLayout:
 
 
 class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
+    requires_block_table_width = True
     metadata_cls: type[AscendMetadata] = AscendTurboQuantMetadata
 
     @classmethod
@@ -118,6 +119,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         vllm_config: Any,
         device: torch.device,
         *,
+        block_table_width: int | None = None,
         dispatch_observer: DispatchObserver | None = None,
         plan: TurboQuantPlan | None = None,
     ) -> None:
@@ -138,16 +140,20 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         self._uses_e8 = ops_config.uses_e8
         self._standalone_e8 = self.plan.native_e8(turboquant_e8_standalone_supported)
         self._uses_swa_sink = self.plan.gqa.uses_exact_cache
+        max_model_len = getattr(vllm_config.model_config, "max_model_len", 0)
+        if self._uses_e8 or self.plan.gqa.precision_window:
+            if max_model_len:
+                self.max_num_blocks_per_req = -(-max_model_len // self._block_size)
+            if block_table_width and not self._uses_swa_sink:
+                self.max_num_blocks_per_req = max(block_table_width, self.max_num_blocks_per_req)
         self._e8_reader_enabled = self._uses_e8 and ops_config.enables(TurboQuantKernelStage.DECODE)
         if self._uses_swa_sink:
             window = self.plan.gqa.precision_window
             if self.plan.gqa.requires_exact_block_size and self.plan.block_size != TURBOQUANT_KERNEL_BLOCK_SIZE:
                 raise ValueError(f"TurboQuant hybrid attention requires block size {TURBOQUANT_KERNEL_BLOCK_SIZE}")
             if window:
-                max_length = vllm_config.model_config.max_model_len
-                self.max_num_blocks_per_req = -(-max_length // self.plan.block_size)
                 self._precision = PrecisionPlanner(
-                    window, self._max_num_reqs, max_length, device, plan=self.plan, native_decode=self._standalone_e8
+                    window, self._max_num_reqs, max_model_len, device, plan=self.plan, native_decode=self._standalone_e8
                 )
                 if not self._standalone_e8:
                     if self._uses_e8:
@@ -174,7 +180,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         if self._uses_e8:
             self._e8_device = device
         self._prefill_workspace = None
-        max_model_len = getattr(vllm_config.model_config, "max_model_len", 0)
         if (
             max_model_len
             and not self._uses_swa_sink
@@ -217,6 +222,10 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         slot_dtype = torch.int64 if self._standalone_e8 else torch.int32
         self._decode_slot_mapping = torch.full((self._max_num_reqs,), -1, dtype=slot_dtype, device=device)
         if self._standalone_e8:
+            if not self._uses_swa_sink:
+                self._e8_decode_table = torch.empty(
+                    (self._max_num_reqs, self.max_num_blocks_per_req), dtype=torch.int32, device=device
+                )
             tiling_words = query_rot_floats = 0
             workspace_floats = max(
                 turboquant_e8.scratch_bytes(
@@ -275,6 +284,16 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 mode = "hybrid attention" if uses_swa_sink else "E8"
                 raise RuntimeError(f"TurboQuant {mode} requires authoritative CPU sequence lengths")
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if (
+            self._standalone_e8
+            and not uses_swa_sink
+            and common_attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+        ):
+            table = metadata.block_tables
+            if table.size(1) > self.max_num_blocks_per_req or not table.is_contiguous():
+                columns = min(table.size(1), self.max_num_blocks_per_req)
+                view = self._e8_decode_table.flatten()[: table.size(0) * columns].view(table.size(0), columns)
+                metadata.block_tables = view.copy_(table[:, :columns])
         metadata.turboquant_plan = self.plan
         metadata.turboquant_native_e8 = self._standalone_e8
         return metadata

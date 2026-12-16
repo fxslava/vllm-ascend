@@ -1,6 +1,8 @@
 """CPU checks for release 34 allocation, physical views and scheduler deltas."""
 
+import ast
 from collections import namedtuple
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -140,3 +142,36 @@ def test_prompt_extensions_are_not_decode_replays():
     assert not result.decode_graph_eligible and result.prefill_runs_as_decode_np is None and count is None
     batch.is_prefilling_np[:] = False
     assert preserve_prompt_rows(batch, 1) == (batch, 1)
+
+
+@pytest.mark.parametrize("model_state", ["default", "mamba_hybrid"])
+def test_v2_metadata_forwards_turboquant_batch_identity(model_state):
+    states = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_states"
+    tree = ast.parse((states / f"{model_state}.py").read_text(encoding="utf-8"))
+    calls = [
+        {kw.arg: kw.value for kw in node.keywords}
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"build_metadata", "build_attn_metadata"}
+        and any(kw.arg == "attn_groups" for kw in node.keywords)
+    ]
+    assert calls
+    for arguments in calls:
+        live_ids = arguments["turboquant_request_ids"]
+        assert isinstance(live_ids, ast.IfExp)
+        assert isinstance(live_ids.body, ast.Subscript)
+        assert ast.unparse(live_ids.body.slice.upper) == ast.unparse(arguments["num_actual_reqs"])
+        assert "is_dummy" in ast.unparse(arguments["offload_dummy"])
+
+
+@pytest.mark.parametrize("e8", [False, True])
+def test_v2_hybrid_dummy_skips_request_lookup(e8):
+    runtime, _, _, _ = make_runtime(e8=e8, hybrid=True)
+    common = NS(num_reqs=4, offload_dummy=True)
+    runtime.populate(common, 0, None, 128)
+    assert common.turboquant_num_blocks == 4
+    assert not hasattr(common, "turboquant_block_table_cpu")
+    common.offload_dummy = False
+    with pytest.raises(RuntimeError, match="V2 request IDs"):
+        runtime.populate(common, 0, None, 128)

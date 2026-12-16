@@ -1,5 +1,12 @@
 # TurboQuant CPU coverage audit
 
+## E8 and LM4 update
+
+Qwen CPU generation now covers E8 packet storage across 64-token packet and
+128-token page boundaries. The nibble codec rejects E8. The historical findings
+below describe earlier revisions. A two-KV-head Qwen run cannot validate the
+four-head native LM4 writer. Use a matching model on hardware for that test.
+
 ## Release 34 V2 update
 
 Feature a97eb1937 adds the packed backend, selector, V2 cache allocation,
@@ -52,7 +59,7 @@ refer to functions under tests/ut/attention. Proposed tests are marked Next.
 | turboquant_v1.py, ops.py, reference_cache.py, nz_ingress.py, telemetry.py | Backend dispatch, fallback, block moves and tracing | No, absent | Shim cannot establish backend dispatch order or operator parity | Next test_dispatch_order |
 | Release latent KV package, V2 worker and Triton finalize | Existing release functionality | Separate suite | Pre-existing tests under tests/ut/quantization/methods/kv_cache/turboquant and tests/ut/worker/test_turboquant_v2.py were outside this run | Run release fixtures in a compatible engine environment |
 
-## Risks and next CPU cases
+## Historical risks and next CPU cases
 
 1. **E8 fallback.** Directly encoding a 256-element arange row with
    TurboQuantEmulator in modes 2 and 0 produced identical bytes and scales.

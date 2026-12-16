@@ -32,6 +32,16 @@ HEAD_SIZE = 64
 CPU = torch.device("cpu")
 
 
+def test_e8_uses_rotation_without_int4_fallback():
+    emulator = TurboQuantEmulator(head_size=256, device=CPU, quant_mode=2)
+    rows = torch.randn(4, 256)
+    torch.testing.assert_close(emulator.inverse_rotate(emulator.rotate(rows) * emulator.inv_sqrt_len), rows)
+    with pytest.raises(ValueError, match="E8 requires the packet encoder"):
+        emulator.encode(rows)
+    with pytest.raises(ValueError, match="E8 requires the packet decoder"):
+        emulator.decode(torch.zeros(4, 128, dtype=torch.int8), torch.ones(4))
+
+
 def test_rotation_operands_are_cached_on_the_codec_instance():
     emulator = TurboQuantEmulator(head_size=64, device=CPU)
     assert emulator.h16 is emulator.h16

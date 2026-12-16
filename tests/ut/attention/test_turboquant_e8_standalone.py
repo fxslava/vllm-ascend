@@ -176,3 +176,47 @@ def test_warmed_raw_encoder_cpu_fullgraph_has_no_host_tensor_reads(monkeypatch):
     assert torch.equal(scales, expected_scales)
     assert torch.equal(replay_labels.view(torch.uint16), changed_labels)
     assert torch.equal(replay_scales, changed_scales)
+
+
+@pytest.mark.parametrize("block_size", [64, 128, 256, 512, 1024])
+def test_standalone_e8_bounds_padded_table_by_packet_block_size(monkeypatch, block_size):
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
+    monkeypatch.setattr(turboquant_metadata, "turboquant_e8_standalone_supported", lambda config: True)
+    monkeypatch.setattr(turboquant_metadata, "turboquant_aic_capacity", lambda *args: 28)
+    widths = []
+
+    def scratch(tokens, heads, kv_heads, block, max_blocks, splits, capacity):
+        widths.append((block, max_blocks))
+        return 1024
+
+    monkeypatch.setattr(e8, "scratch_bytes", scratch)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
+        model_config=SimpleNamespace(max_model_len=1025, get_num_attention_heads=lambda _: 8),
+        parallel_config=SimpleNamespace(),
+    )
+    spec = SimpleNamespace(num_kv_heads=2, head_size=256, block_size=block_size)
+    base = turboquant_metadata.AscendAttentionMetadataBuilder
+    monkeypatch.setattr(base, "__init__", lambda self, *args: setattr(self, "speculative_config", None))
+    builder = turboquant_metadata.AscendTurboQuantMetadataBuilder(spec, ["attention"], config, torch.device("cpu"))
+    width = -(-1025 // block_size)
+    assert widths == [(block_size, width)] * 2
+    table = torch.arange(2 * (width + 3), dtype=torch.int32).reshape(2, -1)
+    common = SimpleNamespace(_seq_lens_cpu=torch.ones(2), attn_state=AscendAttentionState.DecodeOnly)
+    monkeypatch.setattr(base, "build", lambda *args: SimpleNamespace(block_tables=table), raising=False)
+    for step in range(2):
+        table.add_(step)
+        result = builder.build(0, common).block_tables
+        assert result.is_contiguous()
+        assert result.data_ptr() == builder._e8_decode_table.data_ptr()
+        torch.testing.assert_close(result, table[:, :width])
+
+    padded_width = table.size(1)
+    assert builder.requires_block_table_width
+    padded = turboquant_metadata.AscendTurboQuantMetadataBuilder(
+        spec, ["attention"], config, torch.device("cpu"), block_table_width=padded_width
+    )
+    assert widths[-2:] == [(block_size, padded_width)] * 2
+    assert padded.build(0, common).block_tables is table
