@@ -37,6 +37,7 @@ from vllm_ascend.attention.turboquant_layout import (
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_PLANES,
 )
+from vllm_ascend.attention.turboquant_telemetry import trace_turboquant_phase
 from vllm_ascend.turboquant.plan import TurboQuantPlan, resolve_plan
 
 # Bound the [rows, channels, thresholds] FP32 comparison scratch while batching
@@ -214,6 +215,7 @@ class TurboQuantEmulator:
             raise ValueError(f"unknown Lloyd-Max fold {fold!r}")
         return squared_values[..., 0]
 
+    @trace_turboquant_phase
     def quantize_lloyd_max(self, rotated: torch.Tensor, fold: str = "key") -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize rotated rows with the selected writer's Lloyd-Max reduction."""
         rotated_fp32 = rotated.to(torch.float32)

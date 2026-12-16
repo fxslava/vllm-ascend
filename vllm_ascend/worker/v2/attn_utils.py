@@ -82,8 +82,11 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
+    AscendTurboQuantAttentionSpec,
+    get_e8_mamba_pool,
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
+    turboquant_cache_spec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -108,6 +111,10 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
+from vllm_ascend.turboquant.capacity import CacheCapacityPlan
+from vllm_ascend.turboquant.config import turboquant_enabled
+from vllm_ascend.turboquant.layout import aligned_bytes
+from vllm_ascend.turboquant.plan import resolve_plan
 from vllm_ascend.utils import (
     calc_split_factor,
     enable_sfa,
@@ -121,6 +128,7 @@ from vllm_ascend.worker.utils import (
     get_single_raw_mla_backing,
     make_page_strided_cache_view,
 )
+from vllm_ascend.worker.v2.turboquant import TurboQuantRuntime, allocate_pages, state_views
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -234,6 +242,21 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             spec = customize_attention_spec(attn_module.get_attn_backend(), spec)
         if type(spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
             spec = mxfp_cache_spec(spec)
+        elif type(spec) is FullAttentionSpec and spec.sliding_window is None and turboquant_enabled(vllm_config):
+            policy = resolve_plan(vllm_config).gqa
+            cache = vllm_config.cache_config
+            checkpoints = policy.uses_exact_cache and not policy.precision_window and cache.enable_prefix_caching
+            padding = spec.page_size_bytes if vllm_config.model_config.is_hybrid else None
+            if padding and policy.uses_exact_cache:
+                padding = aligned_bytes(max(padding, cache.mamba_page_size_padded or 0))
+            spec = turboquant_cache_spec(
+                spec,
+                page_size_padded=padding,
+                quant_mode=policy.codec.value,
+                uses_swa_sink=policy.uses_exact_cache,
+                precision_window=policy.precision_window,
+                swa_sink_checkpoint_pages=vllm_config.scheduler_config.max_num_seqs if checkpoints else 0,
+            )
         kv_cache_spec[layer_name] = spec
         if isinstance(spec, AttentionSpec) and getattr(attn_module, "align_kv_cache_with_mamba", True):
             attention_layer_names.append(layer_name)
@@ -267,6 +290,8 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         else:
             _align_hybrid_attention_page_sizes(kv_cache_spec)
             common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
+            if any(isinstance(s, AscendTurboQuantAttentionSpec) for s in kv_cache_spec.values()):
+                common_page_size = aligned_bytes(common_page_size)
             for layer_name in attention_layer_names:
                 spec = kv_cache_spec[layer_name]
                 page_size_padded = (
@@ -377,6 +402,7 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     common_metadata_callback=None,
+    turboquant_request_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if skip_ring_state_update is None:
@@ -535,6 +561,15 @@ def build_attn_metadata(
             is_sfa_builder = isinstance(attn_metadata_builder, AscendSFAMetadataBuilder)
             is_qsa_indexer = isinstance(attn_metadata_builder, QSAMetadataBuilder)
             layer_common = common_attn_metadata
+            if isinstance(attn_group.kv_cache_spec, AscendTurboQuantAttentionSpec):
+                layer_common = copy(common_attn_metadata)
+                runtime = kv_cache_config.turboquant_runtime
+                runtime.populate(
+                    layer_common,
+                    i,
+                    turboquant_request_ids,
+                    attn_group.kernel_block_size or attn_group.kv_cache_spec.block_size,
+                )
             if is_qsa_indexer and num_reqs > num_actual_reqs:
                 # FULL graph padding appends dummy request boundaries to the
                 # shared query_start_loc, while QSA reads the CPU tail as its
@@ -1548,11 +1583,23 @@ def allocate_kv_cache_main(
         if (target_layer := getattr(layer, "kv_sharing_target_layer_name", None))
     }
 
-    raw_tensors = _allocate_kv_cache(
-        kv_cache_config,
-        shared_layers=shared_layers,
-        device=device,
-    )
+    groups = kv_cache_config.kv_cache_groups
+    if any(isinstance(spec, AscendTurboQuantAttentionSpec) for spec in CacheCapacityPlan.layer_specs(groups)):
+        requests = vllm_config.scheduler_config.max_num_seqs
+        pool = get_e8_mamba_pool(vllm_config, groups)
+        capacity = CacheCapacityPlan.from_groups(groups, requests, pool)
+        kv_cache_config.turboquant_runtime = TurboQuantRuntime(
+            kv_cache_config, capacity, requests, AscendTurboQuantAttentionSpec
+        )
+        raw_tensors = allocate_pages(
+            capacity, kv_cache_config.num_blocks, lambda size: torch.zeros(size, dtype=torch.int8, device=device)
+        )
+    else:
+        raw_tensors = _allocate_kv_cache(
+            kv_cache_config,
+            shared_layers=shared_layers,
+            device=device,
+        )
 
     attn_groups = _get_cache_attention_groups(kv_cache_config, attn_layers, shared_layers, kernel_block_sizes)
 
@@ -1643,6 +1690,25 @@ def _reshape_kv_cache_v2(
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
 
+            runtime = getattr(kv_cache_config, "turboquant_runtime", None)
+            if isinstance(kv_cache_spec, AscendTurboQuantAttentionSpec):
+                kv_caches[layer_name] = runtime.views(
+                    layer_name,
+                    kv_cache_raw_tensors[layer_name],
+                    kv_cache_spec,
+                    group.kv_cache_group_id,
+                    kernel_block_size,
+                )
+                continue
+            if runtime is not None and isinstance(kv_cache_spec, MambaSpec):
+                pool = runtime.capacity.state_pool
+                kv_caches[layer_name] = state_views(
+                    kv_cache_raw_tensors[layer_name],
+                    kv_cache_spec,
+                    runtime.blocks,
+                    pool is not None and layer_name in pool.layer_indices,
+                )
+                continue
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):

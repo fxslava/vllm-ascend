@@ -86,6 +86,7 @@ from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
+from vllm_ascend.core.kv_cache_interface import AscendTurboQuantAttentionSpec, get_e8_mamba_pool
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
     create_kvpp_cache_allocation_plan,
@@ -115,6 +116,7 @@ from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_ste
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.platform import allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.turboquant.capacity import CacheCapacityPlan
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -892,6 +894,12 @@ class NPUWorker(GPUWorker):
                 per_layer_specs.extend(group_spec.kv_cache_specs.values())
             else:
                 per_layer_specs.append(group_spec)
+        if any(isinstance(spec, AscendTurboQuantAttentionSpec) for spec in per_layer_specs):
+            pool = get_e8_mamba_pool(self.vllm_config, kv_cache_groups)
+            capacity = CacheCapacityPlan.from_groups(
+                kv_cache_groups, self.vllm_config.scheduler_config.max_num_seqs, pool
+            )
+            return capacity.scheduler_budget(available_memory)
         has_attention = any(isinstance(spec, AttentionSpec) for spec in per_layer_specs)
         has_mamba = any(isinstance(spec, MambaSpec) for spec in per_layer_specs)
         model_runner = getattr(self, "model_runner", None)

@@ -71,6 +71,11 @@ def _ensure_global_patch():
 
 def register():
     """Register the NPU platform."""
+    from vllm import envs as vllm_envs
+
+    from vllm_ascend import envs
+
+    envs.register_turboquant_envs(vllm_envs.environment_variables)
 
     return "vllm_ascend.platform.NPUPlatform"
 

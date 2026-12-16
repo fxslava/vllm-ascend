@@ -57,6 +57,7 @@ from vllm_ascend.utils import (
     FP8_METHOD,
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
+    get_sparse_index_kpool,
     bootstrap_custom_op_env,
     check_kv_extra_config,
     enable_sfa_dcp_replicated_indexer,
@@ -66,6 +67,7 @@ from vllm_ascend.utils import (
     model_uses_sfa_sparse,
     pad_num_tokens,
     refresh_block_size,
+    turboquant_enabled,
     update_cudagraph_capture_sizes,
     enable_sp,
 )
@@ -230,6 +232,90 @@ def _install_device_id_narrowing(parser) -> None:
             return result
 
         setattr(parser, name, wrapper)
+
+
+def _round_block_size_for_turboquant_decode(vllm_config: VllmConfig) -> None:
+    """Round a non-power-of-two block size up for the TurboQuant fused decode.
+
+    This is the LATE, authoritative pass of the rounding
+    ``patch_mamba_config.py`` applies early. The early pass runs at
+    model-config verification, before weights load, when
+    ``cache_config.block_size`` is still the user's value. The value that kills
+    the engine is written later: upstream ``Platform._align_hybrid_block_size``
+    (vllm/platforms/interface.py) raises the block size so the attention page
+    covers the mamba state page -- 896 = 7x128 on a Qwen3.5-class GDN hybrid,
+    which has no sparse indexer and so never passed through the early pass's
+    kpool branch either. Upstream calls that from
+    ``update_block_size_for_backend`` in the EngineCore right after
+    ``load_model`` (vllm/v1/executor/uniproc_executor.py,
+    multiproc_executor.py), and the engine then reports the value in its ready
+    response: ``vllm/v1/engine/core_client.py`` syncs
+    ``cache_config.block_size`` back to the frontend. Running the rounding at
+    the end of this same override therefore intercepts exactly the post-load
+    write, at the engine level, with engine and server unable to disagree --
+    unlike a rewrite at the API-server layer.
+
+    Rounding UP keeps the mamba-page coverage (the page only grows, and
+    ``mamba_page_size_padded`` is re-derived below), keeps the kpool indexer
+    alignment whenever that alignment is itself a power of two, and only
+    coarsens scheduling granularity. An odd factor in the kpool alignment
+    (``index_kpool`` not a power of two) makes the two constraints
+    unsatisfiable together; refuse rather than crash mid-serving in
+    ``npu_turboquant_build_decode_tiling``. MLA models are exempt: TurboQuant
+    only re-describes full-attention layers, and an MLA model has none.
+    Non-TurboQuant runs return immediately.
+    """
+    if not turboquant_enabled(vllm_config):
+        return
+    model_config = vllm_config.model_config
+    if model_config is None or getattr(model_config, "use_mla", False):
+        return
+    cache_config = vllm_config.cache_config
+    from vllm_ascend.attention.turboquant_config import TURBOQUANT_KERNEL_BLOCK_SIZE
+    from vllm_ascend.turboquant.layout import decode_block_size_for, hybrid_page_bytes, validate_kpool_alignment
+    from vllm_ascend.turboquant.plan import GQACodec, resolve_gqa
+
+    policy = resolve_gqa(vllm_config)
+    uses_e8 = policy.codec is GQACodec.E8
+    if policy.requires_exact_block_size:
+        # Upstream's post-load alignment sizes attention pages to cover a
+        # recurrent state. These pools are allocated separately here: retain
+        # its recurrent byte budget, but keep the hybrid attention token ABI.
+        cache_config.block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
+        if cache_config.mamba_cache_mode == "align":
+            cache_config.mamba_block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
+        return
+    block_size = cache_config.block_size
+    if block_size is None:
+        return
+    decode_block_size = decode_block_size_for(block_size, uses_e8=uses_e8)
+    if decode_block_size == block_size:
+        return
+    index_kpool = get_sparse_index_kpool(model_config)
+    validate_kpool_alignment(decode_block_size, index_kpool)
+    logger.info(
+        "TurboQuant: rounding attention block size from %d to %d (a power-of-two multiple of 64) "
+        "for the fused decode's tile cursor, after the hybrid mamba-page alignment.",
+        block_size,
+        decode_block_size,
+    )
+    cache_config.block_size = decode_block_size
+    if cache_config.mamba_cache_mode == "align":
+        # Upstream aligned Mamba checkpoints to the pre-rounded block size.
+        # Update both token geometries before cache specs and tables are built.
+        cache_config.mamba_block_size = decode_block_size
+    # The mamba page must stay covered: the attention page just grew, so
+    # re-derive the padded mamba page from the new block size. The existing
+    # padded value is max(old attention page, mamba raw), so max() with it is
+    # max() with the mamba raw page too.
+    from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
+
+    kv_cache_dtype = (
+        model_config.dtype if cache_config.cache_dtype == "auto" else STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
+    )
+    cache_config.mamba_page_size_padded = hybrid_page_bytes(
+        vllm_config, decode_block_size, get_dtype_size(kv_cache_dtype)
+    )
 
 
 class NPUPlatform(Platform):
@@ -466,6 +552,13 @@ class NPUPlatform(Platform):
         key = (use_mla, use_sparse)
         backend_key = (*key, use_compress)
 
+        # The TurboQuant GQA backend selects its cache layout through the
+        # existing quantization mode; keep the backend import lazy.
+        from vllm_ascend.turboquant.capabilities import selects_gqa
+
+        if selects_gqa(backend_key, attn_selector_config):
+            return "vllm_ascend.attention.turboquant_v1.AscendTurboQuantBackend"
+
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
             return "vllm_ascend.attention.fa3_v1.AscendFABackend"
 
@@ -580,6 +673,9 @@ class NPUPlatform(Platform):
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
+        from vllm_ascend.turboquant.config import freeze_launch
+
+        freeze_launch(vllm_config)
 
         # TODO: Remove this memory-saving capture-size override and its ceiling
         # restoration once MC2 is no longer used.
@@ -704,6 +800,13 @@ class NPUPlatform(Platform):
                 assert cache_config.mamba_block_size % cache_config.block_size == 0, (
                     f"mamba_block_size must be a multiple of block_size: {cache_config.block_size}"
                 )
+        # Last, after every upstream phase: upstream's _align_hybrid_block_size
+        # (phase 2 of the super() call) may have raised block_size to a
+        # non-power-of-two the TurboQuant fused decode cannot tile. Runs after
+        # the kv-transfer fixup too: a TurboQuant run never takes that branch
+        # (patch_mamba_config refuses kv-transfer with TurboQuant), so the two
+        # cannot disagree on the final value.
+        _round_block_size_for_turboquant_decode(vllm_config)
 
     @classmethod
     def _validate_indexer_pp_config(cls, vllm_config: VllmConfig) -> None:
@@ -808,6 +911,11 @@ class NPUPlatform(Platform):
         from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
 
         validate_turboquant(vllm_config)
+        _validate_turboquant_config(vllm_config)
+        if turboquant_enabled(vllm_config):
+            from vllm_ascend.turboquant.plan import bind_plan
+
+            bind_plan(vllm_config)
         if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
             assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
 
@@ -824,6 +932,9 @@ class NPUPlatform(Platform):
 
         # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
         _update_compilation_modes(vllm_config, ascend_config)
+
+        # SWA+sink and TurboQuant prefill attention require the piecewise split.
+        _apply_turboquant_graph_mode(vllm_config)
 
         # 7.Recompute cudagraph sizes and setup compile backend (vllm_config).
         _setup_compile_backend(
@@ -1495,6 +1606,233 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
             "(via MultiConnector): a preempted request must not return to the prefill node, "
             "whose recomputed KV loses precision."
         )
+
+
+def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
+    """Constraints of the ``ENABLE_TURBOQUANT`` three-plane GQA KV cache.
+
+    This is the packed 4-bit bring-up path selected by ``ENABLE_TURBOQUANT=1``
+    in :meth:`NPUPlatform.get_attn_backend_cls`, not the
+    ``turboquant_4bit_nc`` cache dtype that ``validate_turboquant`` above
+    checks: the two are unrelated features that share a name.
+
+    The geometry is checked here rather than at cache-init time so a
+    configuration the carve cannot serve fails while the message can still name
+    the reason.
+
+    Hybrid models (full attention plus Gated DeltaNet, e.g. Qwen3.5) are
+    *supported*: their full-attention layers are described by
+    ``AscendTurboQuantAttentionSpec`` and allocated as their own three planes,
+    while the recurrent layers keep the Mamba allocator and the Mamba page
+    untouched. Nothing is interleaved, so nothing has to be rejected.
+    """
+    from vllm_ascend.attention.turboquant_layout import (
+        E8_HEAD_SIZE,
+        E8_BLOCK_SIZES,
+        TURBOQUANT_GROUP,
+        TURBOQUANT_PACK_FACTOR,
+    )
+    from vllm_ascend.attention.turboquant_config import (
+        TURBOQUANT_E8_QUANT_MODE,
+        TURBOQUANT_KERNEL_BLOCK_SIZE,
+        turboquant_mode_name,
+    )
+    from vllm_ascend.turboquant.plan import resolve_gqa
+
+    policy = resolve_gqa(vllm_config)
+    hybrid = policy.uses_exact_cache
+    mode = policy.codec.value
+    if not policy.enabled:
+        if hybrid:
+            raise ValueError("additional_config.turboquant_hybrid requires TurboQuant attention to be enabled")
+        if mode != 0:
+            raise ValueError("TURBOQUANT_QUANT_MODE selects a TurboQuant codebook; also export ENABLE_TURBOQUANT=1")
+        return
+
+    window = policy.precision_window
+    if hybrid:
+        if getattr(vllm_config, "speculative_config", None) is not None:
+            raise ValueError("TurboQuant exact KV cache does not support speculative decoding or MTP")
+        configured_block_size = vllm_config.cache_config.block_size
+        if (
+            policy.requires_exact_block_size
+            and configured_block_size is not None
+            and configured_block_size != TURBOQUANT_KERNEL_BLOCK_SIZE
+        ):
+            raise ValueError(f"TurboQuant exact KV cache requires block_size={TURBOQUANT_KERNEL_BLOCK_SIZE}")
+        parallel = vllm_config.parallel_config
+        if (
+            getattr(parallel, "decode_context_parallel_size", 1) != 1
+            or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+        ):
+            raise ValueError("TurboQuant exact KV cache requires an unsharded context")
+
+    uses_e8 = mode == TURBOQUANT_E8_QUANT_MODE
+    if uses_e8 and not hybrid:
+        from vllm_ascend.attention.turboquant_ops import turboquant_e8_standalone_supported
+
+        from vllm_ascend.turboquant.plan import resolve_plan
+
+        if not resolve_plan(vllm_config).native_e8(turboquant_e8_standalone_supported):
+            raise ValueError(
+                "Standalone TurboQuant E8 requires TURBOQUANT_KERNEL_STAGES=scatter,decode and a rebuilt "
+                "Ascend950 extension providing the E8 scatter and decode operators."
+            )
+        if getattr(vllm_config, "speculative_config", None) is not None:
+            raise ValueError("Standalone TurboQuant E8 does not support speculative decoding or MTP")
+
+    cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "auto")
+    if cache_dtype != "auto":
+        raise ValueError(
+            f"TurboQuant selects its own {turboquant_mode_name(mode)} cache representation; "
+            "pass --kv-cache-dtype auto and select the codebook with TURBOQUANT_QUANT_MODE. "
+            f"Got --kv-cache-dtype {cache_dtype}."
+        )
+
+    model_config = vllm_config.model_config
+    head_size = model_config.get_head_size()
+    if hybrid and model_config.dtype != torch.bfloat16 and not (window and model_config.dtype == torch.float16):
+        raise ValueError("TurboQuant exact KV cache requires a BF16 model; pass --dtype bfloat16")
+    if uses_e8 and (head_size != E8_HEAD_SIZE or model_config.dtype != torch.bfloat16):
+        raise ValueError(f"TurboQuant E8 requires D={E8_HEAD_SIZE} and a BF16 model")
+    if uses_e8 and (
+        vllm_config.parallel_config.decode_context_parallel_size != 1
+        or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
+    ):
+        raise ValueError("TurboQuant E8 requires an unsharded context")
+    if head_size <= 0 or head_size % TURBOQUANT_GROUP:
+        raise ValueError(
+            f"ENABLE_TURBOQUANT=1 needs head_size to be a positive multiple of {TURBOQUANT_GROUP} "
+            f"(the INT8 K0 of one Hadamard factor), but this model has head_size={head_size}."
+        )
+
+    # block_size is still None here when vLLM derives it later (hybrid models
+    # take it from the Mamba page); the carve re-checks what it gets.
+    block_size = vllm_config.cache_config.block_size
+    if uses_e8 and block_size is not None and block_size not in E8_BLOCK_SIZES:
+        raise ValueError(f"TurboQuant E8 requires a block size in {E8_BLOCK_SIZES}, got {block_size}.")
+    if block_size is not None and block_size % TURBOQUANT_PACK_FACTOR:
+        raise ValueError(
+            f"ENABLE_TURBOQUANT=1 packs {TURBOQUANT_PACK_FACTOR} INT4 codes per byte, so block_size "
+            f"must be even, got {block_size}."
+        )
+
+    if vllm_config.kv_transfer_config is not None:
+        # The hybrid connectors (ascend_store, mooncake hybrid/layerwise) move
+        # pages shaped `conv | ssm | padding | K | V`. A TurboQuant page is
+        # `K_packed | V_packed | scales`, which those movers would transfer as
+        # if it were dense K/V: wrong numbers on the consumer, not an error.
+        raise ValueError(
+            "ENABLE_TURBOQUANT=1 does not support KV transfer / disaggregated prefill: the "
+            "connectors assume the dense (or hybrid conv/ssm + K/V) page layout, not the packed "
+            "three-plane one."
+        )
+
+    logger.info("TurboQuant backend selected: %s; kv-cache-dtype=auto", turboquant_mode_name(mode))
+    if window:
+        logger.info(
+            "TurboQuant sliding precision window active: full causal attention, latest %d tokens in %s, "
+            "older KV in %s, eager attention, prefix reuse disabled",
+            window,
+            model_config.dtype,
+            turboquant_mode_name(mode),
+        )
+    elif hybrid:
+        logger.info(
+            "TurboQuant BF16 sink-tail SWA backend active: 128-token sink + two 128-token tail blocks; "
+            "%s compressed history; eager attention, V2 runner, speculative decoding/MTP disabled",
+            turboquant_mode_name(mode),
+        )
+        if uses_e8:
+            logger.info("TurboQuant E8 history ingress uses the device-resident PyTorch codebook search")
+    if getattr(model_config, "is_hybrid", False):
+        logger.info(
+            "TurboQuant on a hybrid model: full-attention layers are allocated as their own "
+            "%s and are kept out of the Mamba "
+            "pages. Pages stay padded to the hybrid common page size. Private layer buffers "
+            "require a reduced block-pool capacity to stay within the KV memory budget.",
+            "two E8 packet planes" if uses_e8 else "three planes (packed K, packed V, fp32 scales)",
+        )
+
+
+def _apply_turboquant_graph_mode(vllm_config: VllmConfig) -> None:
+    """Keep dynamic prefill attention outside FULL graph capture."""
+    from vllm.config import CompilationMode
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
+    from vllm_ascend.attention.turboquant_layout import turboquant_enabled
+
+    compilation_config = vllm_config.compilation_config
+    swa_sink = SwaSinkPrefillConfig.from_vllm_config(vllm_config).enabled
+    turboquant = turboquant_enabled(vllm_config)
+    pass_config = getattr(compilation_config, "pass_config", None)
+    if (
+        (swa_sink or turboquant)
+        and compilation_config.cudagraph_mode
+        in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL)
+        and getattr(pass_config, "fuse_attn_quant", False)
+    ):
+        # Upstream fusion removes the opaque attention split and can promote
+        # PIECEWISE back to FULL when setting up splitting_ops.
+        pass_config.fuse_attn_quant = False
+        logger.warning("Disabling fuse_attn_quant to preserve the SWA+sink/TurboQuant attention split.")
+
+    if not compilation_config.cudagraph_mode.has_full_cudagraphs():
+        return
+
+    if not turboquant:
+        if swa_sink and compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
+            compilation_config.cudagraph_mode = (
+                CUDAGraphMode.FULL_AND_PIECEWISE
+                if compilation_config.mode == CompilationMode.VLLM_COMPILE
+                else CUDAGraphMode.FULL_DECODE_ONLY
+            )
+            logger.warning(
+                "SWA+sink prefill attention runs outside FULL capture; using %s.",
+                compilation_config.cudagraph_mode.name,
+            )
+        return
+
+    from vllm_ascend.attention.turboquant_v1 import turboquant_decode_graph_supported
+    from vllm_ascend.turboquant.plan import resolve_plan
+
+    plan = resolve_plan(vllm_config)
+    if not plan.gqa.uses_exact_cache and turboquant_decode_graph_supported(plan=plan):
+        if compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
+            # FULL also captures prefill/mixed attention, whose host-side work
+            # is intentionally kept outside the graph in the hybrid mode.
+            compilation_config.cudagraph_mode = (
+                CUDAGraphMode.FULL_AND_PIECEWISE
+                if compilation_config.mode == CompilationMode.VLLM_COMPILE
+                else CUDAGraphMode.FULL_DECODE_ONLY
+            )
+            logger.warning(
+                "TurboQuant supports full graph capture for single-token decode only; using %s.",
+                compilation_config.cudagraph_mode.name,
+            )
+        return
+
+    # PIECEWISE needs the piecewise compilation that only VLLM_COMPILE does;
+    # without it there is nothing to split, so the honest fallback is no graph.
+    if compilation_config.mode == CompilationMode.VLLM_COMPILE:
+        downgraded = CUDAGraphMode.PIECEWISE
+    else:
+        downgraded = CUDAGraphMode.NONE
+    if plan.gqa.uses_exact_cache:
+        logger.warning("TurboQuant exact KV rings require eager attention. Using %s.", downgraded.name)
+        compilation_config.cudagraph_mode = downgraded
+        return
+    logger.warning(
+        "TurboQuant full graph capture requires the scatter and decode kernel stages and registered "
+        "scatter, fused decode and decode tiling operators. Falling back from %s to %s.%s",
+        compilation_config.cudagraph_mode.name,
+        downgraded.name,
+        " Attention is split out of the graph there; the rest of the model is still captured."
+        if downgraded == CUDAGraphMode.PIECEWISE
+        else " Pass a compiled mode to keep graph capture for the rest of the model.",
+    )
+    compilation_config.cudagraph_mode = downgraded
 
 
 def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
