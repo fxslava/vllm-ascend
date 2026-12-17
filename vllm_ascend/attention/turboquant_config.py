@@ -133,6 +133,11 @@ def turboquant_precision_window(vllm_config: Any) -> int:
     return min(window, getattr(vllm_config.model_config, "max_model_len", window))
 
 
+def turboquant_e8_precision_enabled(vllm_config: Any) -> bool:
+    """Only packet-based precision windows can use the native E8 block geometry."""
+    return turboquant_quant_mode() == TURBOQUANT_E8_QUANT_MODE and turboquant_precision_window(vllm_config) > 0
+
+
 class TurboQuantKernelStage(str, Enum):
     ROTATE = "rotate"
     QUANTIZE = "quantize"

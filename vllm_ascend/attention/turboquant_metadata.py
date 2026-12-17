@@ -135,11 +135,14 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         self._uses_swa_sink = getattr(kv_cache_spec, "uses_swa_sink", False)
         self._e8_reader_enabled = self._uses_e8 and ops_config.enables(TurboQuantKernelStage.DECODE)
         if self._uses_swa_sink:
-            if kv_cache_spec.block_size != TURBOQUANT_KERNEL_BLOCK_SIZE:
+            window = getattr(kv_cache_spec, "precision_window", 0)
+            if not (window and self._uses_e8) and kv_cache_spec.block_size != TURBOQUANT_KERNEL_BLOCK_SIZE:
                 raise ValueError(f"TurboQuant hybrid attention requires block size {TURBOQUANT_KERNEL_BLOCK_SIZE}")
-            if window := getattr(kv_cache_spec, "precision_window", 0):
+            if window:
+                max_length = vllm_config.model_config.max_model_len
+                self.max_num_blocks_per_req = -(-max_length // kv_cache_spec.block_size)
                 self._precision = PrecisionPlanner(
-                    window, self._max_num_reqs, vllm_config.model_config.max_model_len, device
+                    window, self._max_num_reqs, max_length, device, block_size=kv_cache_spec.block_size
                 )
                 if not self._standalone_e8:
                     if self._uses_e8:
@@ -425,6 +428,8 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         else:
             tables = table.index_select(0, torch.tensor(indices, device=table.device))
             history = lengths[indices]
+        # Padded scheduler tables can exceed the width used to size native scratch.
+        tables = tables[:, : self.max_num_blocks_per_req].contiguous()
         context, _ = self._refresh_context_lens(common, (history - self._precision.window).clamp_min(0))
         fields.update(
             precision_decode_rows=slice(0, tokens)

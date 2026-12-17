@@ -130,10 +130,13 @@ def test_precision_window_fia_on_device(monkeypatch, codec):
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
-@pytest.mark.parametrize("histories,splits", [([0, 1, 65, 129], 1), ([0, 63, 128, 257], 3)])
-def test_native_precision_e8(monkeypatch, histories, splits):
+@pytest.mark.parametrize(
+    "histories,splits,block,window",
+    [([0, 1, 65, 129], 1, 128, 3), ([0, 63, 128, 257], 3, 128, 3), ([63, 65, 1024, 1025], 3, 1024, 73)],
+)
+def test_native_precision_e8(monkeypatch, histories, splits, block, window):
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "2")
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
     monkeypatch.setattr(turboquant_codec, "TURBOQUANT_QUANT_MODE", 2)
-    check_precision_serving(monkeypatch, torch.device("npu"), histories, splits)
+    check_precision_serving(monkeypatch, torch.device("npu"), histories, splits, block, window)

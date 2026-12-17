@@ -71,7 +71,7 @@ from vllm.v1.worker.workspace import init_workspace_manager
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.batch_invariant import init_batch_invariance
-from vllm_ascend.core.kv_cache_interface import AscendTurboQuantAttentionSpec
+from vllm_ascend.core.kv_cache_interface import AscendTurboQuantAttentionSpec, get_e8_mamba_pool
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
     create_kvpp_cache_allocation_plan,
@@ -678,7 +678,9 @@ class NPUWorker(WorkerBase):
         memory whenever more than one group is non-trivial. Scale the
         advertised budget by bytes_per_block / sum(pages) so the engine
         derives a num_blocks (and block pool) small enough for the per-layer
-        buffers to fit.
+        buffers to fit. E8 precision uses packet bytes and, on compact hybrid
+        layouts, one shared recurrent pool. Its physical cost can be lower
+        than the planner's full padded group.
         """
         kv_cache_spec = self.get_kv_cache_spec()
         if not isinstance(kv_cache_spec, dict):
@@ -750,8 +752,9 @@ class NPUWorker(WorkerBase):
         ):
             return available_memory
 
+        state_pool = get_e8_mamba_pool(self.vllm_config, kv_cache_groups)
         bytes_per_block = 0
-        sum_pages = 0
+        sum_pages = state_pool.bytes_per_block if state_pool else 0
         for group in kv_cache_groups:
             group_pages = 0
             for layer_name in group.layer_names:
@@ -761,17 +764,24 @@ class NPUWorker(WorkerBase):
                 else:
                     layer_spec = group_spec
                 group_pages += layer_spec.page_size_bytes
-                sum_pages += layer_spec.page_size_bytes
+                if state_pool and layer_name in state_pool.layer_indices:
+                    continue
+                if isinstance(layer_spec, AscendTurboQuantAttentionSpec):
+                    sum_pages += layer_spec.physical_page_size_bytes
+                else:
+                    sum_pages += layer_spec.page_size_bytes
             bytes_per_block = max(bytes_per_block, group_pages)
-        if bytes_per_block > 0 and sum_pages > bytes_per_block:
+        # A compact state pool plus E8 packets can be smaller than the dense
+        # planner page. Convert bytes in either direction with one integer floor.
+        if bytes_per_block > 0 and (state_pool or sum_pages > bytes_per_block):
             scale = bytes_per_block / sum_pages
             logger.info(
-                "Ascend per-layer KV layout scales the multi-group budget by %.4f "
-                "(%d bytes/block over %d total page bytes) so per-layer "
-                "buffers fit within device memory.",
+                "Ascend KV budget scale %.4f (%d planner bytes/block, %d physical bytes/block, "
+                "%d fixed ring and checkpoint bytes).",
                 scale,
                 bytes_per_block,
                 sum_pages,
+                swa_sink_reserve,
             )
             return available_memory * bytes_per_block // sum_pages
         return available_memory

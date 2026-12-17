@@ -128,7 +128,12 @@ from vllm_ascend.attention.turboquant_ops import (
     load_turboquant_extension,
     turboquant_decode_graph_supported,
 )
-from vllm_ascend.attention.turboquant_precision import PrecisionRequest, chronological, commit_ring
+from vllm_ascend.attention.turboquant_precision import (
+    E8_EVICTION_BATCH_ROWS,
+    PrecisionRequest,
+    chronological,
+    commit_ring,
+)
 from vllm_ascend.attention.turboquant_telemetry import (
     TURBOQUANT_PROFILE_ENV,
     TURBOQUANT_PROFILE_NOTICE,
@@ -534,7 +539,9 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                             for data, scales in (packed[:2], packed[2:])
                         )
                     context = tuple(torch.cat(pair) for pair in zip(prefix, source))
+                    del prefix
                 self._prefill_rows(q, *context, output[rows], metadata.precision_positions)
+                del context
             # A single query needs no chronological reorder. Read its outgoing
             # row before overwriting the same address on the attention stream.
             if count:
@@ -543,9 +550,18 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                     source = tuple(plane[pivot : pivot + 1] for plane in ring)
                 outgoing = (source[0][:count], source[1][:count])
                 if self._uses_e8:
-                    self.adapter.write_e8_slots(
-                        *outgoing, *compressed, request.destinations, emulator, trusted_evictions=True
-                    )
+                    # Bound the encoder's stack, rotation and search inputs even
+                    # for a one-shot prefill. Scatter may end inside a packet.
+                    for begin in range(0, count, E8_EVICTION_BATCH_ROWS):
+                        span = slice(begin, begin + E8_EVICTION_BATCH_ROWS)
+                        self.adapter.write_e8_slots(
+                            outgoing[0][span],
+                            outgoing[1][span],
+                            *compressed,
+                            request.destinations[span],
+                            emulator,
+                            trusted_evictions=True,
+                        )
                 else:
                     self.adapter.reshape_scatter_decode(
                         outgoing[0].contiguous(),

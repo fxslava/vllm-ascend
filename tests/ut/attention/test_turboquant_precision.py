@@ -149,6 +149,35 @@ def test_every_prefix_and_chunk_boundary(monkeypatch, codec, window, length):
     ]
 
 
+@pytest.mark.parametrize("window", [1, 63, 64, 65, 257, 1023, 1024, 1025])
+def test_e8_chunk_evictions_and_packet_ids_after_page_reuse(window):
+    planner = PrecisionPlanner(window, 1, 4096, CPU, block_size=1024)
+    pages = torch.tensor([[5, 1, 4]], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_actual_tokens=130,
+        turboquant_block_table_cpu=pages,
+        turboquant_bf16_slots_cpu=torch.tensor([0]),
+        turboquant_num_blocks=6,
+    )
+
+    def build(start):
+        length = torch.tensor([start + common.num_actual_tokens])
+        queries = torch.tensor([common.num_actual_tokens])
+        return planner.build(common, pages, length, queries, 2, True, True)["precision_requests"][0]
+
+    for physical in ([5, 1, 4], [4, 2, 5]):
+        pages[0] = torch.tensor(physical)
+        chunk = build(window + 959)
+        assert chunk.destinations.tolist() == [physical[i // 1024] * 1024 + i % 1024 for i in range(959, 1089)]
+        next_chunk = build(window + 1089)
+        assert next_chunk.history_length == 1089
+        ids = next_chunk.e8_request.packet_ids
+        assert ids.tolist() == [[(physical[t // 16] * 16 + t % 16) * 2 + h for h in range(2)] for t in range(18)]
+    pages[0, 1] = pages[0, 0]
+    with pytest.raises(ValueError, match="aliased"):
+        build(window + 959)
+
+
 def test_mixed_requests_and_padding():
     planner = PrecisionPlanner(3, 2, 32, CPU)
     pages = torch.tensor([[4], [2]], dtype=torch.int32)
@@ -211,6 +240,9 @@ def test_fp16_reordered_mixed_batch_and_old_token_visibility(monkeypatch):
 @pytest.mark.parametrize("window", [0, 3])
 def test_prefill_writer_independence(monkeypatch, codec, prior, state, window):
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", str(codec))
+    # This one-head test exercises the portable writer even if an earlier
+    # test registered the native four-head LM4 operators.
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
     monkeypatch.setattr(turboquant_v1.AscendAttentionBackendImpl, "forward", _base_method("forward"), raising=False)
     monkeypatch.setattr(turboquant_v1, "notify_kv_cache_written", lambda: None)
@@ -317,6 +349,76 @@ def _cached_rows(cache, pages, length):
     return result
 
 
+def test_large_e8_prefill_bounds_encoder_workspace(monkeypatch):
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "2")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    window, block, count = 73, 1024, 1102
+    with turboquant_digital_twin():
+        backend = make_digital_twin_backend(2, 1, 256)
+        builder = make_digital_twin_metadata_builder(
+            backend, CPU, max_reqs=1, max_len=65536, precision_window=window, block_size=block
+        )
+        packed = make_digital_twin_cache(backend, 3, 1, CPU, block_size=block)[:-2]
+        rings = tuple(torch.empty(1, window, 1, 256, dtype=torch.bfloat16) for _ in range(2))
+        q, k, v = (torch.randn(count, h, 256).bfloat16() for h in (2, 1, 1))
+        pages = torch.tensor([[2, 0]], dtype=torch.int32)
+        prefill = Mock()
+        writer = Mock()
+        monkeypatch.setattr(backend, "_prefill_rows", prefill)
+        monkeypatch.setattr(backend.adapter, "write_e8_slots", writer)
+        run_attention_step(backend, builder, packed + rings, q, k, v, pages, torch.tensor([0]), [count], [count])
+        prefill.assert_called_once()
+        writes = [call.args for call in writer.call_args_list]
+        assert [len(call[0]) for call in writes] == [256, 256, 256, 256, 5]
+        assert all(call[4].data_ptr() % 32 == 0 for call in writes)
+        assert torch.cat([call[4] for call in writes]).tolist() == [*range(2048, 3072), *range(5)]
+        for i, original in enumerate((k, v)):
+            assert torch.equal(torch.cat([call[i] for call in writes]), original[:-window])
+            assert torch.equal(rings[i][0, torch.arange(count - window, count) % window], original[-window:])
+
+
+def test_e8_prefill_crosses_scheduler_page_and_reuses_ring(monkeypatch):
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "2")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    window, block, old, count = 67, 1024, 1023, 5
+    pages = torch.tensor([[2, 0]], dtype=torch.int32)
+    slots = torch.tensor([0])
+    rng = torch.Generator().manual_seed(327)
+    with turboquant_digital_twin():
+        backend = make_digital_twin_backend(2, 1, 256)
+        builder = make_digital_twin_metadata_builder(
+            backend, CPU, max_reqs=1, max_len=2048, precision_window=window, block_size=block
+        )
+        packed = make_digital_twin_cache(backend, 3, 1, CPU, block_size=block)[:-2]
+        for plane in packed:
+            labels = torch.randint(65536, (48, 64, 32), generator=rng).to(torch.uint16)
+            plane.copy_(turboquant_e8.pack_packets(labels, torch.full((48, 64), 0.25)).view_as(plane))
+        exact = tuple(torch.randn(window, 1, 256, generator=rng).bfloat16() for _ in range(2))
+        rings = tuple(t.roll(old % window, dims=0).unsqueeze(0) for t in exact)
+        q, k, v = (torch.randn(count, h, 256, generator=rng).bfloat16() for h in (2, 1, 1))
+        # Decode the prefix and gather the original suffix before any writes.
+        backend._bind_codec_constants(SimpleNamespace(), CPU)
+        prefix = [backend.emulator.inverse_rotate(t).bfloat16() for t in _cached_rows(packed, pages[0], old)]
+        expected_cache = tuple(t.clone() for t in packed)
+        destinations = torch.tensor([3071, 0, 1, 2, 3])
+        turboquant_reference_cache.write_e8_slots(
+            exact[0][:count], exact[1][:count], *expected_cache, destinations, backend.emulator
+        )
+        for start in (old + window, 0):
+            output, meta = run_attention_step(
+                backend, builder, packed + rings, q, k, v, pages, slots, [start + count], [count]
+            )
+            for i in range(count):
+                keys, values = (
+                    (torch.cat((p, e, new[: i + 1])) if start else new[: i + 1]).double().squeeze(1)
+                    for p, e, new in zip(prefix, exact, (k, v))
+                )
+                expected = ((q[i].double() @ keys.T) * backend.scale).softmax(-1) @ values
+                torch.testing.assert_close(output[i].float(), expected.float(), atol=0.01, rtol=0.02)
+            assert meta.precision_requests[0].destinations.tolist() == (destinations.tolist() if start else [])
+            assert all(torch.equal(a, b) for a, b in zip(packed, expected_cache))
+
+
 def _stats_reference(query, key, value, tables, lengths, scratch, output, stats, block, splits, capacity, scale):
     for i, length in enumerate(lengths.tolist()):
         if not length:
@@ -335,26 +437,30 @@ def _stats_reference(query, key, value, tables, lengths, scratch, output, stats,
         output[i].copy_(torch.einsum("ht,thd->hd", scores.softmax(-1), v))
 
 
-def check_precision_serving(monkeypatch, device, histories, splits):
+def check_precision_serving(monkeypatch, device, histories, splits, block=128, window=3):
     # Poison every inactive scale with NaN, including each eviction target.
     # Labels in the inactive tail are random.
-    window, heads, kv_heads = 3, 16, 2
+    heads, kv_heads = 16, 2
     batch = len(histories)
     generator = torch.Generator().manual_seed(127)
     pages = torch.randperm(batch * 3, generator=generator, dtype=torch.int32).view(batch, 3)
     table = pages.to(device)
     backend = make_digital_twin_backend(heads, kv_heads, 256)
-    builder = make_digital_twin_metadata_builder(backend, device, max_reqs=batch, max_len=384, precision_window=window)
+    builder = make_digital_twin_metadata_builder(
+        backend, device, max_reqs=batch, max_len=3 * block, precision_window=window, block_size=block
+    )
+    assert builder.max_num_blocks_per_req == 3
     assert builder._standalone_e8
     if device.type == "npu":
         assert backend.adapter.standalone_e8
-    compressed = make_digital_twin_cache(backend, batch * 3, batch, device)[:-2]
+    compressed = make_digital_twin_cache(backend, batch * 3, batch, device, block_size=block)[:-2]
+    tiles = block // 64
     for plane in compressed:
-        labels = torch.randint(65536, (batch * 3 * 2 * kv_heads, 64, 32), generator=generator).to(torch.uint16)
+        labels = torch.randint(65536, (batch * 3 * tiles * kv_heads, 64, 32), generator=generator).to(torch.uint16)
         scales = torch.full(labels.shape[:2], torch.nan)
         for i, h in enumerate(histories):
             for pos in range(h - 1):
-                packet = (int(pages[i, pos // 128]) * 2 + pos % 128 // 64) * kv_heads
+                packet = (int(pages[i, pos // block]) * tiles + pos % block // 64) * kv_heads
                 scales[packet : packet + kv_heads, pos % 64] = 0.5
         plane.copy_(turboquant_e8.pack_packets(labels, scales).view_as(plane))
     rings = tuple(
@@ -382,6 +488,9 @@ def check_precision_serving(monkeypatch, device, histories, splits):
     assert fields["tq_history_block_table"].data_ptr() == table.data_ptr()
     assert fields["turboquant_workspace"] is builder._workspace
     assert all(r.e8_request is None for r in fields["precision_requests"])
+    for i, (h, request) in enumerate(zip(histories, fields["precision_requests"])):
+        expected = [int(pages[i, (h - 1) // block]) * block + (h - 1) % block] if h else []
+        assert request.destinations.tolist() == expected
     plan = fields["turboquant_decode_plan"]
     assert splits <= plan.num_splits
     fields["turboquant_decode_plan"] = replace(plan, num_splits=splits)
@@ -392,6 +501,7 @@ def check_precision_serving(monkeypatch, device, histories, splits):
     monkeypatch.setattr(backend.adapter, "read_e8_packets", Mock(side_effect=AssertionError))
     out = backend.forward(SimpleNamespace(), q, k, v, compressed + rings, meta, output=torch.empty_like(q))
     decode.assert_called_once()
+    assert decode.call_args.args[8] == block
     stats = meta.precision_decode_stats.cpu()
     for i, h in enumerate(histories):
         cold = _cached_rows(compressed, pages[i], h)
@@ -408,8 +518,18 @@ def check_precision_serving(monkeypatch, device, histories, splits):
         torch.testing.assert_close(actual_lse, scores[:, :h].logsumexp(-1).float(), atol=0.002, rtol=0.002)
 
 
-@pytest.mark.parametrize("histories,splits", [([0, 1, 63, 64], 1), ([65, 127, 128, 129], 3), ([193, 255, 256, 257], 4)])
-def test_batched_precision_contract(monkeypatch, histories, splits):
+@pytest.mark.parametrize(
+    "histories,splits,block,window",
+    [
+        ([0, 1, 63, 64], 1, 128, 3),
+        ([65, 127, 128, 129], 3, 128, 3),
+        ([193, 255, 256, 257], 4, 128, 3),
+        ([63, 64, 65, 129], 1, 64, 7),
+        ([0, 959, 1024, 1025], 3, 1024, 73),
+        ([63, 65, 1023, 1025], 1, 1024, 1031),
+    ],
+)
+def test_batched_precision_contract(monkeypatch, histories, splits, block, window):
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "2")
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
     with turboquant_digital_twin():
@@ -418,7 +538,7 @@ def test_batched_precision_contract(monkeypatch, histories, splits):
         monkeypatch.setattr(turboquant_metadata, "turboquant_aic_capacity", lambda *args: 32)
         monkeypatch.setattr(turboquant_e8, "scratch_bytes", lambda *args: 4096)
         monkeypatch.setattr(turboquant_e8, "decode_with_stats", _stats_reference)
-        check_precision_serving(monkeypatch, CPU, histories, splits)
+        check_precision_serving(monkeypatch, CPU, histories, splits, block, window)
 
 
 def test_native_mixed_prompt_decode_metadata(monkeypatch):

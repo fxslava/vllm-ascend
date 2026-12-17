@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -269,6 +270,97 @@ def test_conversion_is_inert_without_the_environment_switch():
     runner = _make_runner(_specs())
     dense = _dense_spec()
     assert runner._as_turboquant_spec(ATTN, dense) is dense
+
+
+@pytest.mark.parametrize("block,window,requests", [(64, 1, 2), (1024, 73, 3), (1024, 1031, 1)])
+def test_e8_compact_hybrid_allocation_and_recycling(block, window, requests):
+    from vllm_ascend.worker.worker import NPUWorker
+
+    dense = FullAttentionSpec(block_size=block, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
+    page = 4 * 2**20
+    attn = turboquant_cache_spec(
+        dense, page_size_padded=page, quant_mode=2, uses_swa_sink=True, precision_window=window
+    )
+    state = MambaSpec(
+        block_size=block, shapes=((4,), (5,)), dtypes=(torch.bfloat16, torch.float32), page_size_padded=page
+    )
+    specs = {ATTN: attn, ATTN + ".2": attn, **{MAMBA + str(i): state for i in range(6)}}
+    groups = kv_cache_utils._get_kv_cache_groups_uniform_page_size(specs)
+    assert [len(g.layer_names) for g in groups] == [2, 2, 2, 2]
+    runner = _make_runner(specs)
+    runner.max_num_reqs = requests
+    runner._kv_cache_spec_attn_group_iterator = lambda: iter(
+        SimpleNamespace(backend=None, kv_cache_spec=g.kv_cache_spec, layer_names=g.layer_names, kv_cache_group_id=i)
+        for i, g in enumerate(groups)
+    )
+    config = runner.vllm_config
+    config.scheduler_config = SimpleNamespace(max_num_seqs=requests)
+    config.attention_config = SimpleNamespace(hisparse_config=None)
+    config.cache_config.get_resolved_kv_cache_layout = lambda: kv_cache_utils.KVCacheLayout.LBNHC
+    config.cache_config.num_gpu_blocks_override = None
+    config.cache_config.prefix_cache_retention_interval = None
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.model_config = runner.model_config
+    worker.model_runner = runner
+    worker.vllm_config = config
+    worker.get_kv_cache_spec = lambda: specs
+
+    # One physical ID spans two E8 layers and two aligned state slots.
+    per_id = 2 * (block * 544 + 32)
+    rings = 2 * requests * window * 4096
+    available = NUM_BLOCKS * per_id + rings
+    with patch("vllm_ascend.worker.worker.get_kv_cache_groups", return_value=groups):
+        logical = worker._scale_kv_cache_memory_for_multi_group(available)
+        assert logical == NUM_BLOCKS * 2 * page
+        assert worker._scale_kv_cache_memory_for_multi_group(available - 1) // (2 * page) == NUM_BLOCKS - 1
+    planned = kv_cache_utils.get_kv_cache_config_from_groups(config, groups, logical)
+    raw = runner._allocate_kv_cache_tensors(planned)
+    views = runner._reshape_kv_cache_tensors(planned, raw, [block] * len(groups))
+    storage = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for layer in views.values() for t in layer}
+    assert len(storage) == 3 and sum(storage.values()) == available
+    key, value, exact_k, exact_v = views[ATTN]
+    assert key.shape == value.shape == (NUM_BLOCKS, block // 64, 4, 4352)
+    assert exact_k.shape == exact_v.shape == (requests, window, 4, 256)
+    assert key.untyped_storage().nbytes() == NUM_BLOCKS * block * 544 + rings // 2
+    assert raw[MAMBA + "0"].untyped_storage().nbytes() == NUM_BLOCKS * 2 * 32
+    # Different groups may own different IDs of the same state slot. On
+    # reassignment the new owner sees only the recycled page at that ordinal.
+    first, second, third = (views[g.layer_names[0]] for g in groups[1:])
+    first[1][1].fill_(7)
+    second[0][2].fill_(9)
+    third[1][1].fill_(11)
+    assert first[1][1].eq(11).all() and second[0][2].eq(9).all()
+    assert views[groups[1].layer_names[1]][1].eq(0).all()
+    assert all(t.eq(0).all() for t in views[ATTN])
+    key[2, -1].fill_(5)
+    assert second[0][2].eq(9).all() and value.eq(0).all() and exact_k.eq(0).all()
+
+
+@pytest.mark.parametrize("block,pad,required_mib,capacity", [(128, 896, 29008, 26368), (1024, 1024, 4480, 65536)])
+def test_qwen_e8_hybrid_planner_bytes(block, pad, required_mib, capacity):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=65536),
+        cache_config=SimpleNamespace(mamba_cache_mode="align"),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+    )
+    dense = FullAttentionSpec(block_size=block, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
+    attn = turboquant_cache_spec(
+        dense, page_size_padded=pad * 4096, quant_mode=2, uses_swa_sink=True, precision_window=128
+    )
+    state = MambaSpec(
+        block_size=block,
+        shapes=((3, 10240), (48, 128, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+        page_size_padded=pad * 4096,
+        mamba_cache_mode="align",
+    )
+    specs = {**{ATTN + str(i): attn for i in range(16)}, **{MAMBA + str(i): state for i in range(48)}}
+    groups = kv_cache_utils._get_kv_cache_groups_uniform_page_size(specs)
+    assert kv_cache_utils._max_memory_usage_bytes_from_groups(config, groups) == required_mib * 2**20
+    assert kv_cache_utils._estimate_max_model_len_from_groups(config, groups, int(11.61 * 2**30)) == capacity
+    assert attn.physical_page_size_bytes * (65536 // block) == 35_651_584
+    assert attn.swa_sink_reserve_bytes(8) == 4_194_304
 
 
 def test_hybrid_allocation_isolates_turboquant_from_the_mamba_page():

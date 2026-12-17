@@ -125,9 +125,14 @@ def _round_block_size_for_turboquant_decode(vllm_config: VllmConfig) -> None:
     if model_config is None or getattr(model_config, "use_mla", False):
         return
     cache_config = vllm_config.cache_config
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_KERNEL_BLOCK_SIZE, turboquant_hybrid_enabled
+    from vllm_ascend.attention.turboquant_config import (
+        TURBOQUANT_KERNEL_BLOCK_SIZE,
+        turboquant_e8_precision_enabled,
+        turboquant_hybrid_enabled,
+    )
 
-    if turboquant_hybrid_enabled(vllm_config):
+    precision_e8 = turboquant_e8_precision_enabled(vllm_config)
+    if turboquant_hybrid_enabled(vllm_config) and not precision_e8:
         # Upstream's post-load alignment sizes attention pages to cover a
         # recurrent state. These pools are allocated separately here: retain
         # its recurrent byte budget, but keep the hybrid attention token ABI.
@@ -136,6 +141,16 @@ def _round_block_size_for_turboquant_decode(vllm_config: VllmConfig) -> None:
             cache_config.mamba_block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
         return
     block_size = cache_config.block_size
+    if precision_e8:
+        from vllm_ascend.attention.turboquant_layout import E8_MAX_BLOCK_SIZE
+
+        # A larger recurrent state can still use its upstream padded page.
+        # The packet reader and scatter kernel share the same upper bound.
+        if block_size and block_size > E8_MAX_BLOCK_SIZE:
+            cache_config.block_size = E8_MAX_BLOCK_SIZE
+            if cache_config.mamba_cache_mode == "align":
+                cache_config.mamba_block_size = E8_MAX_BLOCK_SIZE
+            return
     if block_size is None or (block_size >= 64 and not block_size & (block_size - 1)):
         return
     decode_block_size = max(64, 1 << (block_size - 1).bit_length())
@@ -1333,7 +1348,11 @@ def _validate_turboquant_config(vllm_config: VllmConfig) -> None:
         if getattr(vllm_config, "speculative_config", None) is not None:
             raise ValueError("TurboQuant exact KV cache does not support speculative decoding or MTP")
         configured_block_size = vllm_config.cache_config.block_size
-        if configured_block_size is not None and configured_block_size != TURBOQUANT_KERNEL_BLOCK_SIZE:
+        if (
+            not (window and mode == TURBOQUANT_E8_QUANT_MODE)
+            and configured_block_size is not None
+            and configured_block_size != TURBOQUANT_KERNEL_BLOCK_SIZE
+        ):
             raise ValueError(f"TurboQuant exact KV cache requires block_size={TURBOQUANT_KERNEL_BLOCK_SIZE}")
         parallel = vllm_config.parallel_config
         if (

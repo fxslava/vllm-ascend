@@ -154,6 +154,7 @@ def test_private_qwen_layers_fit_worker_budget_and_bind_only_live_bf16_pages(qua
         "turboquant_carve_planes": turboquant_layout.turboquant_carve_planes,
         "turboquant_plane_views": turboquant_layout.turboquant_plane_views,
         "requires_padded_page_layout": lambda _: False,
+        "get_e8_mamba_pool": lambda *_: None,
         "is_deepseek_v41_cache": lambda _: False,
         "is_glm5_next_cache_spec": lambda _: False,
         "get_layers_from_vllm_config": lambda *_: {},
@@ -200,7 +201,8 @@ def test_private_qwen_layers_fit_worker_budget_and_bind_only_live_bf16_pages(qua
     worker.model_runner = runner
     worker.get_kv_cache_spec = lambda: specs
 
-    available_bytes = num_blocks * common_page_size * len(groups) + reserve
+    attention_bytes = spec.real_page_size_bytes if quant_mode and window else common_page_size
+    available_bytes = num_blocks * (common_page_size + attention_bytes) + reserve
     assert worker._scale_kv_cache_memory_for_multi_group(available_bytes) == num_blocks * common_page_size
     with pytest.raises(ValueError, match="available KV cache budget"):
         worker._scale_kv_cache_memory_for_multi_group(reserve - 1)

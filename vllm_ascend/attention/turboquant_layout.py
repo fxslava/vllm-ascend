@@ -59,6 +59,8 @@ TURBOQUANT_SCALE_DTYPE_SIZE: Final[int] = 4
 TURBOQUANT_E8_QUANT_MODE: Final[int] = 2
 E8_HEAD_SIZE: Final[int] = 256
 E8_PACKET_ROWS: Final[int] = 64
+# Native e8_decode::valid_block_size accepts powers of two up to this limit.
+E8_MAX_BLOCK_SIZE: Final[int] = 1024
 E8_PACK_FACTOR: Final[int] = 4
 E8_LABELS_PER_ROW: Final[int] = E8_HEAD_SIZE // 8
 E8_LABEL_ROW_BYTES: Final[int] = E8_LABELS_PER_ROW * 2

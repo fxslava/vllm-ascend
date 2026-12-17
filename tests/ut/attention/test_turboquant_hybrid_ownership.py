@@ -51,7 +51,9 @@ class _FullAttentionSpec(_AttentionSpec):
 
 
 class _TurboQuantSpec(_FullAttentionSpec):
-    pass
+    @property
+    def physical_page_size_bytes(self):
+        return self.page_size_bytes
 
 
 class _MambaSpec(SimpleNamespace):
@@ -147,6 +149,7 @@ def hybrid_pool(request):
         "is_deepseek_v41_cache": lambda _: False,
         "is_glm5_next_cache_spec": lambda _: False,
         "requires_padded_page_layout": lambda _: False,
+        "get_e8_mamba_pool": lambda *_: None,
         "get_layers_from_vllm_config": lambda *_: {},
         "get_layerwise_reuse_config": lambda _: None,
         "get_kv_cache_tensor_layers": lambda descriptor: descriptor.layers,

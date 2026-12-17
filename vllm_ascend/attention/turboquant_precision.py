@@ -14,6 +14,9 @@ from vllm_ascend.attention.turboquant_config import TURBOQUANT_KERNEL_BLOCK_SIZE
 from vllm_ascend.attention.turboquant_e8 import E8RequestPlan, prepare_batch
 
 _E8_SLOT_ALIGNMENT = 4  # Native scatter requires 32-byte alignment for int64 mappings.
+# At four D256 KV heads this bounds each FP32 K/V rotation buffer to 2 MiB.
+# Every subspan of the eviction map must start on a DMA boundary.
+E8_EVICTION_BATCH_ROWS = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,8 +35,16 @@ class PrecisionRequest:
 class PrecisionPlanner:
     """Share one eviction map and position vector across all layers of the group."""
 
-    def __init__(self, window: int, max_requests: int, max_length: int, device: torch.device):
+    def __init__(
+        self,
+        window: int,
+        max_requests: int,
+        max_length: int,
+        device: torch.device,
+        block_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE,
+    ):
         self.window = window
+        self.block_size = block_size
         self.max_requests = max_requests
         self.positions = torch.arange(max_length, dtype=torch.int32, device=device)
         self.logged = set()
@@ -54,10 +65,12 @@ class PrecisionPlanner:
         slots = common.turboquant_bf16_slots_cpu
         if any(t is None or t.device.type != "cpu" for t in (pages, slots, lengths, queries)):
             raise ValueError("Precision window needs CPU scheduler mirrors")
-        block = TURBOQUANT_KERNEL_BLOCK_SIZE
+        block = self.block_size
         capacity = common.turboquant_num_blocks
-        if not 0 < capacity <= (torch.iinfo(torch.int32).max + 1) // block:
-            raise ValueError("Precision window cache exceeds int32 slot range")
+        max_ids = torch.iinfo(torch.int32).max + 1
+        # E8 has int32 page IDs and int64 physical token offsets.
+        if not 0 < capacity <= (max_ids if e8 else max_ids // block):
+            raise ValueError("Precision window cache exceeds its addressable slot range")
         spans = []
         # Construct one compact map from the host mirror, shared by every
         # layer. Avoid launching index arithmetic for each decode request.
@@ -91,7 +104,12 @@ class PrecisionPlanner:
             read_length = old if prefill else history
             width = (history + block - 1) // block
             physical = pages[i, :width].tolist()
-            if len(set(physical)) != width or any(p in used_pages or not 0 <= p < capacity for p in physical):
+            if (
+                i >= table.shape[0]
+                or width > table.shape[1]
+                or len(set(physical)) != width
+                or any(p in used_pages or not 0 <= p < capacity for p in physical)
+            ):
                 raise ValueError("Invalid or aliased precision history block")
             used_pages.update(physical)
             # Reuse the runner's device block table. Only [old, history) changes owner.

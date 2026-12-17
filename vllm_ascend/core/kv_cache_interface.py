@@ -13,6 +13,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, Slid
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
+    KVCacheGroupSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
@@ -25,7 +26,9 @@ from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm_ascend.attention.turboquant_hybrid_cache import SWA_SINK_BF16_BLOCKS, SWA_SINK_BLOCK_SIZE
 from vllm_ascend.attention.turboquant_layout import (
     E8_LABEL_ROW_BYTES,
+    E8_MAX_BLOCK_SIZE,
     E8_PACK_FACTOR,
+    E8_PACKET_ROWS,
     TURBOQUANT_E8_QUANT_MODE,
     TURBOQUANT_GM_BURST_BYTES,
     TURBOQUANT_PACK_FACTOR,
@@ -487,12 +490,15 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
         allowed_dtypes = (
             (torch.bfloat16, torch.float16) if self.precision_window and not self.uses_e8 else (torch.bfloat16,)
         )
-        if self.uses_swa_sink and (
-            self.block_size != SWA_SINK_BLOCK_SIZE
-            or self.dtype not in allowed_dtypes
-            or self.head_size_v != self.head_size
-        ):
-            raise ValueError("TurboQuant exact caching requires 128-token blocks and compatible floating K/V sizes")
+        if self.uses_swa_sink:
+            if self.dtype not in allowed_dtypes or self.head_size_v != self.head_size:
+                raise ValueError("TurboQuant exact caching requires compatible floating K/V sizes")
+            if self.uses_e8 and self.precision_window:
+                block = self.block_size
+                if not E8_PACKET_ROWS <= block <= E8_MAX_BLOCK_SIZE or block & (block - 1):
+                    raise ValueError("E8 precision requires a power-of-two block size from 64 to 1024")
+            elif self.block_size != SWA_SINK_BLOCK_SIZE:
+                raise ValueError("TurboQuant exact caching requires 128-token blocks")
         if self.swa_sink_checkpoint_pages < 0 or (self.swa_sink_checkpoint_pages and not self.uses_swa_sink):
             raise ValueError("TurboQuant sink checkpoints require a sink/tail cache")
         if self.uses_e8:
@@ -548,6 +554,11 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
         return self.payload_bytes + self.scale_plane_bytes
 
     @property
+    def physical_page_size_bytes(self) -> int:
+        """A private E8 packet allocation does not need the planner's hybrid padding."""
+        return self.real_page_size_bytes if self.uses_e8 and self.precision_window else self.page_size_bytes
+
+    @property
     def unpadded_page_size_bytes(self) -> int:
         # FullAttentionSpec would size the page from the unpacked head size and
         # add a second scale budget for a per-token-head quant mode. Both planes
@@ -593,6 +604,50 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
             swa_sink_checkpoint_pages=first.swa_sink_checkpoint_pages,
             precision_window=first.precision_window,
         )
+
+
+@dataclass(frozen=True)
+class E8MambaPool:
+    """Recurrent portion of a compact, group-overlaid hybrid block pool."""
+
+    layer_indices: dict[str, int]
+    page_size_bytes: int
+
+    @property
+    def bytes_per_block(self) -> int:
+        return (max(self.layer_indices.values()) + 1) * self.page_size_bytes
+
+
+def get_e8_mamba_pool(config: VllmConfig, groups: list[KVCacheGroupSpec]) -> E8MambaPool | None:
+    """Use the same physical page geometry in budget calculation and allocation.
+
+    The scheduler owns a single ID space. Mamba groups can overlay the same
+    layer ordinal because each ID belongs to one group at a time. E8 planes
+    must remain private since their storage order does not preserve that stride.
+    """
+    indices = {}
+    state = None
+    has_e8 = False
+    for group in groups:
+        spec = group.kv_cache_spec
+        if type(spec) is MambaSpec:
+            if state is not None and spec != state:
+                return None
+            state = spec
+            indices.update((name, i) for i, name in enumerate(group.layer_names))
+        elif isinstance(spec, AscendTurboQuantAttentionSpec) and spec.uses_e8 and spec.precision_window:
+            has_e8 = True
+        else:
+            return None
+    if not has_e8 or not indices or state is None or config.kv_transfer_config is not None:
+        return None
+    layout = config.cache_config.get_resolved_kv_cache_layout()
+    if not (layout.is_layer_compact and layout.is_block_compact):
+        return None
+    # State views use byte strides. Keep every page burst-aligned even when
+    # the last state component is shorter than a burst.
+    stride = cdiv(state.real_page_size_bytes, TURBOQUANT_GM_BURST_BYTES) * TURBOQUANT_GM_BURST_BYTES
+    return E8MambaPool(indices, stride)
 
 
 def turboquant_cache_spec(

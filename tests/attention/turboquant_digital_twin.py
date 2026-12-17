@@ -313,6 +313,7 @@ def make_digital_twin_metadata_builder(
     max_reqs: int,
     max_len: int,
     precision_window: int = 0,
+    block_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE,
 ) -> AscendTurboQuantMetadataBuilder:
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=max_reqs, max_num_batched_tokens=max_reqs * max_len),
@@ -322,7 +323,7 @@ def make_digital_twin_metadata_builder(
     spec = SimpleNamespace(
         num_kv_heads=backend.num_kv_heads,
         head_size=backend.head_size,
-        block_size=TURBOQUANT_KERNEL_BLOCK_SIZE,
+        block_size=block_size,
         precision_window=precision_window,
         uses_swa_sink=True,
         uses_e8=backend._uses_e8,
@@ -335,9 +336,10 @@ def make_digital_twin_metadata_builder(
         return AscendTurboQuantMetadataBuilder(spec, ["attention"], config, device)
 
 
-def make_digital_twin_cache(backend, num_blocks: int, max_reqs: int, device: torch.device):
+def make_digital_twin_cache(
+    backend, num_blocks: int, max_reqs: int, device: torch.device, *, block_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE
+):
     """Create the backend's compressed planes and three BF16 pages per slot."""
-    block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
     heads, head_size = backend.num_kv_heads, backend.head_size
     if backend._uses_e8:
         packed = e8_cache_shape(num_blocks, block_size, heads, head_size)

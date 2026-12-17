@@ -76,8 +76,19 @@ prefill compute.
 
 ## Compatibility and diagnostics
 
-Use causal decoder full-attention layers with the v1 runner, unsharded
-contexts, and 128-token cache blocks. Model-native sliding-window layers
+Use causal decoder full-attention layers with the v1 runner and unsharded
+contexts. INT4 and LM4 use 128-token cache blocks. E8 precision supports
+64, 128, 256, 512 and 1024 tokens per scheduler block. A 1024-token block
+contains 16 packets of 64 rows per head in each plane. The window can end
+anywhere in a packet and can be larger than a block.
+
+On hybrid models the planner retains a common logical page size. The worker
+charges E8 packet bytes separately from the recurrent state. With a compact
+layer and block layout, identical GDN groups share a pool indexed by physical
+block ID and layer ordinal. The worker logs both bytes per ID and the fixed
+ring reserve. The reported planner budget includes this conversion.
+
+Model-native sliding-window layers
 are outside this policy. Speculative decoding, MTP, KV transfer, ALiBi,
 learnable sinks and soft caps are unsupported. E8 requires BF16 and head
 size 256. FP16 uses the portable INT4/LM4 path with native stages disabled.

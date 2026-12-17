@@ -300,6 +300,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
     AscendTurboQuantAttentionSpec,
+    get_e8_mamba_pool,
     get_kv_cache_compression_ratio,
     get_storage_block_size,
     requires_padded_page_layout,
@@ -4798,37 +4799,24 @@ class NPUModelRunner(GPUModelRunner):
         return type(spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(self.vllm_config)
 
     def _as_turboquant_spec(self, layer_name: str, spec: KVCacheSpec) -> KVCacheSpec:
-        """Re-describe a dense full-attention layer's cache for the 4-bit layout.
+        """Re-describe a dense full-attention layer's cache for the packed layout.
 
         vLLM hands dense layers a ``FullAttentionSpec`` sized from the unpacked
-        head size, which over-allocates the packed cache about fourfold and has
-        no concept of the fp32 scale plane at all.
+        head size. The packed cache holds INT4 and a separate scale plane or
+        E8 packets with embedded FP32 scales.
         :class:`AscendTurboQuantAttentionSpec` budgets both packed planes and
         the scales, so the block allocator sizes pages from what the backend
         actually writes -- and the spec *type* is what routes the layer to the
-        three-plane carve instead of the dense K/V split or a hybrid flat
-        buffer.
+        appropriate packed planes.
 
         Anything that is not a plain full-attention layer is returned
         unchanged: TurboQuant has no MLA, sparse or compressed variant (the
         backend selection in ``NPUPlatform.get_attn_backend_cls`` refuses those
         outright) and it refuses sliding-window attention.
 
-        Hybrid models keep one page size across every KV cache group:
-        ``patch_mamba_config`` pads the Mamba page to the dense attention page
-        and vLLM's uniform-page-size grouping requires the two to stay equal.
-        A packed page is about four times smaller, so in a hybrid model the
-        TurboQuant page is padded back up to the dense page: the three planes
-        are carved from the head of it and the tail is unused. That is the
-        price of isolation -- the Gated DeltaNet layers keep their own pages and
-        their own allocator, the TurboQuant layers keep their own three planes,
-        and nothing has to interleave a packed plane with a recurrent state.
-        A dense (non-hybrid) model is not padded and keeps the full capacity
-        gain. Sink/tail mode also pads to a larger recurrent page when needed
-        to keep 128-token attention blocks. Making the hybrid page smaller means deriving
-        ``attn_block_size`` / ``mamba_page_size_padded`` from the packed page in
-        ``patch/platform/patch_mamba_config.py``, which changes the scheduler's
-        block size for the whole model and is deliberately not done here.
+        The hybrid planner needs a common logical page size. E8 precision
+        allocates its private packet planes using physical_page_size_bytes.
+        The worker accounts separately for the recurrent pool and exact rings.
         """
         if not turboquant_enabled():
             return spec
@@ -4844,9 +4832,7 @@ class NPUModelRunner(GPUModelRunner):
         checkpoint_pages = self.scheduler_config.max_num_seqs if checkpoints else 0
         page_size_padded = dense_page_size_bytes if self.model_config.is_hybrid else None
         if uses_swa_sink and page_size_padded is not None:
-            # The uniform-page planner can increase the block size to match
-            # a larger recurrent page. Match its byte budget up front so the
-            # 128-token sink/tail geometry survives that grouping step.
+            # Keep the scheduler's block size through uniform-page grouping.
             page_size_padded = max(page_size_padded, self.cache_config.mamba_page_size_padded or 0)
         converted = turboquant_cache_spec(
             spec,
@@ -4919,7 +4905,7 @@ class NPUModelRunner(GPUModelRunner):
         plus a scale plane) without changing how Mamba layers are allocated.
         """
         uses_swa_sink = getattr(spec, "uses_swa_sink", False)
-        packed_buffer = buffer[: num_blocks * spec.page_size_bytes] if uses_swa_sink else buffer
+        packed_buffer = buffer[: num_blocks * spec.physical_page_size_bytes] if uses_swa_sink else buffer
         try:
             packed = turboquant_carve_planes(
                 packed_buffer,
@@ -5403,6 +5389,15 @@ class NPUModelRunner(GPUModelRunner):
                     start : start + layer_size
                 ]
 
+        state_pool = get_e8_mamba_pool(self.vllm_config, kv_cache_config.kv_cache_groups)
+        if state_pool:
+            layer_bytes = kv_cache_config.num_blocks * state_pool.page_size_bytes
+            backing = self._allocate_int8_cache_tensor(
+                kv_cache_config.num_blocks * state_pool.bytes_per_block, alignment
+            )
+            for name, index in state_pool.layer_indices.items():
+                kv_cache_raw_tensors[name] = backing[index * layer_bytes : (index + 1) * layer_bytes]
+
         # The standardized main descriptors all refer to the same backing
         # allocation. Ascend attention and Mamba backends still require
         # contiguous per-layer tensors, which the default layer/block-compact
@@ -5412,8 +5407,8 @@ class NPUModelRunner(GPUModelRunner):
             not is_dsv4_main
             and not uses_padded_page_layout
             # TurboQuant's contiguous K/V/scale planes do not preserve the
-            # scheduler page stride of an overlaid Mamba region. Keep all
-            # layers private; the worker scales the planner budget for this.
+            # scheduler page stride of an overlaid Mamba region. Only the
+            # recurrent groups can share the backing above.
             and not any(isinstance(spec, AscendTurboQuantAttentionSpec) for spec in layer_kv_cache_spec.values())
             and (self.hybrid_with_attn_and_mamba
                  or is_step_model)
@@ -5498,11 +5493,13 @@ class NPUModelRunner(GPUModelRunner):
                             and layer_name_inner not in strided_attention_cache_layers
                         ):
                             continue
-                        layer_size = (
-                            kv_cache_config.num_blocks
-                            * layer_kv_cache_spec[layer_name_inner].page_size_bytes
-                        )
                         inner_spec = layer_kv_cache_spec[layer_name_inner]
+                        page_bytes = (
+                            inner_spec.physical_page_size_bytes
+                            if isinstance(inner_spec, AscendTurboQuantAttentionSpec)
+                            else inner_spec.page_size_bytes
+                        )
+                        layer_size = kv_cache_config.num_blocks * page_bytes
                         if getattr(inner_spec, "uses_swa_sink", False):
                             layer_size += inner_spec.swa_sink_reserve_bytes(self.max_num_reqs)
                         if self.vllm_config.kv_transfer_config is None:
@@ -5588,7 +5585,7 @@ class NPUModelRunner(GPUModelRunner):
                         # stay inside the allocation the cache manager sized,
                         # so they are no longer a side tensor the block
                         # accounting cannot see.
-                        layer_size = kv_cache_config.num_blocks * current_kv_cache_spec.page_size_bytes
+                        layer_size = kv_cache_config.num_blocks * current_kv_cache_spec.physical_page_size_bytes
                         if getattr(current_kv_cache_spec, "uses_swa_sink", False):
                             layer_size += current_kv_cache_spec.swa_sink_reserve_bytes(self.max_num_reqs)
                         planes = self._carve_turboquant_planes(
@@ -5751,6 +5748,7 @@ class NPUModelRunner(GPUModelRunner):
         """
         kv_caches: dict[str, torch.Tensor] = {}
         layer_kv_cache_spec = self._get_layer_kv_cache_specs(kv_cache_config)
+        state_pool = get_e8_mamba_pool(self.vllm_config, kv_cache_config.kv_cache_groups)
         if any(getattr(spec, "uses_swa_sink", False) for spec in layer_kv_cache_spec.values()):
             self._turboquant_swa_sink_slots = TurboQuantSwaSinkSlots(self.max_num_reqs)
             self._turboquant_swa_sink_plane_ptrs: set[int] = set()
@@ -5816,7 +5814,10 @@ class NPUModelRunner(GPUModelRunner):
                     except ValueError as error:
                         raise ValueError(f"{layer_name}: {error}") from error
                     if uses_swa_sink:
-                        if kernel_block_size != SWA_SINK_BLOCK_SIZE:
+                        if current_kv_cache_spec.precision_window and current_kv_cache_spec.uses_e8:
+                            if kernel_block_size != current_kv_cache_spec.block_size:
+                                raise ValueError("Precision E8 block tables must address whole scheduler blocks")
+                        elif kernel_block_size != SWA_SINK_BLOCK_SIZE:
                             raise ValueError("TurboQuant exact KV cache requires 128-token kernel blocks")
                         slots_per_request = 1 if current_kv_cache_spec.precision_window else SWA_SINK_BF16_BLOCKS
                         exact_page_count = slots_per_request * self.max_num_reqs
@@ -6373,6 +6374,15 @@ class NPUModelRunner(GPUModelRunner):
                 elif isinstance(current_kv_cache_spec, MambaSpec):
                     raw_tensor = kv_cache_raw_tensors[layer_name]
                     assert raw_tensor is not None
+                    if state_pool and layer_name in state_pool.layer_indices:
+                        assert raw_tensor.numel() == kv_cache_config.num_blocks * state_pool.page_size_bytes
+                        kv_caches[layer_name] = self._adjust_kv_layout(
+                            raw_tensor,
+                            [(kv_cache_config.num_blocks, *shape) for shape in current_kv_cache_spec.shapes],
+                            current_kv_cache_spec.dtypes,
+                            state_pool.page_size_bytes,
+                        )
+                        continue
                     assert raw_tensor.numel() % current_kv_cache_spec.page_size_bytes == 0
                     num_blocks = raw_tensor.numel() // current_kv_cache_spec.page_size_bytes
                     assert num_blocks >= kv_cache_config.num_blocks

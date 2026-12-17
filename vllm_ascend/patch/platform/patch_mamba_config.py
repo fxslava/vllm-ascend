@@ -74,7 +74,11 @@ def verify_and_update_config(cls, vllm_config) -> None:
 
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
-    from vllm_ascend.attention.turboquant_config import TURBOQUANT_KERNEL_BLOCK_SIZE, turboquant_hybrid_enabled
+    from vllm_ascend.attention.turboquant_config import (
+        TURBOQUANT_KERNEL_BLOCK_SIZE,
+        turboquant_e8_precision_enabled,
+        turboquant_hybrid_enabled,
+    )
     from vllm_ascend.utils import turboquant_enabled
 
     # Read once: the kpool block-size alignment below and the cache-mode
@@ -82,7 +86,7 @@ def verify_and_update_config(cls, vllm_config) -> None:
     # does not change in between.
     turboquant_active = turboquant_enabled(vllm_config)
     hybrid_turboquant = turboquant_active and turboquant_hybrid_enabled(vllm_config)
-    if hybrid_turboquant:
+    if hybrid_turboquant and not turboquant_e8_precision_enabled(vllm_config):
         cache_config.block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
     index_kpool = _get_sparse_index_kpool(model_config)
     if index_kpool is not None:

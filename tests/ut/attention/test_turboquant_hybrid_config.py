@@ -327,6 +327,36 @@ def test_hybrid_never_uses_full_capture_even_when_native_decode_is_registered(mo
     assert config.compilation_config.cudagraph_mode == (_GraphMode.PIECEWISE if compiled else _GraphMode.NONE)
 
 
+@pytest.mark.parametrize("initial,expected", [(64, 64), (128, 128), (896, 1024), (1024, 1024), (1664, 1024)])
+def test_e8_precision_preserves_scheduler_geometry(monkeypatch, initial, expected):
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "2")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    if "vllm.utils.torch_utils" not in sys.modules:
+        utils = ModuleType("vllm.utils.torch_utils")
+        utils.STR_DTYPE_TO_TORCH_DTYPE = {}
+        utils.get_dtype_size = lambda dtype: dtype.itemsize
+        monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils", utils)
+    config = _engine_config()
+    config.model_config.get_num_kv_heads = lambda _: 4
+    config.additional_config = {"swa_sink_prefill": {"enabled": True, "swa_window": 73}}
+    config.cache_config = SimpleNamespace(
+        block_size=initial,
+        mamba_block_size=initial,
+        mamba_page_size_padded=initial * 4096,
+        mamba_cache_mode="align",
+        cache_dtype="auto",
+    )
+    _platform_function(
+        "_round_block_size_for_turboquant_decode",
+        turboquant_enabled=lambda _: True,
+        get_sparse_index_kpool=lambda _: None,
+    )(config)
+    assert config.cache_config.block_size == config.cache_config.mamba_block_size == expected
+    assert config.cache_config.mamba_page_size_padded == max(initial, expected) * 4096
+    _platform_function("_validate_turboquant_config")(config)
+
+
 def test_late_mamba_page_alignment_keeps_128_token_attention_blocks():
     config = _engine_config()
     config.cache_config.block_size = 896
@@ -338,8 +368,12 @@ def test_late_mamba_page_alignment_keeps_128_token_attention_blocks():
     assert config.cache_config.mamba_page_size_padded == 896 * 4096
 
 
-def test_qwen_hybrid_preserves_aligned_recurrent_prefix_checkpoints(monkeypatch):
+@pytest.mark.parametrize("mode,block", [(0, 128), (2, 1024)])
+def test_qwen_hybrid_preserves_aligned_recurrent_prefix_checkpoints(monkeypatch, mode, block):
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", str(mode))
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
     config = _engine_config()
+    config.cache_config.block_size = block
     config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
     config.speculative_config = None
     config.cache_config.enable_prefix_caching = True
@@ -358,4 +392,4 @@ def test_qwen_hybrid_preserves_aligned_recurrent_prefix_checkpoints(monkeypatch)
     update(None, config)
     assert config.cache_config.enable_prefix_caching
     assert config.cache_config.mamba_cache_mode == "align"
-    assert config.cache_config.mamba_block_size == config.cache_config.block_size == 128
+    assert config.cache_config.mamba_block_size == config.cache_config.block_size == block
