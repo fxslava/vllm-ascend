@@ -242,7 +242,7 @@ def test_bound_runtime_survives_engine_switch(monkeypatch, codec, block):
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "0")
     monkeypatch.setenv("TURBOQUANT_FIA_VERSION", "auto")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS", "0")
-    config.additional_config.clear()
+    config.additional_config.pop("swa_sink_prefill")
     assert bind_plan(engine()).gqa.codec is GQACodec.UNIFORM
     assert resolve_plan(config) is plan
     assert SwaSinkPrefillConfig.from_vllm_config(config) is plan.prefill
@@ -331,7 +331,7 @@ def test_explicit_plan_never_reads_another_launch(monkeypatch, legacy):
     engine_config = engine(turboquant_legacy_sink_tail=legacy)
     plan = bind_plan(engine_config)
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "invalid")
-    engine_config.additional_config.clear()
+    engine_config.additional_config.pop("turboquant_legacy_sink_tail")
     plan.validate_dispatch(precision=False, sink_tail=legacy)
     with pytest.raises(ValueError, match="retention policy"):
         plan.validate_dispatch(precision=True, sink_tail=legacy)
@@ -358,6 +358,6 @@ def test_serialized_engine_snapshot_preserves_plan(monkeypatch):
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
     restored = pickle.loads(payload)
     assert resolve_plan(restored) == plan
-    assert resolve_plan(restored) is restored._ascend_turboquant_plan
+    assert resolve_plan(restored) is resolve_plan(restored)
     assert resolve_plan(restored).ops.uses_e8
     assert turboquant_precision_window(restored) == 96

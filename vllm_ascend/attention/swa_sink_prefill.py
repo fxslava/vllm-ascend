@@ -8,7 +8,7 @@ from typing import Any
 import torch
 
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import TURBOQUANT_E8_QUANT_MODE
-from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
+from vllm_ascend.quantization.turboquant_launch import bound_plan, turboquant_enabled
 
 SWA_SINK_PREFILL_CONFIG_KEY = "swa_sink_prefill"
 SWA_SINK_PREFILL_TILE_ROWS = 128
@@ -41,7 +41,7 @@ class SwaSinkPrefillConfig:
 
     @classmethod
     def from_vllm_config(cls, config: Any, *, gqa_enabled: bool | None = None) -> SwaSinkPrefillConfig:
-        prefill = getattr(getattr(config, "_ascend_turboquant_plan", None), "prefill", None)
+        prefill = getattr(bound_plan(config), "prefill", None)
         if isinstance(prefill, cls):
             return prefill
         if gqa_enabled is None:

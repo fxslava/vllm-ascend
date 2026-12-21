@@ -12,7 +12,7 @@ from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_E8_QUANT_MODE as TURBOQUANT_E8_QUANT_MODE,
 )
-from vllm_ascend.quantization.turboquant_launch import LaunchConfig, resolve_launch, turboquant_quant_mode
+from vllm_ascend.quantization.turboquant_launch import LaunchConfig, bound_plan, resolve_launch, turboquant_quant_mode
 
 TURBOQUANT_PI_SEED: Final[int] = 0x5F3759DF
 
@@ -106,7 +106,7 @@ TURBOQUANT_HYBRID_CONFIG_KEY: Final[str] = "turboquant_hybrid"
 
 def turboquant_hybrid_enabled(vllm_config: Any, prefill: SwaSinkPrefillConfig | None = None) -> bool:
     """Whether the worker needs request-private exact KV storage."""
-    policy = getattr(getattr(vllm_config, "_ascend_turboquant_plan", None), "gqa", None)
+    policy = getattr(bound_plan(vllm_config), "gqa", None)
     if isinstance(getattr(policy, "uses_exact_cache", None), bool):
         return policy.uses_exact_cache
     additional_config = getattr(vllm_config, "additional_config", None)
@@ -125,7 +125,7 @@ def turboquant_hybrid_enabled(vllm_config: Any, prefill: SwaSinkPrefillConfig | 
 
 def turboquant_precision_window(vllm_config: Any) -> int:
     """Resolve the live ring size, clipping the allocation to the context limit."""
-    policy = getattr(getattr(vllm_config, "_ascend_turboquant_plan", None), "gqa", None)
+    policy = getattr(bound_plan(vllm_config), "gqa", None)
     if isinstance(getattr(policy, "precision_window", None), int):
         return policy.precision_window
     if not turboquant_hybrid_enabled(vllm_config) or vllm_config.additional_config.get("turboquant_legacy_sink_tail"):

@@ -36,7 +36,7 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
-from vllm_ascend.quantization.turboquant_launch import TURBOQUANT_CACHE_DTYPE
+from vllm_ascend.quantization.turboquant_launch import TURBOQUANT_CACHE_DTYPE, TURBOQUANT_SNAPSHOT_KEYS
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -2075,6 +2075,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # where extra="forbid" can reject unknown options.
     _NON_USER_INPUT_KEYS = {
         # control-flow flag (singleton/cache refresh), not a configuration field
+        *TURBOQUANT_SNAPSHOT_KEYS,
         "swa_sink_prefill",
         "turboquant_hybrid",
         "turboquant_legacy_sink_tail",

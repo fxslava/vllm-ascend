@@ -2,7 +2,10 @@
 
 import sys
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
+
+import msgspec
 
 from vllm_ascend import envs
 
@@ -40,14 +43,64 @@ class LaunchConfig:
         )
 
 
+_LAUNCH_KEY = "_ascend_turboquant_launch"
+_PLAN_KEY = "_ascend_turboquant_plan"
+TURBOQUANT_SNAPSHOT_KEYS = (_LAUNCH_KEY, _PLAN_KEY)
+
+
+@lru_cache(maxsize=128)
+def _decode_snapshot(payload: str, snapshot_type: type):
+    """Only immutable values are shared. Never cache an engine or its mutable config."""
+    return msgspec.json.decode(payload, type=snapshot_type)
+
+
+def _snapshot(config: Any, key: str) -> str | None:
+    additional = getattr(config, "additional_config", None)
+    return additional.get(key) if isinstance(additional, dict) else None
+
+
+def _store_snapshot(config: Any, key: str, value: Any) -> None:
+    additional = getattr(config, "additional_config", None)
+    if additional is None:
+        additional = {}
+    if not isinstance(additional, dict):
+        raise TypeError("TurboQuant requires additional_config to be a dictionary")
+    payload = msgspec.json.encode(value, order="deterministic").decode()
+    config.additional_config = {**additional, key: payload}
+
+
+def bound_plan(config: Any):
+    payload = _snapshot(config, _PLAN_KEY)
+    if payload is None:
+        return None
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan
+
+    return _decode_snapshot(payload, TurboQuantPlan)
+
+
+def store_plan(config: Any, plan: Any):
+    _store_snapshot(config, _PLAN_KEY, plan)
+    return bound_plan(config)
+
+
+def validate_speculation(config: Any) -> None:
+    if getattr(config, "speculative_config", None) is not None:
+        raise ValueError(
+            "TurboQuant does not support speculative decoding or MTP (including target_dependent_ar). "
+            "Remove --speculative-config, set speculative_config=None or set ENABLE_TURBOQUANT=0."
+        )
+
+
 def freeze_launch(config: Any) -> LaunchConfig:
     """Bind launcher flags once before selection. Workers inherit the config by value."""
-    launch = getattr(config, "_ascend_turboquant_launch", None)
-    if not isinstance(launch, LaunchConfig):
-        launch = LaunchConfig.from_env()
-        if launch.enabled and cache_dtype(config) in (TURBOQUANT_CACHE_DTYPE, TURBOQUANT_KV_CACHE_DTYPE):
+    frozen = _launch(config)
+    launch = frozen or LaunchConfig.from_env()
+    if launch.enabled:
+        validate_speculation(config)
+        if frozen is None and cache_dtype(config) in (TURBOQUANT_CACHE_DTYPE, TURBOQUANT_KV_CACHE_DTYPE):
             raise ValueError("ENABLE_TURBOQUANT=1 requires --kv-cache-dtype auto")
-        config._ascend_turboquant_launch = launch
+    if frozen is None and (launch.enabled or isinstance(getattr(config, "additional_config", None), dict)):
+        _store_snapshot(config, _LAUNCH_KEY, launch)
     return launch
 
 
@@ -60,8 +113,8 @@ def current_engine(config: Any = None) -> Any:
 
 def _launch(config: Any) -> LaunchConfig | None:
     config = current_engine(config)
-    launch = getattr(config, "_ascend_turboquant_launch", None)
-    return launch if isinstance(launch, LaunchConfig) else None
+    payload = _snapshot(config, _LAUNCH_KEY)
+    return _decode_snapshot(payload, LaunchConfig) if payload is not None else None
 
 
 def resolve_launch(config: Any = None) -> LaunchConfig:

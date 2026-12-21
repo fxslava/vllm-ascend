@@ -26,10 +26,13 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
 )
 from vllm_ascend.quantization.turboquant_launch import (
     LaunchConfig,
+    bound_plan,
     current_engine,
     freeze_launch,
     is_turboquant,
     resolve_launch,
+    store_plan,
+    validate_speculation,
 )
 
 
@@ -66,7 +69,7 @@ class GQAPolicy:
 
 def resolve_gqa(config: Any) -> GQAPolicy:
     """Preserve startup validation order, including disabled and invalid requests."""
-    bound = getattr(config, "_ascend_turboquant_plan", None)
+    bound = bound_plan(config)
     if isinstance(bound, TurboQuantPlan):
         return bound.gqa
     launch = resolve_launch(config)
@@ -159,7 +162,7 @@ class TurboQuantPlan:
 def resolve_plan(config: Any) -> TurboQuantPlan:
     """Inspect one engine without changing its config or probing native operators."""
     config = current_engine(config)
-    bound = getattr(config, "_ascend_turboquant_plan", None)
+    bound = bound_plan(config)
     if isinstance(bound, TurboQuantPlan):
         return bound
     launch = resolve_launch(config)
@@ -177,7 +180,7 @@ def resolve_plan(config: Any) -> TurboQuantPlan:
 def runtime_plan(config: Any, explicit: TurboQuantPlan | None = None) -> TurboQuantPlan:
     """Respect explicit standalone injection while protecting bound engines."""
     engine = current_engine(config)
-    bound = getattr(engine, "_ascend_turboquant_plan", None)
+    bound = bound_plan(engine)
     if explicit is None:
         return resolve_plan(engine)
     if isinstance(bound, TurboQuantPlan) and bound != explicit:
@@ -189,8 +192,7 @@ def bind_plan(config: Any) -> TurboQuantPlan:
     """Freeze a validated engine before graph policy and worker construction."""
     freeze_launch(config)
     plan = resolve_plan(config)
-    config._ascend_turboquant_plan = plan
-    return plan
+    return store_plan(config, plan)
 
 
 def validate_gqa(vllm_config: Any) -> None:
@@ -205,10 +207,9 @@ def validate_gqa(vllm_config: Any) -> None:
             raise ValueError("TURBOQUANT_QUANT_MODE selects a TurboQuant codebook; also export ENABLE_TURBOQUANT=1")
         return
 
+    validate_speculation(vllm_config)
     window = policy.precision_window
     if hybrid:
-        if getattr(vllm_config, "speculative_config", None) is not None:
-            raise ValueError("TurboQuant exact KV cache does not support speculative decoding or MTP")
         configured_block_size = vllm_config.cache_config.block_size
         if (
             policy.requires_exact_block_size
@@ -232,8 +233,6 @@ def validate_gqa(vllm_config: Any) -> None:
                 "Standalone TurboQuant E8 requires TURBOQUANT_KERNEL_STAGES=scatter,decode and a rebuilt "
                 "Ascend950 extension providing the E8 scatter and decode operators."
             )
-        if getattr(vllm_config, "speculative_config", None) is not None:
-            raise ValueError("Standalone TurboQuant E8 does not support speculative decoding or MTP")
 
     cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "auto")
     if cache_dtype != "auto":

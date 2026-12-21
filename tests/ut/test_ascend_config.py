@@ -56,6 +56,7 @@ from vllm_ascend.ascend_config import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import bind_plan, resolve_plan
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
 
@@ -2459,6 +2460,17 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         config = init_ascend_config(vc)
 
         self.assertFalse(config.sparse_kv_offload_config.enabled)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_turboquant_snapshots_survive_config_validation(self, mock_fix):
+        vc = VllmConfig()
+        vc.additional_config = {}
+        with patch.dict("os.environ", {"ENABLE_TURBOQUANT": "1", "TURBOQUANT_QUANT_MODE": "LM4"}):
+            plan = bind_plan(vc)
+        init_ascend_config(vc)
+        self.assertTrue(plan.gqa.enabled)
+        self.assertEqual(resolve_plan(vc), plan)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

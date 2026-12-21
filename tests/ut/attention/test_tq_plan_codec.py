@@ -29,7 +29,7 @@ def test_engine_retention_controls_metadata(legacy):
     config = SimpleNamespace(additional_config={"turboquant_legacy_sink_tail": legacy})
     with patch.dict(os.environ, {"ENABLE_TURBOQUANT": "1", "TURBOQUANT_QUANT_MODE": "LM4"}, clear=True):
         plan = bind_plan(config)
-    config.additional_config.clear()
+    config.additional_config.pop("turboquant_legacy_sink_tail")
     with patch.dict(os.environ, {"TURBOQUANT_QUANT_MODE": "invalid"}, clear=True):
         assert resolve_plan(config) is plan
         plan.validate_dispatch(precision=False, sink_tail=legacy)
