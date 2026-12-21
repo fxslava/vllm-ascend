@@ -228,11 +228,7 @@ def validate_gqa(vllm_config: Any) -> None:
     if uses_e8 and not hybrid:
         from vllm_ascend.attention.turboquant_ops import turboquant_e8_standalone_supported
 
-        if not resolve_plan(vllm_config).native_e8(turboquant_e8_standalone_supported):
-            raise ValueError(
-                "Standalone TurboQuant E8 requires TURBOQUANT_KERNEL_STAGES=scatter,decode and a rebuilt "
-                "Ascend950 extension providing the E8 scatter and decode operators."
-            )
+        turboquant_e8_standalone_supported(resolve_plan(vllm_config).ops, required=True)
 
     cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "auto")
     if cache_dtype != "auto":

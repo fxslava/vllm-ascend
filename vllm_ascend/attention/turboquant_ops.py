@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import Any
@@ -31,6 +32,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_SPLITS,
+    TURBOQUANT_DEFAULT_NAMESPACE,
     TURBOQUANT_FUSED_CONTEXT_LIMIT,
     TURBOQUANT_KERNEL_DTYPE,
     TURBOQUANT_KERNEL_OPS,
@@ -63,6 +65,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan
 
+_EXTENSION = "vllm_ascend.vllm_ascend_C"
 _TURBOQUANT_EXTENSION_LOADED: bool | None = None
 _SPLIT_K_ONLY_CONTEXT_LIMIT = 0
 
@@ -78,9 +81,9 @@ def _is_op_registered(namespace: str, op_name: str) -> bool:
         return True
 
 
-def load_turboquant_extension() -> bool:
+def load_turboquant_extension(*, required: bool = False) -> bool:
     global _TURBOQUANT_EXTENSION_LOADED
-    if _TURBOQUANT_EXTENSION_LOADED is not None:
+    if _TURBOQUANT_EXTENSION_LOADED is True or (_TURBOQUANT_EXTENSION_LOADED is False and not required):
         return _TURBOQUANT_EXTENSION_LOADED
 
     try:
@@ -92,11 +95,23 @@ def load_turboquant_extension() -> bool:
         logger.debug("TurboQuant: bootstrap_custom_op_env is unavailable (%s); importing anyway.", exc)
 
     try:
-        importlib.import_module("vllm_ascend.vllm_ascend_C")
+        importlib.import_module(_EXTENSION)
 
         _TURBOQUANT_EXTENSION_LOADED = True
-    except (ImportError, OSError) as exc:
+    except (ImportError, OSError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) and not required:
+            raise
         _TURBOQUANT_EXTENSION_LOADED = False
+        if required:
+            if isinstance(exc, ModuleNotFoundError) and exc.name == _EXTENSION:
+                reason = "native extension is missing"
+            elif "cannot open shared object file" in str(exc) or isinstance(exc, FileNotFoundError):
+                reason = "shared library is missing or inaccessible"
+            else:
+                reason = "native extension import failed"
+            raise ValueError(
+                f"Standalone TurboQuant E8 {reason} ({_EXTENSION}, plugin code {__file__}): {exc}"
+            ) from exc
         logger.debug("TurboQuant: vllm_ascend.vllm_ascend_C did not import (%s).", exc)
     return _TURBOQUANT_EXTENSION_LOADED
 
@@ -128,17 +143,41 @@ def turboquant_decode_graph_supported(vllm_config=None, *, plan: TurboQuantPlan 
     )
 
 
-def turboquant_e8_standalone_supported(config: TurboQuantOpsConfig | None = None) -> bool:
-    """Require both packet-native serving operators before enabling live E8."""
+def turboquant_e8_standalone_supported(config: TurboQuantOpsConfig | None = None, *, required: bool = False) -> bool:
+    """Probe graph support quietly, or diagnose a required standalone serving path."""
     config = resolve_plan(None).ops if config is None else config
-    if not config.uses_e8 or not all(
-        config.enables(stage) for stage in (TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)
-    ):
+    stages = (TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)
+    if not config.uses_e8 or not all(config.enables(stage) for stage in stages):
+        if required:
+            selected = ",".join(sorted(stage.value for stage in config.kernel_stages)) or "none"
+            raise ValueError(
+                "Standalone TurboQuant E8 requires TURBOQUANT_QUANT_MODE=E8 and "
+                f"TURBOQUANT_KERNEL_STAGES=scatter,decode. Resolved mode={config.quant_mode}, stages={selected}."
+            )
         return False
-    load_turboquant_extension()
-    return all(
-        _is_op_registered(turboquant_e8.E8_OPS_NAMESPACE, name) for name in ("scatter", "decode", "scratch_bytes")
-    ) and (_is_op_registered(config.ops_namespace, TURBOQUANT_OP_AIC_CAPACITY))
+
+    if required:
+        load_turboquant_extension(required=True)
+    else:
+        load_turboquant_extension()
+    operators = [
+        (turboquant_e8.E8_OPS_NAMESPACE, "scatter"),
+        (turboquant_e8.E8_OPS_NAMESPACE, "decode"),
+        (turboquant_e8.E8_OPS_NAMESPACE, "scratch_bytes"),
+        (config.ops_namespace, TURBOQUANT_OP_AIC_CAPACITY),
+    ]
+    missing = [(ns, name) for ns, name in operators if not _is_op_registered(ns, name)]
+    if required and missing:
+        origin = getattr(sys.modules.get(_EXTENSION), "__file__", _EXTENSION)
+        hint = "Check that the active editable install and its Ascend950 extension come from the same checkout."
+        if (
+            config.ops_namespace != TURBOQUANT_DEFAULT_NAMESPACE
+            and (config.ops_namespace, TURBOQUANT_OP_AIC_CAPACITY) in missing
+        ):
+            hint = f"Unset TURBOQUANT_OPS_NAMESPACE to use {TURBOQUANT_DEFAULT_NAMESPACE} for AIC capacity."
+        names = ", ".join(f"{ns}::{name}" for ns, name in missing)
+        raise ValueError(f"Standalone TurboQuant E8 missing operators in {origin}: {names}. {hint}")
+    return not missing
 
 
 def turboquant_aic_capacity(device: torch.device, namespace: str) -> int:

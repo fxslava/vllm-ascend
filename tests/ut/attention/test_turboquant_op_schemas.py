@@ -15,10 +15,10 @@ extension, no vllm and no device.
 
 import inspect
 import pathlib
-import re
 from typing import Any
 
 import pytest
+import regex as re
 import torch
 
 from vllm_ascend.attention import turboquant_v1
@@ -47,8 +47,6 @@ _LITERAL = r'"(?:[^"\\]|\\.)*"'
 
 
 def _source(namespace: str = "turboquant_ops") -> str:
-    if not BINDINGS.exists():
-        pytest.skip("Native source absent. Pass --tq-bindings PATH to the device-free runner.")
     source = BINDINGS.read_text(encoding="utf-8")
     fragment = re.search(
         rf"TORCH_LIBRARY_FRAGMENT\(\s*{re.escape(namespace)}\s*,\s*ops\s*\)\s*\{{(.*?)^\}}",
@@ -191,7 +189,7 @@ def test_the_python_stub_passes_the_schema_in_order(op_name: str) -> None:
     assert parameters == [a.name for a in schema.arguments], f"{OP_STUBS[op_name]} and the {op_name} schema disagree"
 
 
-def test_external_build_includes_registered_bindings_and_kernel_sources():
+def test_bundled_build_includes_registered_bindings_and_kernel_sources():
     _source()
     build = (_REPO / "cmake" / "turboquant.cmake").read_text(encoding="utf-8")
     sources = re.findall(r"\$\{VLLM_ASCEND_TURBOQUANT_SOURCE_DIR\}/([^\s)]+\.cpp)", build)

@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend import envs
+from vllm_ascend.attention import turboquant_ops
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TurboQuantOpsConfig,
     turboquant_hybrid_enabled,
@@ -95,27 +96,73 @@ def test_startup_logs_codebook_and_precision_activation(monkeypatch, caplog, mod
 def test_e8_live_serving_requires_packet_native_stages(monkeypatch):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter")
+    monkeypatch.setattr(turboquant_ops, "load_turboquant_extension", lambda **kw: pytest.fail("unexpected import"))
     config = _engine_config()
     config.additional_config = {}
-    with pytest.raises(ValueError, match="Standalone TurboQuant E8 requires.*scatter,decode"):
+    with pytest.raises(ValueError, match="Standalone TurboQuant E8 requires.*scatter,decode.*stages=scatter"):
         validate_gqa(config)
 
 
-@pytest.mark.usefixtures("clean_mode_env")
-def test_e8_standalone_accepts_graph_mode_without_sink_tail(monkeypatch):
+@pytest.fixture
+def standalone_e8(monkeypatch, clean_mode_env):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.setattr(
-        sys.modules["vllm_ascend.attention.turboquant_ops"],
-        "turboquant_e8_standalone_supported",
-        lambda config=None: True,
-    )
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
+    monkeypatch.delenv("TURBOQUANT_OPS_NAMESPACE", raising=False)
+    monkeypatch.setattr(turboquant_ops, "_TURBOQUANT_EXTENSION_LOADED", None)
     config = _engine_config()
     config.additional_config = {}
-    config.model_config.enforce_eager = False
-    validate_gqa(config)
-    assert not config.model_config.enforce_eager
-    assert config.additional_config == {}
+    return config
+
+
+def test_e8_standalone_accepts_graph_mode_without_sink_tail(monkeypatch, standalone_e8):
+    monkeypatch.setattr(turboquant_ops, "_TURBOQUANT_EXTENSION_LOADED", True)
+    monkeypatch.setattr(turboquant_ops, "_is_op_registered", lambda namespace, name: True)
+    standalone_e8.model_config.enforce_eager = False
+    validate_gqa(standalone_e8)
+    assert not standalone_e8.model_config.enforce_eager
+    assert standalone_e8.additional_config == {}
+
+
+@pytest.mark.parametrize(
+    "failure,message",
+    [
+        (ModuleNotFoundError("missing", name="vllm_ascend.vllm_ascend_C"), "native extension is missing"),
+        (ImportError("libvllm_ascend_turboquant_e8.so: cannot open shared object file"), "shared library is missing"),
+        (ImportError("undefined symbol: bad_abi"), "native extension import failed"),
+    ],
+)
+def test_required_import_explains_failure_and_retries_negative_probe(monkeypatch, standalone_e8, failure, message):
+    def fail(name):
+        raise failure
+
+    monkeypatch.setattr(turboquant_ops, "importlib", SimpleNamespace(import_module=fail))
+    assert not turboquant_ops.load_turboquant_extension()
+    with pytest.raises(ValueError, match=message) as exc:
+        validate_gqa(standalone_e8)
+    assert exc.value.__cause__ is failure
+    assert str(failure) in str(exc.value)
+
+
+def test_e8_reports_all_missing_registrations_and_extension_origin(monkeypatch, standalone_e8):
+    monkeypatch.setattr(turboquant_ops, "_TURBOQUANT_EXTENSION_LOADED", True)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.vllm_ascend_C", SimpleNamespace(__file__="/old/baseline.so"))
+    monkeypatch.setattr(turboquant_ops, "_is_op_registered", lambda ns, name: name == "scatter")
+    with pytest.raises(ValueError, match="missing operators in /old/baseline.so") as exc:
+        validate_gqa(standalone_e8)
+    assert "turboquant_e8_ops::decode" in str(exc.value)
+    assert "turboquant_e8_ops::scratch_bytes" in str(exc.value)
+    assert "turboquant_ops::npu_turboquant_aic_capacity" in str(exc.value)
+    assert "turboquant_e8_ops::scatter" not in str(exc.value)
+
+
+def test_e8_explains_wrong_capacity_namespace(monkeypatch, standalone_e8):
+    monkeypatch.setenv("TURBOQUANT_OPS_NAMESPACE", "turboquant_e8_ops")
+    monkeypatch.setattr(turboquant_ops, "_TURBOQUANT_EXTENSION_LOADED", True)
+    monkeypatch.setattr(turboquant_ops, "_is_op_registered", lambda ns, name: name != "npu_turboquant_aic_capacity")
+    with pytest.raises(ValueError, match="Unset TURBOQUANT_OPS_NAMESPACE"):
+        validate_gqa(standalone_e8)
 
 
 @pytest.mark.usefixtures("clean_mode_env")

@@ -26,13 +26,85 @@ policy and explicit visibility masks have different semantics. Precision mode
 requires unsharded attention context, eager attention, and no KV transfer,
 speculative decoding or prefix reuse.
 
-On Ascend 950, native execution requires an external TurboQuant source tree.
-Pass `-DVLLM_ASCEND_TURBOQUANT_SOURCE_DIR=/path/to/turboquant` when configuring
-the extension with CMake. The directory must contain `bindings`, `common`,
-`ingress` and `decode`. Build and install the extension with the matching
-CANN and Torch toolchain. Verify the E8 scatter, decode and decode_with_stats
-operators are registered before selecting `TURBOQUANT_KERNEL_STAGES=scatter,decode`.
-Confirm the metadata builder reports native decode with statistics at startup.
+## Native installation on Ascend 950
+
+The plugin includes the 51 native files from `csrc/attention/turboquant`
+at `codex/swa-sink` commit `2c38570bd6225fca69aa62e91c2b625a25ea51c0`
+(Git tree `0d1a96356f8810fd16c07e102df8e74d785db58f`). The directory
+includes the original notices and `SOURCE_SYNC.json`.
+
+Use a provisioned Ascend build environment with the normal plugin dependencies,
+including the existing CATLASS checkout and offline ACLNN build inputs.
+TurboQuant adds no downloads or submodules. Leave `COMPILE_CUSTOM_KERNELS`
+enabled (the default). From the repository root, run
+
+```bash
+pip install --no-build-isolation --no-deps -e .
+```
+
+With a detected Ascend950 target, the build selects the bundled LM4 and E8
+kernels for `dav-3510` and installs both libraries beside the Python extension.
+If automatic chip detection is unavailable on a 950PR build host, set
+`SOC_VERSION=ascend950pr_9599` before installation. Other architectures skip
+these targets. CMake packagers can opt out with
+`-DVLLM_ASCEND_BUILD_TURBOQUANT=OFF`. The old external source path is ignored.
+
+Restart the serving process after installation. Check the editable project
+location and the extension from outside the checkout, since a local import
+can hide an older installed plugin. Run the following from the repository root.
+
+```bash
+export TQ_CHECKOUT="$(pwd -P)"
+(
+  cd /tmp
+  python -m pip show vllm-ascend
+  python - <<'PY'
+import os
+from pathlib import Path
+import torch
+import torch_npu
+import vllm_ascend
+import vllm_ascend.vllm_ascend_C as ext
+
+package = Path(os.environ["TQ_CHECKOUT"]) / "vllm_ascend"
+for module in (vllm_ascend, ext):
+    path = Path(module.__file__).resolve()
+    print(path)
+    assert path.parent == package, "Wrong editable checkout or extension"
+maps = Path("/proc/self/maps").read_text()
+for suffix in ("", "_e8"):
+    lib = package / f"libvllm_ascend_turboquant{suffix}.so"
+    assert lib.is_file() and str(lib.resolve()) in maps, lib
+ops = {
+    "turboquant_ops": [
+        "npu_turboquant_aic_capacity", "npu_turboquant_reshape_and_cache_a8",
+        "npu_turboquant_reshape_scatter_aiv", "npu_turboquant_fused_decode",
+        "npu_turboquant_build_decode_tiling",
+    ],
+    "turboquant_e8_ops": [
+        "scatter", "scratch_bytes", "decode", "decode_with_stats",
+        "reader", "dequant", "dequant_packet",
+    ],
+}
+for namespace, names in ops.items():
+    for name in names:
+        op = f"{namespace}::{name}"
+        assert torch._C._dispatch_has_kernel(op), op
+        print(op)
+for name in ("scatter", "decode", "decode_with_stats"):
+    op = f"turboquant_e8_ops::{name}"
+    assert torch._C._dispatch_has_kernel_for_dispatch_key(op, "PrivateUse1"), op
+PY
+)
+```
+
+If paths point to a previous checkout, check the active interpreter, its
+editable project location and `PYTHONPATH` before reinstalling. Restart
+workers to unload previously imported extensions. For standalone E8, omit
+the hybrid additional configuration, enable `TURBOQUANT_KERNEL_STAGES=scatter,decode`
+and leave `TURBOQUANT_OPS_NAMESPACE` unset. E8 uses `turboquant_e8_ops`
+for packet operations and `turboquant_ops` for AIC capacity. For native
+precision mode, also confirm the builder reports `decode_with_stats`.
 
 ## Memory accounting
 
