@@ -579,7 +579,7 @@ def build_attn_metadata(
             is_sfa_builder = isinstance(attn_metadata_builder, AscendSFAMetadataBuilder)
             is_qsa_indexer = isinstance(attn_metadata_builder, QSAMetadataBuilder)
             layer_common = common_attn_metadata
-            if isinstance(attn_group.kv_cache_spec, AscendTurboQuantAttentionSpec):
+            if isinstance(getattr(attn_group, "kv_cache_spec", None), AscendTurboQuantAttentionSpec):
                 layer_common = copy(common_attn_metadata)
                 runtime = kv_cache_config.turboquant_runtime
                 runtime.populate(
