@@ -1,0 +1,317 @@
+"""Immutable engine and layer policy snapshots. No device registrations or tensors."""
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from enum import Enum, IntEnum
+from typing import Any
+
+import torch
+
+from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
+from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
+    TURBOQUANT_E8_QUANT_MODE,
+    TURBOQUANT_KERNEL_BLOCK_SIZE,
+    TurboQuantKernelStage,
+    TurboQuantOpsConfig,
+    precision_window,
+    turboquant_hybrid_enabled,
+    turboquant_mode_name,
+)
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
+    E8_BLOCK_SIZES,
+    E8_HEAD_SIZE,
+    TURBOQUANT_GROUP,
+    TURBOQUANT_PACK_FACTOR,
+)
+from vllm_ascend.quantization.turboquant_launch import (
+    LaunchConfig,
+    current_engine,
+    freeze_launch,
+    is_turboquant,
+    resolve_launch,
+)
+
+
+class GQACodec(IntEnum):
+    UNIFORM = 0
+    LM4 = 1
+    E8 = TURBOQUANT_E8_QUANT_MODE
+
+
+class Retention(str, Enum):
+    FULL = "full"
+    PRECISION = "precision"
+    SINK_TAIL = "sink_tail"
+    VISIBILITY = "visibility"
+
+
+@dataclass(frozen=True)
+class GQAPolicy:
+    enabled: bool
+    codec: GQACodec
+    retention: Retention
+    precision_window: int
+    visibility_sink: int
+    visibility_window: int
+
+    @property
+    def requires_exact_block_size(self) -> bool:
+        return self.uses_exact_cache and not (self.codec is GQACodec.E8 and self.precision_window)
+
+    @property
+    def uses_exact_cache(self) -> bool:
+        return self.retention in (Retention.PRECISION, Retention.SINK_TAIL)
+
+
+def resolve_gqa(config: Any) -> GQAPolicy:
+    """Preserve startup validation order, including disabled and invalid requests."""
+    bound = getattr(config, "_ascend_turboquant_plan", None)
+    if isinstance(bound, TurboQuantPlan):
+        return bound.gqa
+    launch = resolve_launch(config)
+    return _gqa_policy(config, launch, SwaSinkPrefillConfig.from_vllm_config(config, gqa_enabled=launch.enabled))
+
+
+def _gqa_policy(config: Any, launch: LaunchConfig, prefill: SwaSinkPrefillConfig) -> GQAPolicy:
+    window = 0
+    if turboquant_hybrid_enabled(config, prefill):
+        legacy = config.additional_config.get("turboquant_legacy_sink_tail")
+        retention = Retention.SINK_TAIL if legacy else Retention.PRECISION
+        if launch.enabled and not legacy:
+            window = precision_window(config, prefill)
+    else:
+        retention = Retention.VISIBILITY if prefill.enabled else Retention.FULL
+    visibility = retention is Retention.VISIBILITY
+    return GQAPolicy(
+        launch.enabled,
+        GQACodec(launch.quant_mode),
+        retention,
+        window,
+        prefill.sink_tokens if visibility else 0,
+        prefill.swa_window if visibility else 0,
+    )
+
+
+@dataclass(frozen=True)
+class TurboQuantPlan:
+    """Serializable engine policy. Native registrations are probed in each process."""
+
+    gqa: GQAPolicy
+    latent_cache: bool
+    ops: TurboQuantOpsConfig
+    validate_slots: bool
+    fia_version: str
+    prefill: SwaSinkPrefillConfig
+    block_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE
+
+    def __post_init__(self) -> None:
+        if self.ops.quant_mode != self.gqa.codec:
+            raise ValueError("TurboQuant operations codec disagrees with engine policy")
+
+    @classmethod
+    def from_ops(cls, ops: TurboQuantOpsConfig) -> "TurboQuantPlan":
+        policy = GQAPolicy(True, GQACodec(ops.quant_mode), Retention.FULL, 0, 0, 0)
+        return cls(policy, False, ops, False, "auto", SwaSinkPrefillConfig(_gqa=True))
+
+    def for_spec(self, spec: Any) -> "TurboQuantPlan":
+        """Specialize execution geometry to the actual packed cache."""
+        exact = getattr(spec, "uses_swa_sink", self.gqa.uses_exact_cache)
+        window = getattr(spec, "precision_window", self.gqa.precision_window) if exact else 0
+        if window < 0 or (not exact and getattr(spec, "precision_window", 0)):
+            raise ValueError("TurboQuant precision window requires exact retention")
+        codec = GQACodec(getattr(spec, "quant_mode", self.ops.quant_mode))
+        if getattr(spec, "uses_e8", codec is GQACodec.E8):
+            if hasattr(spec, "quant_mode") and codec is not GQACodec.E8:
+                raise ValueError("TurboQuant E8 mode disagrees with cache spec")
+            codec = GQACodec.E8
+        elif codec is GQACodec.E8:
+            raise ValueError("TurboQuant E8 mode disagrees with cache spec")
+        retention = self.gqa.retention
+        if exact:
+            retention = Retention.PRECISION if window else Retention.SINK_TAIL
+        elif self.gqa.uses_exact_cache:
+            retention = Retention.FULL
+        policy = replace(self.gqa, codec=codec, retention=retention, precision_window=window)
+        if self.gqa.enabled and policy != self.gqa:
+            raise ValueError("TurboQuant cache spec disagrees with resolved engine policy")
+        block = getattr(spec, "block_size", self.block_size)
+        if policy == self.gqa and block == self.block_size:
+            return self
+        ops = self.ops if codec == self.gqa.codec else replace(self.ops, quant_mode=codec.value)
+        return replace(self, gqa=policy, ops=ops, block_size=block)
+
+    def validate_dispatch(self, *, precision: bool, sink_tail: bool) -> None:
+        """Reject incompatible metadata before any cache write, including empty batches."""
+        if precision != (self.gqa.retention is Retention.PRECISION) or sink_tail != (
+            self.gqa.retention is Retention.SINK_TAIL
+        ):
+            raise ValueError("TurboQuant metadata disagrees with the resolved retention policy")
+
+    def native_e8(self, probe: Callable[[TurboQuantOpsConfig], bool]) -> bool:
+        return self.ops.uses_e8 and probe(self.ops)
+
+    @property
+    def align_blocks(self) -> bool:
+        return self.gqa.enabled
+
+
+def resolve_plan(config: Any) -> TurboQuantPlan:
+    """Inspect one engine without changing its config or probing native operators."""
+    config = current_engine(config)
+    bound = getattr(config, "_ascend_turboquant_plan", None)
+    if isinstance(bound, TurboQuantPlan):
+        return bound
+    launch = resolve_launch(config)
+    prefill = SwaSinkPrefillConfig.from_vllm_config(config, gqa_enabled=launch.enabled)
+    return TurboQuantPlan(
+        gqa=_gqa_policy(config, launch, prefill),
+        latent_cache=is_turboquant(config),
+        ops=TurboQuantOpsConfig.from_launch(launch),
+        validate_slots=launch.validate_slots,
+        fia_version=launch.fia_version,
+        prefill=prefill,
+    )
+
+
+def runtime_plan(config: Any, explicit: TurboQuantPlan | None = None) -> TurboQuantPlan:
+    """Respect explicit standalone injection while protecting bound engines."""
+    engine = current_engine(config)
+    bound = getattr(engine, "_ascend_turboquant_plan", None)
+    if explicit is None:
+        return resolve_plan(engine)
+    if isinstance(bound, TurboQuantPlan) and bound != explicit:
+        raise ValueError("TurboQuant runtime plan disagrees with bound engine")
+    return explicit
+
+
+def bind_plan(config: Any) -> TurboQuantPlan:
+    """Freeze a validated engine before graph policy and worker construction."""
+    freeze_launch(config)
+    plan = resolve_plan(config)
+    config._ascend_turboquant_plan = plan
+    return plan
+
+
+def validate_gqa(vllm_config: Any) -> None:
+    """Validate packed GQA geometry and execution constraints."""
+    policy = resolve_gqa(vllm_config)
+    hybrid = policy.uses_exact_cache
+    mode = policy.codec.value
+    if not policy.enabled:
+        if hybrid:
+            raise ValueError("additional_config.turboquant_hybrid requires TurboQuant attention to be enabled")
+        if mode != 0:
+            raise ValueError("TURBOQUANT_QUANT_MODE selects a TurboQuant codebook; also export ENABLE_TURBOQUANT=1")
+        return
+
+    window = policy.precision_window
+    if hybrid:
+        if getattr(vllm_config, "speculative_config", None) is not None:
+            raise ValueError("TurboQuant exact KV cache does not support speculative decoding or MTP")
+        configured_block_size = vllm_config.cache_config.block_size
+        if (
+            policy.requires_exact_block_size
+            and configured_block_size is not None
+            and configured_block_size != TURBOQUANT_KERNEL_BLOCK_SIZE
+        ):
+            raise ValueError(f"TurboQuant exact KV cache requires block_size={TURBOQUANT_KERNEL_BLOCK_SIZE}")
+        parallel = vllm_config.parallel_config
+        if (
+            getattr(parallel, "decode_context_parallel_size", 1) != 1
+            or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+        ):
+            raise ValueError("TurboQuant exact KV cache requires an unsharded context")
+
+    uses_e8 = mode == TURBOQUANT_E8_QUANT_MODE
+    if uses_e8 and not hybrid:
+        from vllm_ascend.attention.turboquant_ops import turboquant_e8_standalone_supported
+
+        if not resolve_plan(vllm_config).native_e8(turboquant_e8_standalone_supported):
+            raise ValueError(
+                "Standalone TurboQuant E8 requires TURBOQUANT_KERNEL_STAGES=scatter,decode and a rebuilt "
+                "Ascend950 extension providing the E8 scatter and decode operators."
+            )
+        if getattr(vllm_config, "speculative_config", None) is not None:
+            raise ValueError("Standalone TurboQuant E8 does not support speculative decoding or MTP")
+
+    cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "auto")
+    if cache_dtype != "auto":
+        raise ValueError(
+            f"TurboQuant selects its own {turboquant_mode_name(mode)} cache representation; "
+            "pass --kv-cache-dtype auto and select the codebook with TURBOQUANT_QUANT_MODE. "
+            f"Got --kv-cache-dtype {cache_dtype}."
+        )
+
+    model_config = vllm_config.model_config
+    head_size = model_config.get_head_size()
+    if hybrid and model_config.dtype != torch.bfloat16 and not (window and model_config.dtype == torch.float16):
+        raise ValueError("TurboQuant exact KV cache requires a BF16 model; pass --dtype bfloat16")
+    if uses_e8 and (head_size != E8_HEAD_SIZE or model_config.dtype != torch.bfloat16):
+        raise ValueError(f"TurboQuant E8 requires D={E8_HEAD_SIZE} and a BF16 model")
+    if uses_e8 and (
+        vllm_config.parallel_config.decode_context_parallel_size != 1
+        or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
+    ):
+        raise ValueError("TurboQuant E8 requires an unsharded context")
+    if head_size <= 0 or head_size % TURBOQUANT_GROUP:
+        raise ValueError(
+            f"ENABLE_TURBOQUANT=1 needs head_size to be a positive multiple of {TURBOQUANT_GROUP} "
+            f"(the INT8 K0 of one Hadamard factor), but this model has head_size={head_size}."
+        )
+
+    groups = head_size // TURBOQUANT_GROUP
+    if groups & (groups - 1):
+        raise ValueError(f"TurboQuant needs a power of two Hadamard groups, got {groups} for head_size={head_size}")
+
+    if not uses_e8:
+        ops = resolve_plan(vllm_config).ops
+        writers = (TurboQuantKernelStage.RESHAPE_AND_CACHE, TurboQuantKernelStage.SCATTER)
+        if ops.enables(TurboQuantKernelStage.DECODE) and not any(ops.enables(stage) for stage in writers):
+            raise ValueError(
+                "TurboQuant fused decode requires an NZ cache writer. Enable scatter or reshape_and_cache "
+                "with decode, or set TURBOQUANT_KERNEL_STAGES=none for reference execution."
+            )
+
+    block_size = vllm_config.cache_config.block_size
+    if uses_e8 and block_size is not None and block_size not in E8_BLOCK_SIZES:
+        raise ValueError(f"TurboQuant E8 requires a block size in {E8_BLOCK_SIZES}, got {block_size}.")
+    if block_size is not None and block_size % TURBOQUANT_PACK_FACTOR:
+        raise ValueError(
+            f"ENABLE_TURBOQUANT=1 packs {TURBOQUANT_PACK_FACTOR} INT4 codes per byte, so block_size "
+            f"must be even, got {block_size}."
+        )
+
+    if vllm_config.kv_transfer_config is not None:
+        raise ValueError(
+            "ENABLE_TURBOQUANT=1 does not support KV transfer / disaggregated prefill: the "
+            "connectors assume the dense (or hybrid conv/ssm + K/V) page layout, not the packed "
+            "three-plane one."
+        )
+
+    logger = logging.getLogger(__name__)
+    logger.info("TurboQuant backend selected: %s; kv-cache-dtype=auto", turboquant_mode_name(mode))
+    if window:
+        logger.info(
+            "TurboQuant sliding precision window active: full causal attention, latest %d tokens in %s, "
+            "older KV in %s, eager attention, prefix reuse disabled",
+            window,
+            model_config.dtype,
+            turboquant_mode_name(mode),
+        )
+    elif hybrid:
+        logger.info(
+            "TurboQuant BF16 sink-tail SWA backend active: 128-token sink + two 128-token tail blocks; "
+            "%s compressed history; eager attention, V2 runner, speculative decoding/MTP disabled",
+            turboquant_mode_name(mode),
+        )
+        if uses_e8:
+            logger.info("TurboQuant E8 history ingress uses the device-resident PyTorch codebook search")
+    if getattr(model_config, "is_hybrid", False):
+        logger.info(
+            "TurboQuant on a hybrid model: full-attention layers are allocated as their own "
+            "%s and are kept out of the Mamba "
+            "pages. Pages stay padded to the hybrid common page size. Private layer buffers "
+            "require a reduced block-pool capacity to stay within the KV memory budget.",
+            "two E8 packet planes" if uses_e8 else "three planes (packed K, packed V, fp32 scales)",
+        )

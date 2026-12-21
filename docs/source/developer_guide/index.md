@@ -20,6 +20,7 @@ Explore the design documents covering patch architecture, CPU binding, model run
 
 - **[Triton JIT warmup on Ascend](Design_Documents/triton_jit_warmup.md)** — Kernel registration, startup compilation and validation
 - **[TileLang JIT warmup on Ascend](Design_Documents/tilelang_jit_warmup.md)** — Kernel registration, startup compilation, graph checks and validation
+- **[Compact E8 precision windows](swa_sink_prefill.md)** — Hybrid cache configuration and memory accounting
 
 ## Evaluation
 

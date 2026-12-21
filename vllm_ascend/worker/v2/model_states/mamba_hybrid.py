@@ -566,7 +566,10 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 raise RuntimeError("Mamba prefill checkpoint expects uncaptured standalone prefill")
         elif pcp_context is None and len(attn_groups) > 1:
             build_groups, followers = _partition_gdn_groups(attn_groups)
+        request_ids = getattr(input_batch, "req_ids", None) if hasattr(kv_cache_config, "turboquant_runtime") else None
         metadata = build_attn_metadata(
+            turboquant_request_ids=request_ids[: input_batch.num_reqs] if request_ids is not None else None,
+            offload_dummy=getattr(input_batch, "is_dummy", False),
             attn_groups=build_groups,
             mamba_prefill_checkpoints=checkpoints,
             num_reqs=num_reqs,

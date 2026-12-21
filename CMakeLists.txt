@@ -25,7 +25,10 @@ if(NOT "${TORCH_VERSION}" VERSION_EQUAL "${TORCH_REQUIRED_VERSION}")
 endif()
 
 set(RUN_MODE "npu" CACHE STRING "cpu/sim/npu")
-set(SOC_VERSION ${SOC_VERSION})
+string(TOLOWER "${SOC_VERSION}" VLLM_ASCEND_SOC_FAMILY)
+if(VLLM_ASCEND_SOC_FAMILY STREQUAL "ascend950pr_9599")
+    set(SOC_VERSION "Ascend950PR_9599")
+endif()
 message(STATUS "Detected SOC version: ${SOC_VERSION}")
 
 if (NOT CMAKE_BUILD_TYPE)
@@ -49,6 +52,11 @@ endif()
 
 include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
 
+set(VLLM_ASCEND_TURBOQUANT_SOURCE_DIR "" CACHE PATH "External TurboQuant source tree for Ascend 950")
+if(VLLM_ASCEND_TURBOQUANT_SOURCE_DIR)
+    include(cmake/turboquant.cmake)
+endif()
+
 file(GLOB KERNEL_FILES
 ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
 
@@ -56,7 +64,7 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
-if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
+if(VLLM_ASCEND_SOC_FAMILY MATCHES "ascend310p.*|ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
     ascendc_library(vllm_ascend_kernels SHARED
@@ -66,7 +74,7 @@ endif()
 
 message("TORCH_NPU_PATH is ${TORCH_NPU_PATH}")
 
-if(SOC_VERSION MATCHES "ascend310p.*")
+if(VLLM_ASCEND_SOC_FAMILY MATCHES "ascend310p.*")
     file(GLOB VLLM_ASCEND_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/aclnn_torch_adapter/*.cpp)
@@ -77,7 +85,7 @@ else()
 endif()
 
 # Sparse KV cache offloading is currently supported on Atlas A3 only.
-if(SOC_VERSION MATCHES "ascend910_93.*")
+if(VLLM_ASCEND_SOC_FAMILY MATCHES "ascend910_93.*")
   find_package(OpenMP REQUIRED)
 endif()
 
@@ -99,7 +107,14 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
-if(SOC_VERSION MATCHES "ascend910_93.*")
+if(VLLM_ASCEND_TURBOQUANT_SOURCE_DIR)
+    target_sources(vllm_ascend_C PRIVATE ${TURBOQUANT_BINDINGS})
+    target_include_directories(vllm_ascend_C SYSTEM PRIVATE ${VLLM_ASCEND_TURBOQUANT_CANN_SYSTEM_DIRS} ${TORCH_NPU_PATH}/include)
+    target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ENABLE_TURBOQUANT)
+    target_link_libraries(vllm_ascend_C PUBLIC vllm_ascend_turboquant vllm_ascend_turboquant_e8)
+    install(TARGETS vllm_ascend_turboquant vllm_ascend_turboquant_e8 DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+endif()
+if(VLLM_ASCEND_SOC_FAMILY MATCHES "ascend910_93.*")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
 endif()
@@ -180,11 +195,11 @@ else()
   message(STATUS "aclrtHostRegisterV2: pinned host registration unavailable; ECCPUConnector will be rejected")
 endif()
 
-if(SOC_VERSION MATCHES "ascend310p.*")
+if(VLLM_ASCEND_SOC_FAMILY MATCHES "ascend310p.*")
     target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P)
 endif()
 
-if(NOT (SOC_VERSION MATCHES "ascend310p.*|ascend950"))
+if(NOT (VLLM_ASCEND_SOC_FAMILY MATCHES "ascend310p.*|ascend950"))
     target_compile_definitions(vllm_ascend_C PRIVATE -DVLLM_ENABLE_ATB_AND_DIRECT_KERNELS)
 endif()
 
@@ -208,7 +223,7 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   opapi
 )
 
-if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
+if(VLLM_ASCEND_SOC_FAMILY MATCHES "ascend310p.*|ascend950")
   target_link_libraries(
     vllm_ascend_C
     PUBLIC
@@ -226,7 +241,7 @@ endif()
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
 # A3 shared host Engram uses the optional CANN Fabric-handle API.
-if(SOC_VERSION MATCHES "ascend910_93.*")
+if(VLLM_ASCEND_SOC_FAMILY MATCHES "ascend910_93.*")
   check_cxx_source_compiles("
     #include <acl/acl.h>
     int main() {
@@ -263,7 +278,7 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
-if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
+if(VLLM_ASCEND_SOC_FAMILY MATCHES "ascend310p.*|ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})

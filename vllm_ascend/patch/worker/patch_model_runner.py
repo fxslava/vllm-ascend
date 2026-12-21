@@ -215,9 +215,17 @@ def initialize_kv_cache(
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
         register_sparse_kv_caches(kv_caches_dict)
+    copy_views = kv_caches_dict
+    if hasattr(self.kv_cache_config, "turboquant_runtime"):
+        copy_views = dict(kv_caches_dict)
+        for name, cache in kv_caches_dict.items():
+            layer = self.compilation_config.static_forward_context[name]
+            block_views = getattr(getattr(layer, "impl", None), "get_kv_cache_block_views", None)
+            if block_views is not None:
+                copy_views[name] = block_views(cache)
     self.kv_caches = [
         tensor
-        for cache in kv_caches_dict.values()
+        for cache in copy_views.values()
         for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
         if tensor is not None and tensor.device == self.device
     ]

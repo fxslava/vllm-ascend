@@ -74,10 +74,11 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
     fill_mxfp_v_scale_cache,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -120,6 +121,8 @@ from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProces
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.platform import QWEN_FA3_TARGETS
+from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import preserve_prompt_rows
+from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -585,6 +588,9 @@ class NPUModelRunner(GPUModelRunner):
                 [table.gpu.shape[1] for table in self.block_tables.block_tables],
             )
             self._target_uses_flashmla = self._has_target_flashmla_attention()
+            self._separate_prompt_rows = (
+                turboquant_enabled(self.vllm_config) or SwaSinkPrefillConfig.from_vllm_config(self.vllm_config).enabled
+            )
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
@@ -662,7 +668,14 @@ class NPUModelRunner(GPUModelRunner):
         if draft_layer_names:
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
         self.use_fia = any(
-            (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
+            (
+                group.backend is AscendAttentionBackend
+                or group.backend is AscendMLABackend
+                or (
+                    hasattr(self.kv_cache_config, "turboquant_runtime")
+                    and issubclass(group.backend, AscendAttentionBackend)
+                )
+            )
             and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
             for groups in self.attn_groups
             for group in groups
@@ -834,6 +847,9 @@ class NPUModelRunner(GPUModelRunner):
             assert kv_connector_metadata is not None
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
+        runtime = getattr(getattr(self, "kv_cache_config", None), "turboquant_runtime", None)
+        if runtime is not None and not dummy_run and not is_profile:
+            runtime.begin(scheduler_output)
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
         # Eager PrecisionDebugger is started only for real scheduler steps.
         # Graph dumping is already active from load_model(), so dummy forwards
@@ -866,6 +882,8 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     **profile_kwargs,
                 )
+                if runtime is not None and not dummy_run and not is_profile:
+                    runtime.finish()
                 forward_failed = False
             finally:
                 finish_execution = getattr(self.model_state, "finish_execution", None)
@@ -992,6 +1010,8 @@ class NPUModelRunner(GPUModelRunner):
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+        if getattr(self, "_separate_prompt_rows", False) and not dummy_run:
+            batch_state, uniform_token_count = preserve_prompt_rows(batch_state, uniform_token_count)
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 
@@ -1083,6 +1103,14 @@ class NPUModelRunner(GPUModelRunner):
         )
 
         # Get the number of draft tokens for each request.
+
+        if (
+            getattr(self, "_separate_prompt_rows", False)
+            and attn_state == AscendAttentionState.DecodeOnly
+            and batch_req_state.is_prefilling_np.any()
+        ):
+            attn_state = AscendAttentionState.ChunkedPrefill
+
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         num_draft_tokens_per_req = None
         if not draft_tokens:

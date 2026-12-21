@@ -74,6 +74,21 @@ def verify_and_update_config(cls, vllm_config) -> None:
 
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_KERNEL_BLOCK_SIZE
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
+        decode_block_size_for,
+        hybrid_page_bytes,
+        validate_kpool_alignment,
+    )
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, resolve_gqa
+    from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
+
+    turboquant_active = turboquant_enabled(vllm_config)
+    policy = resolve_gqa(vllm_config) if turboquant_active else None
+    hybrid_turboquant = policy is not None and policy.uses_exact_cache
+    uses_e8 = policy is not None and policy.codec is GQACodec.E8
+    if policy is not None and policy.requires_exact_block_size:
+        cache_config.block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
     index_kpool = _get_sparse_index_kpool(model_config)
     if index_kpool is not None:
         parallel_config = vllm_config.parallel_config
@@ -159,6 +174,28 @@ def verify_and_update_config(cls, vllm_config) -> None:
     # vLLM's fused GPU postprocess Triton kernel (introduced in vLLM #40172),
     # which the Ascend Triton backend cannot compile. Leave the mode as vLLM
     # derived it (e.g. "none" when prefix caching is off) for this case.
+
+    if turboquant_active and not model_config.use_mla and cache_config.block_size is not None:
+        block_size = cache_config.block_size
+        decode_block_size = decode_block_size_for(block_size, uses_e8=uses_e8)
+        if block_size != decode_block_size:
+            validate_kpool_alignment(decode_block_size, index_kpool)
+            logger.info(
+                "TurboQuant: rounding attention block size from %d to %d (a power-of-two "
+                "multiple of 64) for the fused decode's tile cursor.",
+                block_size,
+                decode_block_size,
+            )
+            cache_config.block_size = decode_block_size
+            kv_cache_dtype = (
+                model_config.dtype
+                if cache_config.cache_dtype == "auto"
+                else STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
+            )
+            cache_config.mamba_page_size_padded = hybrid_page_bytes(
+                vllm_config, decode_block_size, get_dtype_size(kv_cache_dtype)
+            )
+
     spec_config = vllm_config.speculative_config
     is_extract_hidden_states = (
         spec_config is not None and getattr(spec_config, "method", None) == "extract_hidden_states"
@@ -170,6 +207,32 @@ def verify_and_update_config(cls, vllm_config) -> None:
             assert cache_config.mamba_cache_mode == "align", (
                 "mamba_cache_mode only support 'align' when kv_transfer enabled now!"
             )
+
+    if turboquant_active and not hybrid_turboquant and cache_config.mamba_cache_mode == "align":
+        if using_kv_store_with_hybrid and not is_extract_hidden_states:
+            raise ValueError(
+                "The TurboQuant KV cache cannot share a KVCacheTensor with the Mamba "
+                "state, and kv_transfer on a hybrid model requires mamba_cache_mode="
+                "'align', which is exactly that sharing. Disable TurboQuant for this "
+                "run or run it without the AscendStore/Mooncake hybrid connector."
+            )
+        logger.info(
+            "TurboQuant is active: leaving mamba_cache_mode un-aligned so the "
+            "full-attention layers get their own three-plane KVCacheTensor "
+            "instead of sharing the Mamba buffer."
+        )
+        cache_config.mamba_cache_mode = "none"
+
+    if turboquant_active and cache_config.mamba_cache_mode != "align":
+        if cache_config.enable_prefix_caching is not False:
+            logger.info(
+                "TurboQuant on a hybrid model: disabling prefix caching. The Mamba "
+                "state is not block-checkpointed outside mamba_cache_mode='align', "
+                "so no prefix hit can be served, and hashing an un-aligned Mamba "
+                "group against the attention group is what makes cache init fail."
+            )
+        cache_config.enable_prefix_caching = False
+
     if cache_config.enable_prefix_caching and cache_config.mamba_cache_mode == "align":
         cache_config.mamba_block_size = cache_config.block_size
     else:

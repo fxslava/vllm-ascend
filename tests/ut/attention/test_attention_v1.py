@@ -180,7 +180,7 @@ class TestAscendAttentionBackend(TestBase):
 
 class TestAscendAttentionMetadataBuilder(TestBase):
     def setUp(self):
-        self.mock_vllm_config = MagicMock()
+        self.mock_vllm_config = MagicMock(additional_config={})
         self.mock_vllm_config.speculative_config = None
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
         self.mock_vllm_config.model_config.max_model_len = 640
@@ -419,7 +419,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.layer_no_quant.layer_name = "test_layer"
         self.layer_no_quant._k_scale_float = 1.0
         self.layer_no_quant._v_scale_float = 1.0
-        self.mock_vllm_config = MagicMock()
+        self.mock_vllm_config = MagicMock(additional_config={})
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
         self.mock_vllm_config.cache_config.cache_dtype = "float16"
 

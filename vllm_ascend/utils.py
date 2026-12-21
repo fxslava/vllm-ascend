@@ -261,6 +261,28 @@ def model_uses_kpool_indexer(model_config: Any | None) -> bool:
     return any(hasattr(getattr(model_config, attr, None), "index_kpool") for attr in ("hf_text_config", "hf_config"))
 
 
+def get_sparse_index_kpool(model_config: Any | None) -> int | None:
+    """Return the active sparse index-kpool ratio, if configured.
+
+    Public twin of ``patch_mamba_config._get_sparse_index_kpool``: the
+    platform's TurboQuant block-size rounding
+    (:meth:`NPUPlatform.update_block_size_for_backend`) needs the ratio without
+    importing the patch module -- importing it registers the mamba-config
+    override as a side effect, which the 310P hardware profile must not see.
+    """
+    for config_name in ("hf_text_config", "hf_config"):
+        config = getattr(model_config, config_name, None)
+        if config is None or getattr(config, "index_topk", None) is None:
+            continue
+        if not hasattr(config, "index_kpool"):
+            continue
+        index_kpool = config.index_kpool
+        if not isinstance(index_kpool, int) or index_kpool <= 1:
+            raise ValueError("Sparse index-kpool models require index_kpool to be an integer greater than 1.")
+        return index_kpool
+    return None
+
+
 def model_uses_sfa_sparse(model_config: Any | None) -> bool:
     hf_text_config = getattr(model_config, "hf_text_config", None)
     hf_config = getattr(model_config, "hf_config", None)
@@ -1073,7 +1095,7 @@ def lmhead_tp_max_num_logits(max_num_reqs: int, logits_rows_per_req: int) -> int
 
 
 def lmhead_tp_pad_rows(rows: torch.Tensor, capacity: int, formula: str) -> torch.Tensor:
-    """Zero-pad the leading dim of ``rows`` up to ``capacity`` — the one pad
+    """Zero-pad the leading dim of ``rows`` up to ``capacity`` â€” the one pad
     primitive both head paths share; for 1-D indices the zero padding is the
     safe row-0 gather index, overrun fails fast with ``formula`` named."""
     num_rows = rows.shape[0]
@@ -1234,7 +1256,7 @@ def is_vl_model(vllm_config: VllmConfig = None):
         vllm_config = get_current_vllm_config_or_none()
     if _IS_VL_MODEL is None and vllm_config and vllm_config.model_config:
         model_config = vllm_config.model_config
-        # Primary: vllm's own VL detection — hf_config is the top-level
+        # Primary: vllm's own VL detection â€” hf_config is the top-level
         # (multimodal) config; hf_text_config is the language-model sub-config.
         # They are the same object for pure-text models.
         if model_config.hf_config is not model_config.hf_text_config:
@@ -1388,7 +1410,7 @@ def is_pd_decode_recompute_scheduler_enabled(vllm_config: VllmConfig | None = No
             # `get_ascend_config().vllm_config` as a second fallback, but
             # vllm_config is no longer a member of AscendConfig (Plan B).
             # get_current_vllm_config_or_none returns None outside an engine
-            # context — which is the exact case where the old fallback also
+            # context â€” which is the exact case where the old fallback also
             # could not supply a usable runtime config, so `vllm_config is None`
             # below handles it identically.
             from vllm.config import get_current_vllm_config_or_none

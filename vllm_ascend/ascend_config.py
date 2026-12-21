@@ -36,6 +36,7 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
+from vllm_ascend.quantization.turboquant_launch import TURBOQUANT_CACHE_DTYPE
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -1005,7 +1006,7 @@ class AscendConfig:
 
         cache_config = getattr(vc, "cache_config", None)
         cache_dtype = getattr(cache_config, "cache_dtype", None)
-        self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
+        self.enable_sparse_sfa_turboquant = cache_dtype == TURBOQUANT_CACHE_DTYPE and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
@@ -2074,6 +2075,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # where extra="forbid" can reject unknown options.
     _NON_USER_INPUT_KEYS = {
         # control-flow flag (singleton/cache refresh), not a configuration field
+        "swa_sink_prefill",
+        "turboquant_hybrid",
+        "turboquant_legacy_sink_tail",
         "refresh",
         # Upstream-injected by EngineArgs for the generic GDN/KDA prefill
         # backend selector; Ascend supports only the triton value (FLA kernels

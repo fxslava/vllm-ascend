@@ -14,6 +14,7 @@
 
 import inspect
 import os
+from unittest.mock import patch
 
 import vllm_ascend.envs as envs_ascend
 from tests.ut.base import TestBase
@@ -29,12 +30,18 @@ def _boolean_env_var_names() -> set[str]:
     return {name for name, handler in envs_ascend.env_variables.items() if "_bool_env(" in inspect.getsource(handler)}
 
 
+TURBOQUANT_MODE_VARS = ("TURBOQUANT_QUANT_MODE", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE")
+
+
 class TestEnvVariables(TestBase):
     def setUp(self):
         self.env_vars = list(envs_ascend.env_variables.keys())
         self.boolean_vars = _boolean_env_var_names()
 
+    @patch.dict(os.environ)
     def test_env_vars_behavior(self):
+        for name in TURBOQUANT_MODE_VARS:
+            os.environ.pop(name, None)
         for var_name in self.env_vars:
             with self.subTest(var=var_name):
                 original_val = os.environ.get(var_name)
@@ -46,7 +53,9 @@ class TestEnvVariables(TestBase):
                     self.assertEqual(getattr(envs_ascend, var_name), var_handler())
 
                     handler_source = inspect.getsource(var_handler)
-                    if var_name in self.boolean_vars or "_strict_binary_env(" in handler_source:
+                    if var_name in TURBOQUANT_MODE_VARS:
+                        test_vals = ["UNIFORM", "LM4", "E8"]
+                    elif var_name in self.boolean_vars or "_strict_binary_env(" in handler_source:
                         test_vals = ["1", "0"]
                     elif "int(" in handler_source or "_positive_int_env(" in handler_source:
                         test_vals = ["123", "456"]

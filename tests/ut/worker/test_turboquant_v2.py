@@ -5,12 +5,20 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+    MambaSpec,
+    UniformTypeKVCacheSpecs,
+)
 
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.dsa_v1 import AscendDSAC4Backend, AscendDSAImpl
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, turboquant_cache_spec
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
+from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -325,3 +333,36 @@ def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale
     components = _runtime_views(raw, spec, 3)
     assert components[0].shape == (3, 32, 1, 128)
     assert components[1].shape == (3, 32, 1, 1)
+
+
+def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch):
+    block = 1024
+    page = block * 4096
+    window = 73
+    slots = 3
+    dense = FullAttentionSpec(block_size=block, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
+    attn = turboquant_cache_spec(
+        dense, page_size_padded=page, quant_mode=2, uses_swa_sink=True, precision_window=window
+    )
+    state = MambaSpec(
+        block_size=block, shapes=((4,), (5,)), dtypes=(torch.bfloat16, torch.float32), page_size_padded=page
+    )
+    groups = [KVCacheGroupSpec([name], spec) for name, spec in (("a", attn), ("m1", state), ("m2", state))]
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: groups)
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.get_kv_cache_spec = lambda: {g.layer_names[0]: g.kv_cache_spec for g in groups}
+    worker.vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: SimpleNamespace(is_layer_compact=True, is_block_compact=True)
+        ),
+        kv_transfer_config=None,
+        scheduler_config=SimpleNamespace(max_num_seqs=slots),
+    )
+    reserve = slots * window * 4096
+    physical = block * 544 + 32
+    scale = worker._scale_kv_cache_memory_for_multi_group
+    assert scale(reserve + 4 * physical) == 4 * page
+    assert scale(reserve + 4 * physical - 1) // page == 3
+    with pytest.raises(ValueError, match="exact KV rings"):
+        scale(reserve - 1)

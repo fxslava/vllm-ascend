@@ -53,6 +53,7 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     runner.cache_config.kv_sharing_fast_prefill = False
     runner.jit_warmup_registry.activate.side_effect = nullcontext
     runner.compilation_config.static_forward_context = context
+    runner.vllm_config.additional_config = {}
     runner.vllm_config.compilation_config = runner.compilation_config
     runner.vllm_config.cache_config.get_resolved_kv_cache_layout.return_value = KVCacheLayout.BLHNC
     runner.vllm_config.aux_output_config.enabled = False
