@@ -54,6 +54,7 @@ from vllm_ascend.attention.turboquant_telemetry import (
     TURBOQUANT_PROFILE_NOTICE,
     TURBOQUANT_PROFILE_TRACE_DIR,
     InferenceTelemetry,
+    prefill_range,
     trace_turboquant_phase,
     turboquant_profile_enabled,
 )
@@ -310,6 +311,26 @@ class AscendTurboQuantBackend(AscendAttentionBackend):
         for kv_cache in kv_caches:
             for cache in adapter.block_major_cache_views(kv_cache):
                 cache[dst_indices] = cache[src_indices]
+
+
+def _ingestion_label(backend, attn_metadata, num_actual_tokens, phase):
+    config = backend.adapter.config
+    stages = ",".join(sorted(stage.value for stage in config.kernel_stages)) or "none"
+    lengths = getattr(attn_metadata, "seq_lens_list", None)
+    requests = len(lengths) if lengths is not None else 0
+    return (
+        f"ingestion kernel_stages={stages} quant_mode={int(config.quant_mode)} phase={phase.name} "
+        f"num_actual_tokens={num_actual_tokens} num_requests={requests} "
+        f"trusted_prefill_slots={getattr(attn_metadata, 'turboquant_trusted_prefill_slots', False)}"
+    )
+
+
+def _history_label(backend, attn_metadata, batch_size, dtype, *, row=0, prefix=None):
+    rows = prefix if prefix is not None else max(attn_metadata.seq_lens_list[:batch_size])
+    workspace = getattr(attn_metadata, "turboquant_prefill_workspace", None)
+    capacity = workspace.dense.shape[1] if workspace is not None else 0
+    overflow = workspace is not None and rows > capacity
+    return f"_gather_dense_kv rows={rows} workspace_rows={capacity} overflow={overflow}"
 
 
 class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
@@ -652,6 +673,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         result = self._merge_precision((emulator.inverse_rotate(context), history_lse), (recent, recent_lse))
         output[rows] = result.to(output.dtype)
 
+    @prefill_range()
     def _prefill_rows(self, query, key, value, output, positions=None, causal=True):
         """One softmax over the old prefix and original projections, with bounded mask storage."""
         prefix = len(key) - len(query)
@@ -1080,6 +1102,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             ).squeeze(0)
         return result
 
+    @prefill_range()
     def reshape_and_cache(
         self,
         query: torch.Tensor,
@@ -1143,6 +1166,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         notify_kv_cache_written()
         return query, key, value, output
 
+    @prefill_range(_ingestion_label)
     def _ingestion_inputs(
         self,
         attn_metadata: AscendMetadata,
@@ -1168,6 +1192,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             return TurboQuantIngestionPhase.PREFILL
         return TurboQuantIngestionPhase.DECODE
 
+    @prefill_range(_history_label)
     def _gather_dense_kv(
         self,
         attn_metadata: AscendMetadata,
@@ -1242,6 +1267,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         return torch.where(live_token_mask, dense_key, zero), torch.where(live_token_mask, dense_value, zero)
 
     @trace_turboquant_phase
+    @prefill_range()
     def _run_dense_attention(
         self,
         query: torch.Tensor,
@@ -1413,6 +1439,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             query_rot.narrow(0, 0, required_rotated_query_floats),
         )
 
+    @prefill_range()
     def _forward_prefill_no_cache(
         self,
         query: torch.Tensor,

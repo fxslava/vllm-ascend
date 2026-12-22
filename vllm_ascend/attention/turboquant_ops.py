@@ -23,6 +23,7 @@ from vllm_ascend.attention.turboquant_telemetry import (
     DispatchImplementation,
     DispatchObserver,
     create_dispatch_observer,
+    prefill_range,
     trace_turboquant_phase,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
@@ -457,6 +458,7 @@ class TurboQuantOpsAdapter:
         self.dispatch_observer.record(TURBOQUANT_OP_ROTATE, DispatchImplementation.PYTORCH, activations=activations)
         return self._reference_rotate(activations, emulator)
 
+    @prefill_range()
     def inverse_rotate(self, rotated: torch.Tensor, emulator: TurboQuantEmulator) -> torch.Tensor:
         if self.has_kernel(TURBOQUANT_OP_ROTATE):
             self.dispatch_observer.record(TURBOQUANT_OP_ROTATE, DispatchImplementation.CUSTOM_OP, rotated=rotated)
@@ -501,6 +503,7 @@ class TurboQuantOpsAdapter:
         self.dispatch_observer.record(TURBOQUANT_OP_QUANTIZE_PACK, DispatchImplementation.PYTORCH, rotated=rotated)
         return self._reference_quantize_and_pack(rotated, emulator)
 
+    @prefill_range()
     def unpack_and_dequantize(
         self, packed: torch.Tensor, scales: torch.Tensor, emulator: TurboQuantEmulator
     ) -> torch.Tensor:
@@ -534,6 +537,7 @@ class TurboQuantOpsAdapter:
         return emulator.dequantize(emulator.unpack(packed), scales)
 
     @trace_turboquant_phase
+    @prefill_range()
     def reshape_and_cache_prefill(
         self,
         key: torch.Tensor,
@@ -574,6 +578,7 @@ class TurboQuantOpsAdapter:
             key, value, key_cache, value_cache, scale_cache, slot_mapping, emulator, validate_slots=validate_slots
         )
 
+    @prefill_range()
     def _ingest_prefill_with_kernels(
         self,
         key: torch.Tensor,
@@ -633,6 +638,7 @@ class TurboQuantOpsAdapter:
                 validate_slots=validate_slots,
             )
 
+    @prefill_range()
     def _kernel_cache_prefill(
         self,
         key: torch.Tensor,
@@ -671,6 +677,7 @@ class TurboQuantOpsAdapter:
             self.config.quant_mode if quant_mode is None else quant_mode,
         )
 
+    @prefill_range()
     def _reference_reshape_and_cache_prefill(
         self,
         key: torch.Tensor,
@@ -696,6 +703,7 @@ class TurboQuantOpsAdapter:
         )
 
     @trace_turboquant_phase
+    @prefill_range()
     def reshape_scatter_decode(
         self,
         key: torch.Tensor,
@@ -836,6 +844,7 @@ class TurboQuantOpsAdapter:
     _nz_scale_slot_floats = staticmethod(turboquant_reference_cache.nz_scale_slot_floats)
 
     @trace_turboquant_phase
+    @prefill_range()
     def gather(
         self,
         key_cache: torch.Tensor,
@@ -905,6 +914,7 @@ class TurboQuantOpsAdapter:
     _reference_gather_pages_strip = staticmethod(turboquant_reference_cache.gather_pages_strip)
     _reference_gather_pages_nz = staticmethod(turboquant_reference_cache.gather_pages_nz)
 
+    @prefill_range()
     def dequantize_cache(
         self,
         packed: torch.Tensor,

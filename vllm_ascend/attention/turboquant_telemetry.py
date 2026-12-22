@@ -12,6 +12,7 @@ import importlib
 import logging
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from enum import Enum
 from functools import wraps
 from types import TracebackType
@@ -36,6 +37,30 @@ TURBOQUANT_PROFILE_NOTICE: Final[str] = (
 
 _Result = TypeVar("_Result")
 _Parameters = ParamSpec("_Parameters")
+
+
+# Scoped to one worker forward. No shared counter or process-wide profiler.
+PREFILL_CAPTURE: Final = ContextVar("turboquant_prefill_capture", default=False)
+
+
+def prefill_range(label=None):
+    """Install ranges only at opt-in startup. Evaluate dynamic labels only during capture."""
+
+    def decorate(fn):
+        if not envs.VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL:
+            return fn
+
+        @wraps(fn)
+        def marked(*args, **kwargs):
+            if torch.compiler.is_compiling() or not PREFILL_CAPTURE.get():
+                return fn(*args, **kwargs)
+            name = label(*args, **kwargs) if callable(label) else label or fn.__name__
+            with torch.profiler.record_function(f"tq::{name}"):
+                return fn(*args, **kwargs)
+
+        return marked
+
+    return decorate
 
 
 def trace_turboquant_phase(forward: Callable[_Parameters, _Result]) -> Callable[_Parameters, _Result]:
@@ -85,7 +110,12 @@ class DispatchObserver(Protocol):
     ) -> None: ...
 
 
+def _dispatch_label(observer, operation, implementation, **tensors):
+    return f"dispatch stage={operation} impl={implementation.value}"
+
+
 class NullDispatchObserver:
+    @prefill_range(_dispatch_label)
     def record(self, operation: str, implementation: DispatchImplementation, **tensors: torch.Tensor | None) -> None:
         pass
 
@@ -93,6 +123,7 @@ class NullDispatchObserver:
 class LoggingDispatchObserver:
     """Read tensor metadata only; never copy or synchronise tensor contents."""
 
+    @prefill_range(_dispatch_label)
     def record(self, operation: str, implementation: DispatchImplementation, **tensors: torch.Tensor | None) -> None:
         tensor_items = [(name, tensor) for name, tensor in tensors.items() if isinstance(tensor, torch.Tensor)]
         devices = sorted({str(tensor.device) for _, tensor in tensor_items})
@@ -156,13 +187,24 @@ class NpuProfilerBackend:
         capture_query = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
         return bool(capture_query()) if capture_query is not None else False
 
-    def open_session(self, trace_directory: str) -> ProfilerSession:
+    def open_session(self, trace_directory: str, *, offline: bool = False) -> ProfilerSession:
         profiler = importlib.import_module("torch_npu").profiler
+        options = {}
+        if offline:
+            options["experimental_config"] = profiler._ExperimentalConfig(
+                profiler_level=profiler.ProfilerLevel.Level1,
+                aic_metrics=profiler.AiCMetrics.AiCoreNone,
+                data_simplification=False,
+            )
+            handler = profiler.tensorboard_trace_handler(trace_directory, analyse_flag=False)
+        else:
+            handler = profiler.tensorboard_trace_handler(trace_directory)
         return profiler.profile(
             activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
-            on_trace_ready=profiler.tensorboard_trace_handler(trace_directory),
+            on_trace_ready=handler,
             record_shapes=False,
             with_stack=False,
+            **options,
         )
 
 

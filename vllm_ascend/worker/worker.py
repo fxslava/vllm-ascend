@@ -120,6 +120,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.profiler.turboquant_prefill import profile_prefill
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -1031,6 +1032,7 @@ class NPUWorker(GPUWorker):
         )
 
     @fault_barrier_wrapper
+    @profile_prefill
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",

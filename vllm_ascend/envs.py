@@ -132,6 +132,20 @@ env_variables: dict[str, Callable[[], Any]] = {
     "TURBOQUANT_OPS_NAMESPACE": lambda: os.getenv("TURBOQUANT_OPS_NAMESPACE", "turboquant_ops"),
     # Enable profiling with 1, true, yes or on (default 0).
     "TURBOQUANT_PROFILE": lambda: os.getenv("TURBOQUANT_PROFILE", "0").strip().lower() in {"1", "true", "yes", "on"},
+    # Non-sensitive worker diagnostics. Enable bounded TurboQuant prefill profiling with 1 (default 0).
+    "VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL": lambda: _strict_binary_env("VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL"),
+    # Writable local directory (default ./turboquant_traces). Traces can contain model metadata.
+    "VLLM_ASCEND_TURBOQUANT_PROFILE_DIR": lambda: os.getenv(
+        "VLLM_ASCEND_TURBOQUANT_PROFILE_DIR", "./turboquant_traces"
+    ),
+    # Maximum captured scheduler steps per worker (positive integer, default 1).
+    "VLLM_ASCEND_TURBOQUANT_PROFILE_MAX_CAPTURES": lambda: int(
+        os.getenv("VLLM_ASCEND_TURBOQUANT_PROFILE_MAX_CAPTURES", "1")
+    ),
+    # Minimum scheduled tokens in a single-request prefill chunk (integer >= 2, default 2).
+    "VLLM_ASCEND_TURBOQUANT_PROFILE_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_ASCEND_TURBOQUANT_PROFILE_MIN_TOKENS", "2")
+    ),
     # Select fused attention API v1 or v2, or auto (default) for runtime detection.
     "TURBOQUANT_FIA_VERSION": lambda: os.getenv("TURBOQUANT_FIA_VERSION", "auto"),
 }
@@ -140,13 +154,10 @@ env_variables: dict[str, Callable[[], Any]] = {
 
 
 def register_turboquant_envs(environment_variables: dict[str, Callable[[], Any]]) -> None:
-    """Let core vLLM recognize the legacy mode alias when the plugin loads.
-
-    Register only our known alias, preserving unknown-variable diagnostics for
-    misspelled options. New launchers should use TURBOQUANT_QUANT_MODE instead.
-    """
-    name = "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"
-    environment_variables.setdefault(name, env_variables[name])
+    """Register the legacy mode alias and bounded worker profiling controls."""
+    for name, handler in env_variables.items():
+        if name == "VLLM_ASCEND_TURBOQUANT_QUANT_MODE" or name.startswith("VLLM_ASCEND_TURBOQUANT_PROFILE_"):
+            environment_variables.setdefault(name, handler)
 
 
 def __getattr__(name: str):
