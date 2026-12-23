@@ -1,4 +1,91 @@
-# Profile TurboQuant prefill on v0.34.0
+# Profile baseline and TurboQuant prefill on v0.34.0
+
+## Compare the same prompt on Ascend 950PR
+
+Run inside `vllm_ascend_v034_test` with CANN 9.3.0.P031, this checkout installed,
+the native LM4 extension built and one idle visible device. Use a fresh output
+directory. From the repository root run
+
+```bash
+bash benchmarks/scripts/verify_attention_diagnostics.sh /models/Qwen3.5-27B-w8a8-mtp /tmp/attention-ab
+```
+
+The check starts and stops two single-rank servers sequentially. Both receive
+the same synthetic 8192-token prompt, BF16 activations, one output token,
+prefix caching off, no speculative decoding and no SWA. The checkpoint name
+can include MTP. The harness leaves graph selection and block sizing to the
+engine. It checks shutdown logs for EngineDeadError and leaked resources,
+requires exported FIA tasks on both sides, and checks that LM4 resolved to
+a 1024-token manager block with 128-token kernel blocks and no precision ring.
+Use an optional third argument for the port. Server logs and probe data remain
+under the run directory. Keep them inside the profiling environment.
+
+To collect just the comparison on the host when permitted, run
+
+```bash
+docker cp vllm_ascend_v034_test:/tmp/attention-ab/export/comparison.md .
+docker cp vllm_ascend_v034_test:/tmp/attention-ab/export/comparison.json .
+docker cp vllm_ascend_v034_test:/tmp/attention-ab/export/comparison.csv .
+```
+
+## Convert existing captures
+
+For ais_bench use the same bounded worker controls below in **both** servers.
+Use separate roots, one worker per root. Set `ENABLE_TURBOQUANT=0` and unset
+both quant-mode variables for baseline. Use `ENABLE_TURBOQUANT=1`,
+`TURBOQUANT_QUANT_MODE=LM4` and
+`TURBOQUANT_KERNEL_STAGES=reshape_and_cache,scatter,decode` for LM4.
+Do not start msprof recording concurrently. Send the same single-request
+prompt after startup. Only qualifying chunks advance the capture index.
+Shut down the servers before running the helper.
+
+```bash
+tool=benchmarks/scripts/attention_diagnostics.py
+python "$tool" pair /tmp/base-raw /tmp/lm4-raw /tmp/ab-report --step 1
+# Compare another captured step without converting again.
+python "$tool" compare /tmp/ab-report/baseline /tmp/ab-report/lm4 /tmp/ab-step2 --step 2
+# Standalone conversion also accepts one PROF_* or *_ascend_pt folder.
+python "$tool" export /tmp/old-run/PROF_example /tmp/converted
+```
+
+Use new output directories outside the input trees. Each worker writes
+`capture.json` next to its raw step after profiler stop. It carries a digest of
+host prompt IDs for matching, never the IDs themselves. Comparison requires
+the same digest, step, phase, prefix length and scheduled length. Old dumps
+without this metadata still support standalone export. For continuations,
+capture the initial chunk too. Keep per-request inputs and raw traces local.
+
+The helper reuses existing exports or stages one dump in a physical temporary
+directory. Allow disk space for the copy and converted files. Select a linked
+run by its root path. Links inside the payload are rejected to avoid copying
+unrelated files. Analysis runs in a separate process. If torch_npu analysis
+is unavailable or produces no device tasks, the helper invokes msprof with
+`--parse=on --export=on --type=all`, then retries a text export if needed.
+A failed conversion exits nonzero and preserves the input. No parser process
+runs in the worker.
+
+Each `{baseline,lm4}/step_N/` contains normalized `task_time.csv`,
+`categories.csv`, `top_kernels.csv`, `summary.json` and a local
+`trace_view.json` when available. `comparison.md` and `comparison.json`
+compare the selected step. The CSV gives LM4 minus baseline time and
+LM4/baseline ratios for matched categories. Missing values stay blank.
+Use one device task source per step in priority
+order of kernel_details, op_summary, task_time, then device trace events.
+Times are microseconds. The p90 uses nearest rank. Cache write histogram
+bins are disjoint, labeled by inclusive upper bound. Inspect the per-kernel
+breakdown before attributing a second peak to one writer.
+
+Logical FIA submissions include shapes and host-provided sequence lengths.
+FULL graph replay can bypass Python calls. Device task counts and durations
+are separate. The graph policy can include FULL while an individual prefill
+step executes PIECEWISE. The KV budget is the worker's scheduler-facing value.
+Capacity uses the upstream concurrency estimate and can be unavailable.
+Uncovered gaps use the union of task intervals across streams on one device.
+Missing timestamps yield unknown gaps. Host synchronization events may overlap
+and include profiler stop. Neither their sum nor the sum of overlapping task
+durations measures TTFT. Repeat latency measurements with profiling disabled.
+
+## Isolate LM4 writers
 
 Use an idle single-NPU server built from `codex/tq-compact-e8-34` with its native
 TurboQuant extension. The example uses Qwen3.5-27B, BF16 activations, four KV
@@ -60,7 +147,7 @@ serve_probe() {
 }
 
 serve_probe reshape_and_cache,scatter,decode A
-# After the two probes, stop A with Ctrl-C, inspect it below, then run
+# After the probe, stop A with Ctrl-C, inspect it below, then run
 # serve_probe decode,scatter B
 ```
 
@@ -83,9 +170,10 @@ the chunk budget can change which steps are saved. The profiler flushes each
 step even on a forward error. The inspected torch_npu 2.13 build synchronizes
 once in `stop_trace`. Analysis runs offline to avoid a parser pool in the worker.
 
-## Verify shutdown and export
+## Optional manual inspection of worker ranges
 
-After Ctrl-C returns, use the first shell before starting the other run.
+For automatic conversion use the helper above. To inspect the original profiler
+outputs manually after Ctrl-C, use the first shell before starting the other run.
 Check that the server and worker PIDs have exited and the server log has no
 resource tracker warnings. The semaphore comparison assumes an idle container.
 

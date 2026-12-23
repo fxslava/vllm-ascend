@@ -132,7 +132,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     "TURBOQUANT_OPS_NAMESPACE": lambda: os.getenv("TURBOQUANT_OPS_NAMESPACE", "turboquant_ops"),
     # Enable profiling with 1, true, yes or on (default 0).
     "TURBOQUANT_PROFILE": lambda: os.getenv("TURBOQUANT_PROFILE", "0").strip().lower() in {"1", "true", "yes", "on"},
-    # Non-sensitive worker diagnostics. Enable bounded TurboQuant prefill profiling with 1 (default 0).
+    # Non-sensitive worker diagnostics. Enable bounded prefill profiling with or without TurboQuant with 1 (default 0).
     "VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL": lambda: _strict_binary_env("VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL"),
     # Writable local directory (default ./turboquant_traces). Traces can contain model metadata.
     "VLLM_ASCEND_TURBOQUANT_PROFILE_DIR": lambda: os.getenv(

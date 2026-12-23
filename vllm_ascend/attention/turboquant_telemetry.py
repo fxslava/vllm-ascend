@@ -40,7 +40,49 @@ _Parameters = ParamSpec("_Parameters")
 
 
 # Scoped to one worker forward. No shared counter or process-wide profiler.
-PREFILL_CAPTURE: Final = ContextVar("turboquant_prefill_capture", default=False)
+PREFILL_CAPTURE: Final[ContextVar[dict[str, Any] | None]] = ContextVar("prefill_capture", default=None)
+
+
+def record_prefill_graph(prepare):
+    """Record the selected execution mode, which can differ from the engine policy."""
+    if not envs.VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL:
+        return prepare
+
+    @wraps(prepare)
+    def marked(self, scheduler_output, batch_req_state, batch_desc, *args, **kwargs):
+        capture = PREFILL_CAPTURE.get()
+        if capture:
+            capture["graph_step"] = getattr(batch_desc.cg_mode, "name", None)
+        return prepare(self, scheduler_output, batch_req_state, batch_desc, *args, **kwargs)
+
+    return marked
+
+
+def record_prefill_fia(forward):
+    """Count logical submissions without transferring any device lengths to the host."""
+    if not envs.VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL:
+        return forward
+
+    @wraps(forward)
+    def marked(owner, query, key, value, *args, **kwargs):
+        capture = None if torch.compiler.is_compiling() else PREFILL_CAPTURE.get()
+        if capture:
+            layout = kwargs.get("input_layout", args[0] if args else None)
+            entry = {
+                "layout": layout if isinstance(layout, str) else None,
+                "query": list(query.shape),
+                "key": list(key.shape),
+                "value": list(value.shape),
+                "paged": kwargs.get("block_table") is not None,
+            }
+            for index, name in enumerate(("actual_seq_lengths", "actual_seq_lengths_kv"), 1):
+                lengths = kwargs.get(name, args[index] if len(args) > index else None)
+                if isinstance(lengths, (list, tuple)) and all(isinstance(x, int) for x in lengths):
+                    entry[name] = list(lengths)
+            capture["fia"].append(entry)
+        return forward(owner, query, key, value, *args, **kwargs)
+
+    return marked
 
 
 def prefill_range(label=None):

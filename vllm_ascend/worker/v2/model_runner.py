@@ -79,6 +79,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
+from vllm_ascend.attention.turboquant_telemetry import record_prefill_graph
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -1345,6 +1346,7 @@ class NPUModelRunner(GPUModelRunner):
 
         return input_batch
 
+    @record_prefill_graph
     def prepare_inputs(
         self,
         scheduler_output: SchedulerOutput,

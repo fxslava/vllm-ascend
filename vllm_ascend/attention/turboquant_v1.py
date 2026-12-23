@@ -57,6 +57,7 @@ from vllm_ascend.attention.turboquant_telemetry import (
     TURBOQUANT_PROFILE_TRACE_DIR,
     InferenceTelemetry,
     prefill_range,
+    record_prefill_fia,
     trace_turboquant_phase,
     turboquant_profile_enabled,
 )
@@ -1273,6 +1274,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
 
     @trace_turboquant_phase
     @prefill_range()
+    @record_prefill_fia
     def _run_dense_attention(
         self,
         query: torch.Tensor,

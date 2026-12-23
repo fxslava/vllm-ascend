@@ -42,6 +42,8 @@ def test_disabled_identity(monkeypatch):
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL", raising=False)
     assert profile.profile_prefill(batch) is batch
     assert telemetry.prefill_range()(batch) is batch
+    assert telemetry.record_prefill_graph(batch) is batch
+    assert telemetry.record_prefill_fia(batch) is batch
 
 
 def test_offline_npu_export(monkeypatch):
@@ -149,3 +151,95 @@ def test_metadata_and_history_threshold():
     assert "phase=DECODE" in _ingestion_label(backend, metadata, 1, TurboQuantIngestionPhase.DECODE)
     for rows, overflow in [(4096, False), (4097, True)]:
         assert _history_label(backend, metadata, 1, torch.bfloat16, prefix=rows).endswith(f"overflow={overflow}")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_shared_hook_metadata_and_shutdown(capture, monkeypatch, tmp_path, enabled):
+    worker, backend = capture
+    monkeypatch.setenv("ENABLE_TURBOQUANT", str(int(enabled)))
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    worker.vllm_config.compilation_config = SimpleNamespace(cudagraph_mode=SimpleNamespace(name="FULL_AND_PIECEWISE"))
+    worker.available_kv_cache_memory_bytes = 123456
+    spec = SimpleNamespace(block_size=1024 if enabled else 896)
+    group = SimpleNamespace(backend=Mock, layer_names=["attention"], kernel_block_size=128, kv_cache_spec=spec)
+    worker.model_runner = SimpleNamespace(
+        attn_groups=[[group]], kv_cache_config=SimpleNamespace(kv_cache_groups=[group], num_blocks=100)
+    )
+    worker.vllm_config.model_config = SimpleNamespace(max_model_len=32768)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.core.kv_cache_utils",
+        SimpleNamespace(get_max_concurrency_for_kv_cache_config=lambda config, cache: 1.5),
+    )
+    sessions = []
+
+    def start(directory, *, offline):
+        assert offline
+        (Path(directory) / "worker_ascend_pt" / "PROF_test").mkdir(parents=True)
+        session = Mock(__enter__=Mock(), __exit__=Mock())
+        sessions.append(session)
+        return session
+
+    backend.open_session.side_effect = start
+
+    @telemetry.record_prefill_fia
+    def attend(owner, query, key, value, **kwargs):
+        return query
+
+    @telemetry.record_prefill_graph
+    def prepare(self, scheduler_output, batch_req_state, batch_desc):
+        return scheduler_output
+
+    @profile.profile_prefill
+    def run(worker, scheduler_output):
+        desc = SimpleNamespace(cg_mode=SimpleNamespace(name="PIECEWISE"))
+        prepare(worker, scheduler_output, None, desc)
+        query = torch.empty(256, 24, 256, device="meta")
+        key = torch.empty(256, 4, 256, device="meta")
+        assert (
+            attend(
+                worker,
+                query,
+                key,
+                key,
+                input_layout="TND",
+                actual_seq_lengths=[256],
+                actual_seq_lengths_kv=torch.empty(1, device="meta"),
+            )
+            is query
+        )
+        return scheduler_output
+
+    new = batch(256)
+    new.scheduled_new_reqs[0].prompt_token_ids = list(range(512))
+    cached = batch(256, cached=True)
+    cached.scheduled_cached_reqs.req_ids = ["req"]
+    cached.scheduled_cached_reqs.num_computed_tokens = [256]
+    for output in (new, cached):
+        assert run(worker, output) is output
+        assert not telemetry.PREFILL_CAPTURE.get()
+    assert len(sessions) == 2
+    for session in sessions:
+        session.__enter__.assert_called_once()
+        session.__exit__.assert_called_once_with(None, None, None)
+    first, second = [json.loads(p.read_text()) for p in sorted(tmp_path.glob("*/capture.json"))]
+    assert first["completed"] and first["turboquant"] is enabled
+    assert first["quant_mode"] == (1 if enabled else None)
+    assert first["graph_step"] == "PIECEWISE" and first["graph_policy"] == "FULL_AND_PIECEWISE"
+    assert first["scheduler_kv_bytes"] == 123456
+    assert first["token_capacity"] == 49152 and first["lcm_block_size"] == spec.block_size
+    assert first["attention_blocks"][0]["manager"] == spec.block_size
+    assert first["attention_blocks"][0]["kernel"] == 128
+    assert first["prompt_hash"] == second["prompt_hash"] and first["prompt_hash"]
+    assert first["phase"] == "prefill" and second["phase"] == "continuation" and second["prefix_tokens"] == 256
+    assert first["fia"] == [
+        {
+            "query": [256, 24, 256],
+            "key": [256, 4, 256],
+            "value": [256, 4, 256],
+            "layout": "TND",
+            "paged": False,
+            "actual_seq_lengths": [256],
+        }
+    ]

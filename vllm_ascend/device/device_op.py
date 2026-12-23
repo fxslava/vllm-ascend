@@ -25,6 +25,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.attention.turboquant_telemetry import record_prefill_fia
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
@@ -314,6 +315,7 @@ class BaseDeviceAdaptor:
         )
 
     @classmethod
+    @record_prefill_fia
     def npu_fused_infer_attention_score(
         cls,
         query: torch.Tensor,
@@ -1232,6 +1234,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         super().reshape_and_cache(key, value, key_cache, value_cache, slot_mapping)
 
     @classmethod
+    @record_prefill_fia
     def npu_fused_infer_attention_score(
         cls,
         query: torch.Tensor,
