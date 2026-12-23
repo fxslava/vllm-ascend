@@ -129,7 +129,7 @@ varies by build. Compare the same step and layer across A and B.
 | Reference LM4 | `tq::_reference_reshape_and_cache_prefill` → `tq::write_slots` → `tq::quantize_lloyd_max` and `tq::pack`. Compare K and V encoding, reductions and indexed stores. |
 | First chunk | `tq::_forward_prefill_no_cache` → `tq::_run_dense_attention`. Look for `npu_fused_infer_attention_score` or `npu_fused_infer_attention_score_v2`. |
 | History | `tq::_gather_dense_kv rows=16384 workspace_rows=4096 overflow=True` → `tq::gather` → `tq::gather_pages_nz` → `tq::unpack` and `tq::pack` (repack). Then `tq::dequantize_cache`, `tq::unpack_and_dequantize`, `tq::dequantize`, `tq::inverse_rotate`. Eligible smaller prefixes use `tq::reconstruct_live_nz`. Zero workspace rows indicate missing scratch. |
-| Continuation | Count `tq::_run_dense_attention` under `tq::_prefill_rows`. Expect 32 calls per full-attention layer for 4096 queries at 128 per tile. Check mask preparation and gaps between calls. |
+| Continuation | Count `tq::_run_dense_attention` under `tq::_prefill_rows`. For 4096 queries in one continuation, expect 1 TND, 4 BSND-1024 or 32 BSND-128 calls per full-attention layer. |
 | GDN | Separate `tq::gdn.causal_conv1d_fn`, `tq::gdn.fla.chunk_gated_delta_rule_fwd` and `tq::gdn.npu_chunk_gated_delta_rule` from `tq::gdn.triton.chunk_gated_delta_rule` or `tq::gdn.checkpoint`. |
 | Waits | Inspect `aten::item`, `aten::_local_scalar_dense`, `aclrtMemcpy`, `aclrtSynchronizeStream`, `aclrtSynchronizeDevice` and D2H copies. Separate the profiler's terminal synchronization from waits inside a range. |
 
@@ -137,3 +137,118 @@ Use the device critical path across both long-prompt steps. Avoid adding
 nested host times or overlapping kernel times. For absolute TTFT repeat the
 same requests with profiling off. These traces omit API queueing, tokenization
 and the separate sampling call.
+
+## Wide continuation prefill
+
+The default `--additional-config '{"turboquant_continuation":"tnd"}'` processes
+each causal continuation with more than one live query in one dense TND FIA
+call. The sequence lengths are `[Q]` and `[P+Q]` for P historical tokens.
+Mode 3 uses the upstream 2048 × 2048 causal template and aligns the last
+query with the last key. Query i can attend through key P+i. The backend
+reconstructs the prefix once and appends the original BF16 K/V. A precision
+window still evicts after attention. This choice leaves fresh prompts, single
+rows, decode, visibility masks and legacy sink/tail execution unchanged.
+
+| Value | Selection | FIA calls at Q = 768 / 1024 / 4096 |
+| --- | --- | --- |
+| `tnd` | Default, compact causal template | 1 / 1 / 1 |
+| `bsnd1024` | Bounded explicit mask | 1 / 1 / 4 |
+| `bsnd128` | Original explicit mask for comparisons | 6 / 8 / 32 |
+
+The worker logs the selection once. Noncausal attention and absent or
+incompatible causal templates select `bsnd1024` with a warning. A failed
+continuation call propagates the error. To test another API, restart with
+`TURBOQUANT_FIA_VERSION=v2`. To test another layout, change the additional
+configuration before startup. Neither BSND span depends on cache pages.
+
+### Standalone attention benchmark on Ascend950
+
+Use the existing nightly v0.34.0-a5 environment. Run on an idle device
+without the server. Check the local head counts against the checkpoint.
+The benchmark runs the production attention helper directly, including
+Q=1 and P=0 as isolated controls. All modes share the same synthetic BF16
+inputs. This isolates attention after reconstruction from both codecs.
+
+```bash
+python -m pytest -q tests/ut/attention/test_swa_sink_prefill_npu.py
+probe=benchmarks/scripts/benchmark_turboquant_continuation.py
+python "$probe" --heads 24 --kv-heads 4 --head-size 256 --iterations 10 > attention.jsonl
+python "$probe" --prefixes 16384 --queries 768 1024 4096 --iterations 20 > continuation.jsonl
+```
+
+By default the sweep covers Q = 1, 127, 128, 129, 256, 512, 768, 1024,
+2048, 4096 and 16384 with P = 0, 127, 1025 and 65536−Q. Each row reports
+device median and p95 latency, synchronized wall median, query tokens/s,
+calls per iteration, max/mean absolute error and cosine against BSND-128.
+Peak temporary bytes measure the allocator high-water mark above resident
+inputs, output and mask. The 4 MiB compact template is reported separately.
+External runtime allocations can escape the torch allocator. A BSND-1024
+mask at 65536 keys takes up to 64 MiB per live tile. Recheck accuracy with
+the on-device boundary test before interpreting timing.
+
+The worker's bounded offline profiler disables AI Core counters. Collect
+the isolated benchmark's Level1 PipeUtilization pass separately. One extra
+forward per process is captured after timing. Use one CSV from each capture
+to avoid counting the same tasks twice.
+
+```bash
+root=$(mktemp -d /tmp/tq-fia-XXXXXXXX)
+for mode in bsnd128 bsnd1024 tnd; do
+    python "$probe" --queries 4096 --prefixes 16384 --modes "$mode" \
+        --profile-dir "$root/$mode" > "$root/$mode.jsonl"
+    find "$root/$mode" \( -name kernel_details.csv -o -name 'op_summary*.csv' \)
+done
+# Set CSV to one of the exported files above.
+python benchmarks/scripts/summarize_turboquant_fia.py "$CSV"
+```
+
+Inspect the matching `tq::continuation_*` range and task timestamps in
+`trace_view.json`. Compare Stream ID, Block Dim, Cube/MAC and Vector pipeline
+ratios, idle gaps and the critical path. The reader preserves per-task
+counter labels and units. Missing metrics are unknown. Check op_summary
+or repeat the counter pass if kernel_details omits them. A zero from a
+capture without counters cannot establish idle cores. FIA submissions and
+device task counts can differ.
+
+### End-to-end throughput and time to first token
+
+Start a fresh server for each codec, precision setting and attention mode
+with profiling off. Run the following in Bash with MODEL set to the local
+checkpoint. Set CODEC to LM4 or E8, SPW to 0 or 1, and MODE to each table
+value. Use the same prebuilt extensions throughout.
+
+```bash
+export CODEC=LM4 SPW=0 MODE=tnd
+export ENABLE_TURBOQUANT=1 TURBOQUANT_QUANT_MODE="$CODEC"
+unset VLLM_ASCEND_TURBOQUANT_QUANT_MODE TURBOQUANT_OPS_NAMESPACE
+unset VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL TURBOQUANT_PROFILE VLLM_ASCEND_TURBOQUANT_TRACE
+export TURBOQUANT_KERNEL_STAGES=reshape_and_cache,scatter,decode
+if [ "$CODEC" = E8 ]; then export TURBOQUANT_KERNEL_STAGES=scatter,decode; fi
+extra=$(python -c 'import json, os; print(json.dumps(dict(turboquant_continuation=os.environ["MODE"], turboquant_hybrid=os.environ["SPW"]=="1")))')
+vllm serve "$MODEL" --served-model-name tq --host 127.0.0.1 --port 8000 \
+    --quantization ascend --dtype bfloat16 --tensor-parallel-size 1 --kv-cache-dtype auto \
+    --max-model-len 65536 --max-num-batched-tokens 16384 --max-num-seqs 1 \
+    --enable-chunked-prefill --no-enable-prefix-caching --enforce-eager --additional-config "$extra"
+```
+
+In the client shell set MODEL, CODEC, SPW and MODE to the same values.
+With a 16384-token first step these prompt lengths target continuations
+of 768, 1024 and 4096. Verify actual token counts and the chosen route
+with a separate worker capture. Use the matching server log to check
+for fallbacks.
+
+```bash
+for length in 17152 17408 20480; do
+    result="tq-$CODEC-$SPW-$MODE-$length.json"
+    vllm bench serve --backend openai --base-url http://127.0.0.1:8000 \
+        --model "$MODEL" --served-model-name tq --dataset-name random --seed 1234 \
+        --random-input-len "$length" --random-output-len 1 --max-concurrency 1 \
+        --num-warmups 3 --num-prompts 20 --percentile-metrics ttft \
+        --save-result --result-dir . --result-filename "$result"
+    python -c 'import json, sys; r=json.load(open(sys.argv[1])); print("input tok/s", r["total_input_tokens"]/r["duration"], "median TTFT ms", r["median_ttft_ms"])' "$result"
+done
+```
+
+Check successful request counts. The measured prompt throughput includes
+server and client overhead. Compare warm runs at fixed scheduler settings.
+Use longer generations separately to check decode latency.
