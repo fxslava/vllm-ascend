@@ -4,8 +4,9 @@
 import argparse
 import csv
 import json
-import re
 from pathlib import Path
+
+import regex as re
 
 
 def fia_tasks(rows):
