@@ -14,11 +14,48 @@ The check starts and stops two single-rank servers sequentially. Both receive
 the same synthetic 8192-token prompt, BF16 activations, one output token,
 prefix caching off, no speculative decoding and no SWA. The checkpoint name
 can include MTP. The harness leaves graph selection and block sizing to the
-engine. It checks shutdown logs for EngineDeadError and leaked resources,
-requires exported FIA tasks on both sides, and checks that LM4 resolved to
-a 1024-token manager block with 128-token kernel blocks and no precision ring.
-Use an optional third argument for the port. Server logs and probe data remain
-under the run directory. Keep them inside the profiling environment.
+engine. It requires exported FIA tasks on both sides and LM4 geometry of
+1024/128 without a precision ring. EngineDeadError is fatal. A resource tracker
+leak after abort is a warning. The harness stops its own session and detached
+workers, checks the port before and after each mode and refuses to kill
+unrelated servers. Keep logs, probe data and traces inside the profiling zone.
+
+If baseline finished before an interrupted profile, use the same command with
+`REUSE_BASELINE=1`. The harness requires the baseline log, capture and probe
+request, checks the saved model path when available and prints the new
+`retry-*` directory. Verify the same weights and settings for legacy runs.
+The default rejects an existing output directory.
+
+### Measure user-visible latency separately
+
+Arguments after the directory are port, input tokens, streaming trials and
+concurrency. Zero trials selects profiling. A positive trial count disables
+profiling in both servers, warms up once and writes `export/ttft.json`.
+Both sides use identical prompt token IDs. The client measures
+from HTTP submission through the first generated token and through stream
+completion. Separate synthetic prompt construction and tokenization are
+excluded. The optional server histogram means cover only counters whose
+count advanced by exactly the trial count. Missing metrics are unknown.
+Concurrency sets both the client limit and maximum server sequences.
+
+```bash
+check=benchmarks/scripts/verify_attention_diagnostics.sh
+model=/models/Qwen3.5-27B-w8a8-mtp
+bash "$check" "$model" /tmp/time-8k 8000 8192 5
+bash "$check" "$model" /tmp/time-17k 8000 17408 5
+bash "$check" "$model" /tmp/time-17k-c4 8000 17408 8 4
+bash "$check" "$model" /tmp/profile-17k 8000 17408
+run=/tmp/profile-17k
+python benchmarks/scripts/attention_diagnostics.py compare "$run/export/baseline" "$run/export/lm4" \
+    "$run/continuation" --step 2 --probe-requests "$run"/probe-{baseline,lm4}/tokens-17408.request.json
+```
+
+With a 16384-token chunk budget the last run targets a 1024-token continuation.
+Check the recorded prefix and scheduled lengths. Chunks below the 256-token
+capture minimum, mixed batches and separate decode steps are excluded.
+Compare per-kernel buckets and host block-table and slot preparation across
+isolated lengths. Concurrent trials measure request latency and queue effects.
+They cannot isolate mixed-batch kernel time.
 
 To collect just the comparison on the host when permitted, run
 
@@ -50,19 +87,24 @@ python "$tool" export /tmp/old-run/PROF_example /tmp/converted
 
 Use new output directories outside the input trees. Each worker writes
 `capture.json` next to its raw step after profiler stop. It carries a digest of
-host prompt IDs for matching, never the IDs themselves. Comparison requires
-the same digest, step, phase, prefix length and scheduled length. Old dumps
-without this metadata still support standalone export. For continuations,
-capture the initial chunk too. Keep per-request inputs and raw traces local.
+host prompt IDs when available. `prompt_ids_source` records their representation.
+Comparison checks step, phase, prefix and scheduled lengths and requires equal
+digests by default. The script passes `--probe-requests BASE_JSON LM4_JSON`
+to compare complete saved requests and verify any available worker digests.
+For legacy dumps without either digest or saved requests, `--allow-unhashed`
+explicitly accepts two absent hashes and labels prompt identity unverified.
+One missing or two conflicting hashes fail this override. No sidecar is edited.
+Capture the initial chunk for continuation comparisons.
 
 The helper reuses existing exports or stages one dump in a physical temporary
 directory. Allow disk space for the copy and converted files. Select a linked
 run by its root path. Links inside the payload are rejected to avoid copying
-unrelated files. Analysis runs in a separate process. If torch_npu analysis
-is unavailable or produces no device tasks, the helper invokes msprof with
-`--parse=on --export=on --type=all`, then retries a text export if needed.
-A failed conversion exits nonzero and preserves the input. No parser process
-runs in the worker.
+unrelated files. Each attempt uses a fresh temporary copy, removed on
+success, failure or handled termination. CANN 9.3 tries
+`msprof --export=on --type=text` first and then `--type=all` without simultaneous
+parse. PyTorch dumps can fall back to a callable `torch_npu.profiler.analyse`
+in a separate process. An `analysis` module alone does not qualify. A failed
+conversion exits nonzero and preserves the input.
 
 Each `{baseline,lm4}/step_N/` contains normalized `task_time.csv`,
 `categories.csv`, `top_kernels.csv`, `summary.json` and a local
@@ -80,10 +122,17 @@ FULL graph replay can bypass Python calls. Device task counts and durations
 are separate. The graph policy can include FULL while an individual prefill
 step executes PIECEWISE. The KV budget is the worker's scheduler-facing value.
 Capacity uses the upstream concurrency estimate and can be unavailable.
-Uncovered gaps use the union of task intervals across streams on one device.
-Missing timestamps yield unknown gaps. Host synchronization events may overlap
-and include profiler stop. Neither their sum nor the sum of overlapping task
-durations measures TTFT. Repeat latency measurements with profiling disabled.
+Uncovered gaps use the union of recorded tasks on one device. For nonempty
+gaps, `top_gaps.csv` lists bounding tasks, streams, times and selected overlapping
+events. Inspect `timeline.p90_gap` and `timeline.gaps_by_stream` for the
+nearest-rank boundary and same-stream versus cross-stream distributions.
+Missing timestamps yield unknown gaps. Unrecorded work may fill gaps.
+Compare sync event sum with `timeline.sync_coverage`, which merges overlapping
+waits before intersecting device work and gaps. Check that clocks agree.
+Coincidence cannot prove a stall. Worker-only traces can omit EngineCore,
+queueing and flush events. `profiler_stop_us` includes terminal synchronization
+and flush. Host preparation timers can nest within `worker_submit_us`.
+Keep these measurements separate from TTFT.
 
 ## Isolate LM4 writers
 
@@ -173,32 +222,19 @@ once in `stop_trace`. Analysis runs offline to avoid a parser pool in the worker
 ## Optional manual inspection of worker ranges
 
 For automatic conversion use the helper above. To inspect the original profiler
-outputs manually after Ctrl-C, use the first shell before starting the other run.
-Check that the server and worker PIDs have exited and the server log has no
-resource tracker warnings. The semaphore comparison assumes an idle container.
+outputs manually after Ctrl-C, check that server and worker PIDs have exited.
+Inspect resource tracker warnings separately. The semaphore comparison
+assumes an idle container.
 
 ```bash
 root="$VLLM_ASCEND_TURBOQUANT_PROFILE_DIR"
 diff -u "$root/before" <(find /dev/shm -maxdepth 1 -name 'sem.*' | sort)
 ps -eo pid,ppid,stat,args | grep -E '[E]ngineCore|[V]LLM::Worker|[v]llm serve'
 find "$root" -name 'profiler_info*.json' -o -name 'PROF_*'
-(
-    set -e
-    shopt -s nullglob
-    steps=("$root"/worker_*_step_*)
-    test "${#steps[@]}" -eq 3
-    for step in "${steps[@]}"; do
-        timeout 300s python -c 'import sys, torch_npu; torch_npu.profiler.analyse(sys.argv[1], max_process_number=1)' "$step"
-        traces=("$step"/*/ASCEND_PROFILER_OUTPUT/trace_view.json)
-        test "${#traces[@]}" -eq 1 && test -s "${traces[0]}" || exit 1
-        grep -q 'tq::prefill_step' "${traces[0]}"
-    done
-)
-find "$root" \( -name trace_view.json -o -name 'op_summary*.csv' -o -name kernel_details.csv \)
+python benchmarks/scripts/attention_diagnostics.py export "$root" "$root-export"
+find "$root-export" -name trace_view.json -o -name task_time.csv
 ```
 
-If CANN CSVs are missing, export the retained raw data separately with
-`find "$root" -type d -name 'PROF_*' -exec msprof --export --type=text --output={} \;`.
 Keep the raw directories until both CPU ranges and device kernels are visible.
 Check free space before each run. Trace size still depends on the work in each step.
 

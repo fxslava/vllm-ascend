@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -42,14 +43,31 @@ def test_disabled_identity(monkeypatch):
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL", raising=False)
     assert profile.profile_prefill(batch) is batch
     assert telemetry.prefill_range()(batch) is batch
+    assert telemetry.prefill_host_time(batch) is batch
     assert telemetry.record_prefill_graph(batch) is batch
     assert telemetry.record_prefill_fia(batch) is batch
+
+
+def test_prompt_sources(capture):
+    worker, _ = capture
+    output = batch(256)
+    new = output.scheduled_new_reqs[0]
+    assert profile._prompt_info(worker, output) == (None, "unavailable")
+    new.prompt_token_ids = list(range(256))
+    digest, source = profile._prompt_info(worker, output)
+    assert digest and source == "list"
+    new.prompt_token_ids = np.arange(256, dtype=np.int32)
+    assert profile._prompt_info(worker, output) == (digest, "ndarray")
+    new.prompt_token_ids = torch.empty(256, device="meta")
+    assert profile._prompt_info(worker, output) == (None, "Tensor")
 
 
 def test_offline_npu_export(monkeypatch):
     profiler = Mock()
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(profiler=profiler))
     telemetry.NpuProfilerBackend().open_session("traces", offline=True)
+    profiler.schedule.assert_called_once_with(wait=0, warmup=0, active=1, repeat=1)
+    assert profiler.profile.call_args.kwargs["schedule"] is profiler.schedule.return_value
     profiler.tensorboard_trace_handler.assert_called_once_with("traces", analyse_flag=False)
     assert profiler.profile.call_args.kwargs["activities"] == [
         profiler.ProfilerActivity.CPU,
@@ -193,6 +211,8 @@ def test_shared_hook_metadata_and_shutdown(capture, monkeypatch, tmp_path, enabl
 
     @profile.profile_prefill
     def run(worker, scheduler_output):
+        if scheduler_output.scheduled_new_reqs:
+            scheduler_output.scheduled_new_reqs[0].prompt_token_ids = None
         desc = SimpleNamespace(cg_mode=SimpleNamespace(name="PIECEWISE"))
         prepare(worker, scheduler_output, None, desc)
         query = torch.empty(256, 24, 256, device="meta")
@@ -212,7 +232,7 @@ def test_shared_hook_metadata_and_shutdown(capture, monkeypatch, tmp_path, enabl
         return scheduler_output
 
     new = batch(256)
-    new.scheduled_new_reqs[0].prompt_token_ids = list(range(512))
+    new.scheduled_new_reqs[0].prompt_token_ids = torch.arange(512)
     cached = batch(256, cached=True)
     cached.scheduled_cached_reqs.req_ids = ["req"]
     cached.scheduled_cached_reqs.num_computed_tokens = [256]
@@ -224,6 +244,8 @@ def test_shared_hook_metadata_and_shutdown(capture, monkeypatch, tmp_path, enabl
         session.__enter__.assert_called_once()
         session.__exit__.assert_called_once_with(None, None, None)
     first, second = [json.loads(p.read_text()) for p in sorted(tmp_path.glob("*/capture.json"))]
+    assert first["profiler_stop_us"] >= 0 and first["worker_submit_us"] >= 0
+    assert len(first["host_prepare_us"]) == 1
     assert first["completed"] and first["turboquant"] is enabled
     assert first["quant_mode"] == (1 if enabled else None)
     assert first["graph_step"] == "PIECEWISE" and first["graph_policy"] == "FULL_AND_PIECEWISE"

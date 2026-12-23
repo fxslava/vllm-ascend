@@ -7,9 +7,12 @@ import math
 import os
 import sys
 import tempfile
+import time
+from array import array
 from functools import wraps
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from vllm_ascend import envs
@@ -30,6 +33,26 @@ def _is_prefill(batch, minimum):
     return new_request or batch.scheduled_cached_reqs.is_context_phase(request)
 
 
+def _prompt_info(worker, batch):
+    """Fingerprint host-only IDs before the runner can consume the new request."""
+    request = next(iter(batch.num_scheduled_tokens))
+    new = next((req for req in batch.scheduled_new_reqs if req.req_id == request), None)
+    if new is None:
+        previous, digest = getattr(worker, "_profile_prompt", (None, None))
+        if previous == request:
+            return digest, "previous_chunk"
+        return None, "no_matching_previous_chunk"
+    ids = getattr(new, "prompt_token_ids", None)
+    source = type(ids).__name__ if ids is not None else "unavailable"
+    if isinstance(ids, (array, np.ndarray)) or (isinstance(ids, torch.Tensor) and ids.device.type == "cpu"):
+        ids = ids.tolist()
+    digest = None
+    if isinstance(ids, (list, tuple)) and ids and all(isinstance(token, int) for token in ids):
+        digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+    worker._profile_prompt = (request, digest)
+    return digest, source
+
+
 def _describe_step(worker, batch, capture):
     """Use host metadata after stopping the profiler. Keep prompt contents out of the sidecar."""
     config = worker.vllm_config
@@ -41,21 +64,14 @@ def _describe_step(worker, batch, capture):
     new = next((req for req in batch.scheduled_new_reqs if req.req_id == request), None)
     if new is not None:
         prefix = getattr(new, "num_computed_tokens", 0)
-        ids = getattr(new, "prompt_token_ids", None)
-        digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest() if isinstance(ids, (list, tuple)) else None
-        worker._profile_prompt = (request, digest)
     else:
         cached = batch.scheduled_cached_reqs
         prefix = cached.num_computed_tokens[cached.req_ids.index(request)] if hasattr(cached, "req_ids") else None
-        previous, digest = getattr(worker, "_profile_prompt", (None, None))
-        if previous != request:
-            digest = None
     enabled = turboquant_enabled(config)
     attention = [group for row in getattr(runner, "attn_groups", ()) for group in row]
     policy = getattr(getattr(config, "compilation_config", None), "cudagraph_mode", None)
     capture.update(
         phase="prefill" if prefix == 0 else "continuation" if prefix else "cached_prefill",
-        prompt_hash=digest,
         prefix_tokens=prefix,
         scheduled_tokens=count,
         turboquant=enabled,
@@ -123,6 +139,7 @@ def profile_prefill(execute):
             return execute(worker, scheduler_output)
 
         try:
+            digest, source = _prompt_info(worker, scheduler_output)
             root = Path(directory).expanduser().resolve()
             root.mkdir(parents=True, exist_ok=True)
             path = Path(tempfile.mkdtemp(prefix=f"worker_{os.getpid()}_step_{captures + 1}_", dir=root))
@@ -135,7 +152,8 @@ def profile_prefill(execute):
             return execute(worker, scheduler_output)
 
         worker._tq_prefill_captures = captures + 1
-        capture = {"step": captures + 1, "fia": []}
+        capture = {"step": captures + 1, "fia": [], "prompt_hash": digest, "prompt_ids_source": source}
+        started = time.perf_counter_ns()
         token = PREFILL_CAPTURE.set(capture)
         try:
             with torch.profiler.record_function(f"tq::prefill_step {captures + 1}"):
@@ -144,7 +162,10 @@ def profile_prefill(execute):
             PREFILL_CAPTURE.reset(token)
             try:
                 # torch_npu stop_trace synchronizes the NPU once before flushing.
+                stopping = time.perf_counter_ns()
                 session.__exit__(*sys.exc_info())
+                capture["profiler_stop_us"] = (time.perf_counter_ns() - stopping) / 1000
+                capture["worker_submit_us"] = (stopping - started) / 1000
                 if not any(path.glob("*/PROF_*")) and not any(path.glob("PROF_*")):
                     raise RuntimeError(f"Missing CANN trace under {path}")
                 capture["completed"] = sys.exc_info()[0] is None

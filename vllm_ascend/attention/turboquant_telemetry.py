@@ -43,11 +43,32 @@ _Parameters = ParamSpec("_Parameters")
 PREFILL_CAPTURE: Final[ContextVar[dict[str, Any] | None]] = ContextVar("prefill_capture", default=None)
 
 
+def prefill_host_time(fn):
+    """Measure host work and implicit waits without forcing device completion."""
+    if not envs.VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL:
+        return fn
+
+    @wraps(fn)
+    def measured(*args, **kwargs):
+        capture = None if torch.compiler.is_compiling() else PREFILL_CAPTURE.get()
+        if not capture:
+            return fn(*args, **kwargs)
+        start = time.perf_counter_ns()
+        result = fn(*args, **kwargs)
+        elapsed = (time.perf_counter_ns() - start) / 1000
+        timings = capture.setdefault("host_prepare_us", {})
+        timings[fn.__qualname__] = timings.get(fn.__qualname__, 0) + elapsed
+        return result
+
+    return measured
+
+
 def record_prefill_graph(prepare):
     """Record the selected execution mode, which can differ from the engine policy."""
     if not envs.VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL:
         return prepare
 
+    @prefill_host_time
     @wraps(prepare)
     def marked(self, scheduler_output, batch_req_state, batch_desc, *args, **kwargs):
         capture = PREFILL_CAPTURE.get()
@@ -233,6 +254,11 @@ class NpuProfilerBackend:
         profiler = importlib.import_module("torch_npu").profiler
         options = {}
         if offline:
+            # One context per chunk. Exit from RECORD_AND_SAVE without starting a second step.
+            if callable(getattr(profiler, "schedule", None)):
+                options["schedule"] = profiler.schedule(wait=0, warmup=0, active=1, repeat=1)
+            else:
+                logger.warning("Profiler has no schedule API. Using continuous recording for one chunk.")
             options["experimental_config"] = profiler._ExperimentalConfig(
                 profiler_level=profiler.ProfilerLevel.Level1,
                 aic_metrics=profiler.AiCMetrics.AiCoreNone,

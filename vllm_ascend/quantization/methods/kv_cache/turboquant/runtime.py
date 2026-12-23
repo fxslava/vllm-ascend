@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.attention.turboquant_telemetry import prefill_host_time
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, group_layers
 from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import (
     SWA_SINK_BF16_BLOCKS,
@@ -121,6 +122,7 @@ class TurboQuantRuntime:
             self.slots.publish_checkpoints(rid, self.pages[rid])
         self.pending.clear()
 
+    @prefill_host_time
     def populate(self, common: Any, group_id: int, request_ids, kernel_size: int):
         """Match AttentionGroup's manager-to-kernel expansion in actual batch order."""
         common.turboquant_num_blocks = self.blocks

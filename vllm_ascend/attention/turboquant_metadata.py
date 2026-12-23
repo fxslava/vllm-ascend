@@ -30,6 +30,7 @@ from vllm_ascend.attention.turboquant_telemetry import (
     DispatchImplementation,
     DispatchObserver,
     create_dispatch_observer,
+    prefill_host_time,
     trace_turboquant_phase,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
@@ -454,6 +455,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             turboquant_decode_plan=self._decode_plans[tokens],
         )
 
+    @prefill_host_time
     def _prefill_slots_from_host(
         self, pages: torch.Tensor, query_lens: torch.Tensor, seq_lens: torch.Tensor, live_tokens: int
     ) -> list[int]:

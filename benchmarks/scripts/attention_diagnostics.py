@@ -3,10 +3,12 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import logging
 import math
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -68,12 +70,14 @@ def read_tasks(path):
         for row in csv.DictReader(stream):
             fields = {normalized(k): v.strip() for k, v in row.items() if k and v}
             duration = time_us(fields, "taskduration", "duration", "tasktime")
-            start = time_us(fields, "taskstarttime", "starttime", "taskstart")
+            start = time_us(fields, "taskstarttime", "starttime", "taskstart", "start")
             names = [fields.get(k) for k in ("name", "opname", "kernelname", "taskname", "optype", "type", "tasktype")]
             names = [name for name in names if name and name.upper() != "N/A"]
             if not names or duration is None:
                 continue
             group = next((group for group in map(category, names) if group != "other"), "other")
+            if "start_us" in row and row.get("category"):
+                group = row["category"]
             yield {
                 "name": names[0],
                 "category": group,
@@ -100,19 +104,98 @@ def distribution(values):
     }
 
 
-def timeline(tasks):
-    """Union all streams before counting uncovered intervals on a single device."""
+def merged_intervals(intervals):
+    merged = []
+    for start, stop in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(stop, merged[-1][1])
+        else:
+            merged.append([start, stop])
+    return merged
+
+
+def sync_coverage(events, busy):
+    """Deduplicate nested and concurrent waits before intersecting device intervals."""
+    waits = [event for event in events if event["kind"] == "sync"]
+    if not waits or any(event["start_us"] is None for event in waits):
+        return None
+    union = merged_intervals((e["start_us"], e["start_us"] + e["duration_us"]) for e in waits)
+    first, last = busy[0][0], busy[-1][1]
+    total = sum(b - a for a, b in union)
+    inside = sum(max(0, min(b, last) - max(a, first)) for a, b in union)
+    if not inside:
+        # Clock origins can differ between CANN CSV and Chrome events.
+        return {"union_us": round(total, 4), "overlap": "no common time range"}
+    overlap = 0
+    index = 0
+    for start, stop in union:
+        while index < len(busy) and busy[index][0] < stop:
+            a, b = busy[index]
+            overlap += max(0, min(stop, b) - max(start, a))
+            if b > stop:
+                break
+            index += 1
+    return {
+        "union_us": round(total, 4),
+        "during_tasks_us": round(overlap, 4),
+        "during_gaps_us": round(inside - overlap, 4),
+        "outside_span_us": round(total - inside, 4),
+    }
+
+
+def timeline(tasks, events=None):
+    """Use the task extending the busy frontier, even with nested work on other streams."""
     if not tasks or any(t["start_us"] is None for t in tasks):
         return None
-    intervals = sorted((t["start_us"], t["start_us"] + t["duration_us"]) for t in tasks)
-    first, end = intervals[0]
+    ordered = sorted(tasks, key=lambda task: task["start_us"])
+    first = end = ordered[0]["start_us"]
+    previous = ordered[0]
     gaps = []
-    for start, stop in intervals[1:]:
+    busy = []
+    begin = first
+    for task in ordered:
+        start = task["start_us"]
+        stop = start + task["duration_us"]
         if start > end:
-            gaps.append(round(start - end, 4))
-        end = max(end, stop)
-    span = round(end - first, 4)
-    return {"span_us": span, "busy_us": round(span - sum(gaps), 4), "gaps": distribution(gaps)}
+            gaps.append((start - end, end, previous, task))
+            busy.append((begin, end))
+            begin = start
+        if stop > end:
+            end, previous = stop, task
+    busy.append((begin, end))
+
+    def describe_gap(gap):
+        duration, start, before, after = gap
+        row = {"start_us": start, "offset_us": round(start - first, 4), "duration_us": round(duration, 4)}
+        for side, task in (("before", before), ("after", after)):
+            for field in ("name", "stream_id", "task_id"):
+                row[f"{side}_{field}"] = task.get(field)
+        row["overlapping_events"] = sorted(
+            {
+                f"{e['kind']} {e['name']} pid={e['pid']} tid={e['tid']}"
+                for e in events or ()
+                if e["start_us"] is not None
+                and e["start_us"] < after["start_us"]
+                and e["start_us"] + e["duration_us"] > start
+            }
+        )[:TOP_N]
+        return row
+
+    by_stream = defaultdict(list)
+    for duration, _, before, after in gaps:
+        a, b = before.get("stream_id"), after.get("stream_id")
+        key = "unknown" if None in (a, b) else "same" if a == b else "different"
+        by_stream[key].append(round(duration, 4))
+    ranked = sorted(gaps, key=lambda gap: -gap[0])
+    return {
+        "span_us": round(end - first, 4),
+        "busy_us": round(sum(b - a for a, b in busy), 4),
+        "gaps": distribution(round(gap[0], 4) for gap in gaps),
+        "top_gaps": [describe_gap(gap) for gap in ranked[:TOP_N]],
+        "p90_gap": describe_gap(ranked[-math.ceil(0.9 * len(ranked))]) if ranked else None,
+        "gaps_by_stream": {key: distribution(values) for key, values in by_stream.items()},
+        "sync_coverage": sync_coverage(events or (), busy),
+    }
 
 
 def rollup(tasks, field):
@@ -150,19 +233,32 @@ def summarize(tasks, metadata, source, output, waits):
             details[name] = kernels[name]
     shape_counts = Counter(json.dumps(call, sort_keys=True) for call in metadata.get("fia", []))
     buckets = Counter()
+    by_kernel = defaultdict(Counter)
+    cache_tasks = []
     for task in tasks:
-        if task["category"] == "cache_write":
+        if task["category"] in ("cache_write", "cache_other", "cache_read"):
             upper = next((x for x in CACHE_BUCKETS_US if task["duration_us"] <= x), None)
-            buckets[f"<={upper}" if upper else f">{CACHE_BUCKETS_US[-1]}"] += 1
+            bucket = f"<={upper}" if upper else f">{CACHE_BUCKETS_US[-1]}"
+            by_kernel[task["name"]][bucket] += 1
+            cache_tasks.append(task["duration_us"])
+            if task["category"] == "cache_write":
+                buckets[bucket] += 1
+    timing = timeline(tasks, waits)
+    if timing and timing["top_gaps"]:
+        write_csv(output / "top_gaps.csv", timing["top_gaps"])
+    syncs = [e for e in waits or () if e["kind"] == "sync"]
     summary = {
         "capture": {k: v for k, v in metadata.items() if k != "fia"},
         "source": source,
         "tasks": distribution(t["duration_us"] for t in tasks),
-        "timeline": timeline(tasks),
-        "host_sync": distribution(waits) if waits is not None else None,
+        "timeline": timing,
+        "host_sync": distribution(e["duration_us"] for e in syncs) if waits is not None else None,
+        "longest_syncs": sorted(syncs, key=lambda e: -e["duration_us"])[:TOP_N],
         "categories": categories,
         "attention_and_cache": details,
         "cache_write_buckets_us": dict(buckets),
+        "cache_kernel_buckets_us": dict(by_kernel),
+        "cache_tasks": distribution(cache_tasks),
         "fia_calls": [{**json.loads(shape), "count": count} for shape, count in sorted(shape_counts.items())],
         "top_kernels": {k: kernels[k] for k in top},
     }
@@ -181,9 +277,36 @@ def read_trace(path, need_tasks):
         if event.get("ph") != "X" or "dur" not in event:
             continue
         name = event.get("name", "")
-        if "synchronize" in name.lower():
-            waits.append(float(event["dur"]))
-        elif need_tasks and event.get("cat", "").lower() in ("kernel", "aicore", "aivector", "mix_aic"):
+        name_key = normalized(name)
+        kind = next(
+            (
+                label
+                for key, label in (
+                    ("synchronize", "sync"),
+                    ("memcpy", "copy"),
+                    ("enginecore", "engine"),
+                    ("schedule", "scheduler"),
+                    ("scheduling", "scheduler"),
+                    ("profiler", "profiler"),
+                    ("flush", "flush"),
+                    ("stoptrace", "profiler"),
+                )
+                if key in name_key
+            ),
+            "range" if name.startswith("tq::") else None,
+        )
+        if kind:
+            waits.append(
+                {
+                    "name": name,
+                    "kind": kind,
+                    "pid": event.get("pid"),
+                    "tid": event.get("tid"),
+                    "start_us": float(event["ts"]) if "ts" in event else None,
+                    "duration_us": float(event["dur"]),
+                }
+            )
+        if need_tasks and event.get("cat", "").lower() in ("kernel", "aicore", "aivector", "mix_aic", "memcpy"):
             tasks.append(
                 {
                     "name": name,
@@ -213,6 +336,8 @@ def converted(root, output=None):
     traces = sorted(root.rglob("trace_view.json"))
     if not traces:
         traces = sorted(root.rglob("msprof*.json"))
+    if len(traces) > 1:
+        LOG.warning("Multiple trace files under %s. Skipping ambiguous host timing.", root)
     if len(traces) == 1 and not traces[0].is_symlink():
         try:
             events, waits = read_trace(traces[0], not tasks)
@@ -238,6 +363,15 @@ def run_export(command, cwd):
     return True
 
 
+def has_analyser():
+    # Keep torch_npu out of the parent process. Some wheels only expose an analysis module.
+    probe = "import torch_npu; raise SystemExit(0 if callable(getattr(torch_npu.profiler, 'analyse', None)) else 1)"
+    try:
+        return subprocess.run([sys.executable, "-c", probe], stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def convert(raw, output=None):
     """External tools write only to a disposable, physical copy of one worker step."""
     dumps = [raw] if raw.name.startswith("PROF_") else sorted(raw.rglob("PROF_*"))
@@ -249,6 +383,8 @@ def convert(raw, output=None):
     if len(dumps) != 1:
         raise ValueError(f"Expected one PROF_* directory under {raw}, found {len(dumps)}")
     dump = dumps[0]
+    if dump.is_symlink():
+        raise ValueError("Select the physical PROF_* directory")
     parent = dump.parent
     torch_dump = parent.name.endswith("_ascend_pt") or any(parent.glob("profiler_info*.json"))
     original = parent if torch_dump else dump
@@ -256,9 +392,15 @@ def convert(raw, output=None):
     original = original.resolve(strict=True)
     if any(path.is_symlink() for path in original.rglob("*")):
         raise ValueError(f"Nested symbolic link in {original}, refusing to copy unrelated files")
-    methods = ["analyse"] if torch_dump else []
-    methods.extend(["all", "text"])
+    methods = ["text", "all"] if shutil.which("msprof") else []
+    if not methods:
+        LOG.info("Skipping msprof, executable unavailable")
+    if torch_dump:
+        methods.append("analyse")
     for method in methods:
+        if method == "analyse" and not has_analyser():
+            LOG.info("Skipping unavailable torch_npu.profiler.analyse")
+            continue
         # A failed converter can leave a partial CSV or move a dump. Isolate attempts.
         with tempfile.TemporaryDirectory(prefix="attention-export-") as directory:
             stage = Path(directory).resolve()
@@ -276,8 +418,7 @@ def convert(raw, output=None):
                     str(stage),
                 ]
             else:
-                options = ["--parse=on"] if method == "all" else []
-                command = ["msprof", *options, "--export=on", f"--type={method}", f"--output={target}"]
+                command = ["msprof", "--export=on", f"--type={method}", f"--output={target}"]
             if run_export(command, stage):
                 result = converted(stage, output)
                 if result:
@@ -307,24 +448,87 @@ def export(root, output):
         steps[step] = path, metadata
     for step, (path, metadata) in sorted(steps.items()):
         destination = output / f"step_{step}"
-        if destination.exists():
+        if destination.exists() or destination.is_symlink():
             raise ValueError(f"Choose a fresh output directory to avoid mixing runs in {destination}")
         tasks, source, waits = convert(path, destination)
         summarize(tasks, metadata, source, destination, waits)
 
 
-def compare(baseline, lm4, output, step):
+def gap_boundary(timing, *, p90=False):
+    if not timing or not timing.get("top_gaps"):
+        return None
+    gap = timing.get("p90_gap") if p90 else timing["top_gaps"][0]
+    if not gap:
+        return None
+    return (
+        f"{gap['before_name']} ({gap['before_stream_id']}) → "
+        f"{gap['after_name']} ({gap['after_stream_id']}) at +{gap['offset_us']} us"
+    )
+
+
+def matched_ids(requests):
+    a, b = [json.loads(path.read_text(encoding="utf-8")) for path in requests]
+    ids = a.get("prompt")
+    if a != b or not isinstance(ids, list) or not ids or not all(type(token) is int for token in ids):
+        raise ValueError("Expected identical saved probe requests with integer prompt IDs")
+    return ids
+
+
+def compare_ttft(requests, output):
+    ids = matched_ids(requests)
+    results = {}
+    for mode, request in zip(("baseline", "lm4"), requests):
+        path = request.with_name(request.name.removesuffix(".request.json") + ".ttft.json")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        results[mode] = {
+            "tokens": len(ids),
+            "warmup": data["warmup"],
+            "concurrency": data["concurrency"],
+            "server_mean_us": data["server_mean_us"],
+            **{
+                metric: distribution(sample[metric] for sample in data["trials"])
+                for metric in ("ttft_us", "request_us")
+            },
+        }
+    base, lm4 = results["baseline"]["ttft_us"], results["lm4"]["ttft_us"]
+    if results["baseline"]["concurrency"] != results["lm4"]["concurrency"]:
+        raise ValueError("Mismatched client concurrency")
+    if not base["count"] or base["count"] != lm4["count"]:
+        raise ValueError("Expected the same positive number of TTFT trials")
+    results["median_lm4_over_baseline"] = round(lm4["median_us"] / base["median_us"], 4)
+    output.mkdir(parents=True, exist_ok=False)
+    write_json(output / "ttft.json", results)
+    print(json.dumps(results, indent=2))
+
+
+def compare(baseline, lm4, output, step, probe_requests=None, allow_unhashed=False):
     summaries = [
         json.loads((root / f"step_{step}" / "summary.json").read_text(encoding="utf-8")) for root in (baseline, lm4)
     ]
     left, right = (s["capture"] for s in summaries)
     if left.get("turboquant") is not False or right.get("quant_mode") != 1 or not right.get("turboquant"):
         raise ValueError("Expected baseline and LM4 capture metadata in that order")
-    for field in ("step", "phase", "prefix_tokens", "scheduled_tokens", "prompt_hash"):
+    for field in ("step", "phase", "prefix_tokens", "scheduled_tokens"):
         if left.get(field) is None or left[field] != right.get(field):
             raise ValueError(f"Missing or mismatched {field}. Use the same single-request prompt and chunk.")
-    if not left["prompt_hash"] or not all(s["tasks"]["count"] for s in summaries):
-        raise ValueError("Both runs need prompt fingerprints and nonempty task exports")
+    hashes = [capture.get("prompt_hash") for capture in (left, right)]
+    if probe_requests:
+        ids = matched_ids(probe_requests)
+        digest = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+        if any(value is not None and value != digest for value in hashes):
+            raise ValueError("Worker prompt_hash conflicts with probe request")
+        if left["scheduled_tokens"] + left["prefix_tokens"] > len(ids):
+            raise ValueError("Captured chunk exceeds probe length")
+        match = "identical saved probe requests"
+    elif hashes == [None, None] and allow_unhashed:
+        match = "UNVERIFIED prompt identity (chunk metadata only)"
+        LOG.warning(match)
+    elif not hashes[0] or hashes[0] != hashes[1]:
+        raise ValueError("Missing or mismatched prompt_hash. Supply identical probe requests for missing IDs.")
+    else:
+        match = "worker prompt hashes"
+    if not all(s["tasks"]["count"] for s in summaries):
+        raise ValueError("Both runs need nonempty task exports")
     if left["step"] != step:
         raise ValueError("Unexpected capture step")
     output.mkdir(parents=True, exist_ok=True)
@@ -334,8 +538,12 @@ def compare(baseline, lm4, output, step):
         cells = ["unknown" if x is None else str(x).replace("|", "/") for x in values]
         report.append(f"| {label} | {cells[0]} | {cells[1]} |")
 
+    row("Prompt match", [match, match])
     for key in (
         "phase",
+        "worker_submit_us",
+        "profiler_stop_us",
+        "host_prepare_us",
         "scheduled_tokens",
         "prefix_tokens",
         "backends",
@@ -363,6 +571,18 @@ def compare(baseline, lm4, output, step):
         row(f"Gap {metric}", [s["timeline"]["gaps"].get(metric) if s["timeline"] else None for s in summaries])
     row("Uncovered gaps (us)", [s["timeline"]["gaps"]["total_us"] if s["timeline"] else None for s in summaries])
     row("Host sync sum (us)", [s["host_sync"]["total_us"] if s["host_sync"] else None for s in summaries])
+    for key in ("union_us", "during_tasks_us", "during_gaps_us", "outside_span_us"):
+        row(f"Sync {key}", [((s["timeline"] or {}).get("sync_coverage") or {}).get(key) for s in summaries])
+    row("P90 gap boundaries", [gap_boundary(s["timeline"], p90=True) for s in summaries])
+    row("Largest gap boundaries", [gap_boundary(s["timeline"]) for s in summaries])
+    row("Cache read/write/other (us)", [s.get("cache_tasks", {}).get("total_us") for s in summaries])
+    row(
+        "Remaining task sum (us)",
+        [
+            round(s["tasks"]["total_us"] - s["cache_tasks"]["total_us"], 4) if "cache_tasks" in s else None
+            for s in summaries
+        ],
+    )
     row("Cache write buckets (us)", [s["cache_write_buckets_us"] for s in summaries])
     report.extend(
         [
@@ -404,7 +624,8 @@ def compare(baseline, lm4, output, step):
     )
     # The digest is only needed to validate the match locally.
     for capture in (left, right):
-        capture.pop("prompt_hash")
+        capture.pop("prompt_hash", None)
+        capture["prompt_match"] = match
     write_csv(output / "comparison.csv", deltas)
     write_json(output / "comparison.json", {"baseline": summaries[0], "lm4": summaries[1]})
     (output / "comparison.md").write_text("\n".join(report), encoding="utf-8")
@@ -416,16 +637,26 @@ def main(argv=None):
     single = commands.add_parser("export", help="Convert one raw run")
     single.add_argument("raw", type=Path)
     single.add_argument("output", type=Path)
+    ttft = commands.add_parser("ttft", help="Compare profiler-off streaming trials")
+    ttft.add_argument("requests", nargs=2, type=Path)
+    ttft.add_argument("output", type=Path)
     for action, help_text in (("compare", "Compare two exported runs"), ("pair", "Convert and compare two raw runs")):
         command = commands.add_parser(action, help=help_text)
         command.add_argument("baseline", type=Path)
         command.add_argument("lm4", type=Path)
         command.add_argument("output", type=Path)
         command.add_argument("--step", type=int, default=1)
+        pairing = command.add_mutually_exclusive_group()
+        pairing.add_argument("--probe-requests", nargs=2, type=Path, help="Saved baseline and LM4 request JSON")
+        pairing.add_argument(
+            "--allow-unhashed", action="store_true", help="Accept two missing hashes with matched chunk metadata"
+        )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        if args.action == "export":
+        if args.action == "ttft":
+            compare_ttft(args.requests, args.output)
+        elif args.action == "export":
             export(args.raw, args.output)
         else:
             left, right = args.baseline, args.lm4
@@ -433,10 +664,16 @@ def main(argv=None):
                 left, right = args.output / "baseline", args.output / "lm4"
                 export(args.baseline, left)
                 export(args.lm4, right)
-            compare(left, right, args.output, args.step)
+            compare(left, right, args.output, args.step, args.probe_requests, args.allow_unhashed)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 
 
+def terminate(signum, frame):
+    # Unwind TemporaryDirectory even when the container stops the exporter.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     main()
