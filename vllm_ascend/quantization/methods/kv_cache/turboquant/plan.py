@@ -107,10 +107,13 @@ class TurboQuantPlan:
     fia_version: str
     prefill: SwaSinkPrefillConfig
     block_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE
+    continuation_mode: str = "tnd"
 
     def __post_init__(self) -> None:
         if self.ops.quant_mode != self.gqa.codec:
             raise ValueError("TurboQuant operations codec disagrees with engine policy")
+        if self.continuation_mode not in ("tnd", "bsnd1024", "bsnd128"):
+            raise ValueError("additional_config.turboquant_continuation must be tnd, bsnd1024 or bsnd128")
 
     @classmethod
     def from_ops(cls, ops: TurboQuantOpsConfig) -> "TurboQuantPlan":
@@ -174,6 +177,7 @@ def resolve_plan(config: Any) -> TurboQuantPlan:
         validate_slots=launch.validate_slots,
         fia_version=launch.fia_version,
         prefill=prefill,
+        continuation_mode=(getattr(config, "additional_config", None) or {}).get("turboquant_continuation", "tnd"),
     )
 
 

@@ -2077,6 +2077,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # control-flow flag (singleton/cache refresh), not a configuration field
         *TURBOQUANT_SNAPSHOT_KEYS,
         "swa_sink_prefill",
+        "turboquant_continuation",
         "turboquant_hybrid",
         "turboquant_legacy_sink_tail",
         "refresh",

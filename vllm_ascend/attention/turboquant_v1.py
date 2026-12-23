@@ -6,6 +6,7 @@ Existing public imports from this entry point remain supported."""
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -23,6 +24,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillPlan, SwaSinkPrefillRequest, prefill_tiles
+from vllm_ascend.attention.turboquant_continuation import run_continuation, select_continuation
 from vllm_ascend.attention.turboquant_hybrid_attention import (
     empty_attention,
     merge_attention,
@@ -587,7 +589,13 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                         )
                     context = tuple(torch.cat(pair) for pair in zip(prefix, source))
                     del prefix
-                self._prefill_rows(q, *context, output[rows], metadata.precision_positions)
+                self._prefill_rows(
+                    q,
+                    *context,
+                    output[rows],
+                    metadata.precision_positions,
+                    attn_mask=getattr(metadata, "attn_mask", None),
+                )
                 del context
             if count:
                 if not request.prefill:
@@ -674,30 +682,21 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         output[rows] = result.to(output.dtype)
 
     @prefill_range()
-    def _prefill_rows(self, query, key, value, output, positions=None, causal=True):
-        """One softmax over the old prefix and original projections, with bounded mask storage."""
-        prefix = len(key) - len(query)
-        if positions is None and causal and len(query) > 1:
-            positions = torch.arange(len(key), dtype=torch.int32, device=query.device)
-        key, value = key.contiguous(), value.contiguous()
-        for begin in range(0, len(query), TURBOQUANT_KERNEL_BLOCK_SIZE):
-            end = min(begin + TURBOQUANT_KERNEL_BLOCK_SIZE, len(query))
-            right = prefix + end if causal else len(key)
-            mask = None
-            if causal and end - begin > 1:
-                mask = (positions[:right] > positions[prefix + begin : right, None])[None, None]
-            output[begin:end].copy_(
-                self._run_dense_attention(
-                    query=query[begin:end].unsqueeze(0).contiguous(),
-                    key=key[:right].unsqueeze(0),
-                    value=value[:right].unsqueeze(0),
-                    input_layout="BSND",
-                    actual_seq_lengths=[end - begin],
-                    actual_seq_lengths_kv=[right],
-                    atten_mask=mask,
-                    sparse_mode=0,
-                ).squeeze(0)
-            )
+    def _prefill_rows(self, query, key, value, output, positions=None, causal=True, *, attn_mask=None):
+        """Only widen continuations. Preserve fresh SPW, mixed decode and ring-only decode."""
+        mode = "bsnd128"
+        run_fia = self._run_dense_attention
+        if len(key) > len(query) > 1:
+            requested = self.plan.continuation_mode
+            mode, reason = select_continuation(requested, query, attn_mask, causal)
+            if mode != requested:
+                logger.warning_once("TurboQuant continuation fallback to %s (%s)", mode, reason)
+            else:
+                logger.info_once("TurboQuant continuation using %s (%s)", mode, reason)
+            run_fia = partial(run_fia, allow_api_retry=False)
+        run_continuation(
+            run_fia, query, key, value, output, mode=mode, attn_mask=attn_mask, positions=positions, causal=causal
+        )
 
     def _e8_prefix(self, cache, request, length, dtype, workspace=None):
         tiles = -(-length // E8_PACKET_ROWS)
@@ -931,7 +930,13 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             if swa_plan is not None and swa_plan.requests[index].apply_window:
                 self._run_swa_sink_dense_prefill(query, *context, output, swa_plan, swa_plan.requests[index])
             else:
-                self._prefill_rows(query[rows], *context, output[rows], causal=metadata.causal)
+                self._prefill_rows(
+                    query[rows],
+                    *context,
+                    output[rows],
+                    causal=metadata.causal,
+                    attn_mask=getattr(metadata, "attn_mask", None),
+                )
         if swa_plan is not None:
             swa_plan.log_execution(block_size=plan.block_size)
 
@@ -1280,6 +1285,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         sparse_mode: int,
         *,
         return_lse: bool = False,
+        allow_api_retry: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if self._use_fia_v2 is None:
             requested = self.plan.fia_version
@@ -1309,6 +1315,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 )
                 return result if return_lse else result[0]
             except RuntimeError as refusal:
+                if not allow_api_retry:
+                    raise
                 logger.warning(
                     "npu_fused_infer_attention_score was refused (%s); retrying on _v2 for the rest of this run.",
                     refusal,
@@ -1571,7 +1579,13 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 if plan is not None:
                     self._run_swa_sink_dense_prefill(query, *context, output, plan, plan.requests[index])
                 else:
-                    self._prefill_rows(query[rows], *context, output[rows], causal=attn_metadata.causal)
+                    self._prefill_rows(
+                        query[rows],
+                        *context,
+                        output[rows],
+                        causal=attn_metadata.causal,
+                        attn_mask=getattr(attn_metadata, "attn_mask", None),
+                    )
                 start = end
             if plan is not None:
                 plan.log_execution(block_size=self.key_cache.shape[1])
