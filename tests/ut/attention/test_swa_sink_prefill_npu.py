@@ -20,6 +20,7 @@ from tests.helpers.turboquant_attention import (
     make_turboquant_cache,
     make_turboquant_metadata_builder,
 )
+from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillBuffers, SwaSinkPrefillConfig, prefill_tiles
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.reference_cache import decode_e8_labels
@@ -119,13 +120,59 @@ def test_precision_window_fia_on_device(monkeypatch, codec):
             num_decodes=int(count == 1),
             num_prefills=int(count > 1),
         )
-        meta = SimpleNamespace(num_actual_tokens=count, causal=True, **fields)
+        meta = SimpleNamespace(
+            num_actual_tokens=count,
+            causal=True,
+            attn_mask=AttentionMaskBuilder(device).get_splitfuse_attn_mask(),
+            **fields,
+        )
         inputs = (plane[start:end].to(device) for plane in (query, key, value))
         backend.forward(layer, *inputs, cache, meta, output=output[start:end])
         start = end
     cold = _recover_history(backend, cache, pages[0, :1], length - window, device)
     expected = _oracle(query, key, value, tuple(plane.cpu() for plane in cold), window, (127, 134, 135))
     torch.testing.assert_close(output.cpu().float(), expected, rtol=0.02, atol=0.02)
+
+
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
+@pytest.mark.parametrize("prefix,count", [(131, 768), (4095, 1024), (61440, 4096)])
+def test_wide_continuation_right_alignment(monkeypatch, prefix, count):
+    """Verify first, interior and last causal horizons on device, including a 64k context."""
+    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    backend = make_turboquant_backend(4, 2, 256)
+    generator = torch.Generator().manual_seed(prefix)
+    query = torch.randn(count, 4, 256, generator=generator).bfloat16()
+    key, value = (torch.randn(prefix + count, 2, 256, generator=generator).bfloat16() for _ in range(2))
+    # Each sampled query should choose its own key even though the next (masked)
+    # key has a larger score. Opposite signs expose even a one-row offset.
+    rows = [0, 127, 128, count // 2, count - 1]
+    for axis, i in enumerate(rows):
+        query[i].zero_()
+        query[i, :, axis] = 16
+        key[prefix + i, :, axis] = 32
+        value[prefix + i, :, 0] = (-1) ** i
+        if i + 1 < count:
+            key[prefix + i + 1, :, axis] = 64
+            value[prefix + i + 1, :, 0] = (-1) ** (i + 1)
+    device = torch.device("npu")
+    output = torch.empty_like(query, device=device)
+    mask = AttentionMaskBuilder(device).get_splitfuse_attn_mask()
+    backend._prefill_rows(query.to(device), key.to(device), value.to(device), output, attn_mask=mask)
+    actual = output.cpu()[rows]
+    # Truncate each oracle independently of FIA's sparse mask convention.
+    expected = torch.cat(
+        [
+            _attention(
+                query[i : i + 1, :, axis : axis + 1],
+                key[: prefix + i + 1, :, axis : axis + 1],
+                value[: prefix + i + 1, :, :1],
+                None,
+                backend.scale,
+            )
+            for axis, i in enumerate(rows)
+        ]
+    )
+    torch.testing.assert_close(actual[..., :1].float(), expected.float(), rtol=0.02, atol=0.02)
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
