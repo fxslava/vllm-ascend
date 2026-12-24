@@ -94,6 +94,7 @@ class PrecisionPlanner:
         e8_rows = []
         e8_lengths = []
         flags = getattr(common, "is_prefilling", None)
+        deferred = getattr(common, "turboquant_deferred", None)
         if flags is not None:
             if flags.device.type != "cpu":
                 raise ValueError("Precision window needs CPU prompt flags")
@@ -114,9 +115,14 @@ class PrecisionPlanner:
             start = length - count
             old = max(0, start - self.window)
             history = max(0, length - self.window)
-            prefill = count > 1 or (flags is not None and bool(flags[i]))
-            read_length = old if prefill else history
             width = (history + block - 1) // block
+            prefill = count > 1 or (flags is not None and bool(flags[i]))
+            # The final writer uses a complete CPU-derived destination map. Avoid
+            # building eviction maps or E8 packet descriptors for these prompts.
+            if deferred is not None and deferred[i] is not None:
+                prefill = True
+                old = history = 0
+            read_length = old if prefill else history
             physical = pages[i, :width].tolist()
             if (
                 i >= table.shape[0]

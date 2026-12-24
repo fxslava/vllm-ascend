@@ -108,12 +108,21 @@ class TurboQuantPlan:
     prefill: SwaSinkPrefillConfig
     block_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE
     continuation_mode: str = "tnd"
+    deferred_prefill_bytes: int = 0
 
     def __post_init__(self) -> None:
         if self.ops.quant_mode != self.gqa.codec:
             raise ValueError("TurboQuant operations codec disagrees with engine policy")
         if self.continuation_mode not in ("tnd", "bsnd1024", "bsnd128"):
             raise ValueError("additional_config.turboquant_continuation must be tnd, bsnd1024 or bsnd128")
+        # Plans are bound before AscendConfig validates the additional configuration.
+        if type(self.deferred_prefill_bytes) is not int or self.deferred_prefill_bytes < 0:
+            raise ValueError("additional_config.turboquant_deferred_prefill_bytes must be a nonnegative integer")
+        if self.deferred_prefill_bytes:
+            if not self.gqa.enabled or self.gqa.codec not in (GQACodec.LM4, GQACodec.E8):
+                raise ValueError("Deferred prefill requires ENABLE_TURBOQUANT=1 and TURBOQUANT_QUANT_MODE=LM4 or E8")
+            if self.gqa.retention not in (Retention.FULL, Retention.PRECISION):
+                raise ValueError("Deferred prefill supports full attention or a sliding precision window only")
 
     @classmethod
     def from_ops(cls, ops: TurboQuantOpsConfig) -> "TurboQuantPlan":
@@ -170,6 +179,7 @@ def resolve_plan(config: Any) -> TurboQuantPlan:
         return bound
     launch = resolve_launch(config)
     prefill = SwaSinkPrefillConfig.from_vllm_config(config, gqa_enabled=launch.enabled)
+    additional = getattr(config, "additional_config", None) or {}
     return TurboQuantPlan(
         gqa=_gqa_policy(config, launch, prefill),
         latent_cache=is_turboquant(config),
@@ -177,7 +187,8 @@ def resolve_plan(config: Any) -> TurboQuantPlan:
         validate_slots=launch.validate_slots,
         fia_version=launch.fia_version,
         prefill=prefill,
-        continuation_mode=(getattr(config, "additional_config", None) or {}).get("turboquant_continuation", "tnd"),
+        continuation_mode=additional.get("turboquant_continuation", "tnd"),
+        deferred_prefill_bytes=additional.get("turboquant_deferred_prefill_bytes", 0),
     )
 
 
@@ -199,11 +210,32 @@ def bind_plan(config: Any) -> TurboQuantPlan:
     return store_plan(config, plan)
 
 
+def _validate_deferred_prefill(config: Any) -> None:
+    if getattr(config.cache_config, "num_gpu_blocks_override", None) is not None:
+        raise ValueError("Deferred prefill requires the memory planner without a GPU block count override")
+    if getattr(getattr(config, "attention_config", None), "hisparse_config", None) is not None:
+        raise ValueError("Deferred prefill cannot use the HiSparse memory planner")
+    if config.model_config.dtype != torch.bfloat16:
+        raise ValueError("Deferred prefill requires --dtype bfloat16")
+    if config.cache_config.enable_prefix_caching is not False:
+        raise ValueError("Deferred prefill requires --no-enable-prefix-caching until all KV has been finalized")
+    parallel = config.parallel_config
+    if getattr(parallel, "enable_dbo", False):
+        raise ValueError("Deferred prefill requires dual batch overlap (DBO) to be disabled")
+    if any(
+        getattr(parallel, name, 1) != 1 for name in ("prefill_context_parallel_size", "decode_context_parallel_size")
+    ):
+        raise ValueError("Deferred prefill requires an unsharded context")
+
+
 def validate_gqa(vllm_config: Any) -> None:
     """Validate packed GQA geometry and execution constraints."""
     policy = resolve_gqa(vllm_config)
     hybrid = policy.uses_exact_cache
     mode = policy.codec.value
+    if "turboquant_deferred_prefill_bytes" in (getattr(vllm_config, "additional_config", None) or {}):
+        if resolve_plan(vllm_config).deferred_prefill_bytes:
+            _validate_deferred_prefill(vllm_config)
     if not policy.enabled:
         if hybrid:
             raise ValueError("additional_config.turboquant_hybrid requires TurboQuant attention to be enabled")

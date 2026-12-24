@@ -51,6 +51,7 @@ from vllm_ascend.attention.turboquant_precision import (
     chronological,
     commit_ring,
 )
+from vllm_ascend.attention.turboquant_prefill_workspace import PREFILL_STAGING_MAX_ROWS
 from vllm_ascend.attention.turboquant_telemetry import (
     TURBOQUANT_PROFILE_ENV,
     TURBOQUANT_PROFILE_NOTICE,
@@ -542,6 +543,154 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         """Physical page views for the runner's cache copy and zeroing paths."""
         return self.adapter.block_major_cache_views(kv_cache)
 
+    @prefill_range()
+    def _finalize_deferred(self, step, key, value, cache, metadata, ring_slot):
+        """Publish the compressed prefix and exact suffix on the attention stream."""
+        slots = step.slots
+        if slots is None:
+            raise RuntimeError("Deferred finalization requires a prepared destination map")
+        if ring_slot is not None:
+            for plane, source in zip(cache[-2:], (key, value)):
+                commit_ring(plane[ring_slot], 0, source)
+            cache = cache[:-2]
+        if not len(slots):
+            return
+        if not self._uses_e8 and ring_slot is None and self.adapter.has_kernel(TURBOQUANT_OP_RESHAPE_AND_CACHE):
+            self.adapter.reshape_and_cache_prefill(
+                key.contiguous(),
+                value.contiguous(),
+                *cache,
+                slots,
+                self.emulator,
+                plan=step.strip_plan,
+                validate_slots=False,
+            )
+            return
+
+        # Bound reference codec intermediates and E8 codebook search regardless of prompt length.
+        span = E8_EVICTION_BATCH_ROWS if self._uses_e8 else PREFILL_STAGING_MAX_ROWS
+        for start in range(0, len(slots), span):
+            rows = slice(start, min(start + span, len(slots)))
+            if self._uses_e8:
+                self.adapter.write_e8_slots(
+                    key[rows],
+                    value[rows],
+                    *cache,
+                    slots[rows],
+                    self.emulator,
+                    workspace=getattr(metadata, "turboquant_prefill_workspace", None),
+                    trusted_evictions=ring_slot is not None and key.device.type != "cpu",
+                )
+            elif ring_slot is not None:
+                self.adapter.reshape_scatter_decode(
+                    key[rows].contiguous(),
+                    value[rows].contiguous(),
+                    *cache,
+                    slots[rows],
+                    self.emulator,
+                    validate_slots=False,
+                )
+            else:
+                self.adapter.reshape_and_cache_prefill(
+                    key[rows], value[rows], *cache, slots[rows], self.emulator, validate_slots=False
+                )
+
+    def _mixed_compressed_row(self, index, rows, key, value, cache, metadata):
+        """Keep non-admitted rows on their original compressed representation."""
+        prefix = metadata.seq_lens_list[index] - len(key)
+        if self._uses_e8:
+            workspace = getattr(metadata, "turboquant_prefill_workspace", None)
+            if prefix:
+                request = metadata.turboquant_e8_batch.requests[index]
+                old = self._e8_prefix(cache, request, prefix, key.dtype, workspace)
+            self.adapter.write_e8_slots(
+                key,
+                value,
+                *cache,
+                metadata.fallback_e8_slots[index],
+                self.emulator,
+                workspace=workspace,
+            )
+        else:
+            self.key_cache, self.value_cache, self.scale_cache = cache
+            slots = getattr(metadata, "turboquant_ingestion_slot_mapping", None)
+            if slots is None:
+                slots = metadata.slot_mapping
+            inputs = (key.contiguous(), value.contiguous(), *cache, slots[rows].to(torch.int32), self.emulator)
+            if self._ingestion_phase(metadata, metadata.num_actual_tokens) is TurboQuantIngestionPhase.DECODE:
+                self.adapter.reshape_scatter_decode(*inputs, validate_slots=False)
+            else:
+                plans = getattr(metadata, "fallback_strip_plans", None)
+                self.adapter.reshape_and_cache_prefill(
+                    *inputs, plan=plans.get(index) if plans else None, validate_slots=False
+                )
+            if prefix:
+                old = tuple(x[0] for x in self._gather_dense_kv(metadata, 1, key.dtype, row=index, prefix=prefix))
+        if not prefix:
+            return key, value
+        return tuple(torch.cat(pair) for pair in zip(old, (key, value)))
+
+    def _forward_deferred(self, layer_name, query, key, value, kv_cache, metadata, output):
+        """Attend over contiguous BF16 page views, then finalize each completing layer."""
+        if (
+            not metadata.causal
+            or key is None
+            or value is None
+            or self.kv_sharing_target_layer_name is not None
+            or any(x.dtype != torch.bfloat16 for x in (query, key, value))
+        ):
+            raise ValueError("Deferred prefill requires causal per-layer BF16 Q/K/V")
+        steps = metadata.turboquant_deferred
+        precision = getattr(metadata, "precision_requests", None)
+        if precision is not None:
+            # Preserve batched E8 decode_with_stats and the existing SPW eviction protocol.
+            fallback = tuple(r for r in precision if steps[r.table_index] is None)
+            if fallback:
+                self._forward_precision(query, key, value, kv_cache, metadata, output, fallback, notify=False)
+        start = 0
+        for index, step in enumerate(steps):
+            end = min(metadata.actual_seq_lengths_q[index], metadata.num_actual_tokens)
+            rows = slice(start, end)
+            start = end
+            if step is None:
+                if precision is not None:
+                    continue
+                context = self._mixed_compressed_row(index, rows, key[rows], value[rows], kv_cache, metadata)
+            else:
+                if step.end != metadata.seq_lens_list[index] or step.end - step.start != rows.stop - rows.start:
+                    raise RuntimeError("Deferred prompt does not match scheduler rows")
+                buffers = step.consume(layer_name)
+                context = (key[rows], value[rows])
+                if step.start or not step.final:
+                    for plane, incoming in zip(buffers, context):
+                        plane[step.start : step.end].copy_(incoming)
+                    context = buffers
+                else:
+                    # Single-chunk prompts need no pool write. Reuse any required
+                    # contiguous projection copy for both FIA and the final writer.
+                    context = tuple(x.contiguous() for x in context)
+            if len(context[0]) == len(query[rows]) and metadata.attn_mask is not None:
+                # A fresh prompt has no prefix. Retain the single TND submission.
+                result = self._run_dense_attention(
+                    query=query[rows],
+                    key=context[0].contiguous(),
+                    value=context[1].contiguous(),
+                    input_layout="TND",
+                    actual_seq_lengths=[len(context[0])],
+                    actual_seq_lengths_kv=[len(context[0])],
+                    atten_mask=metadata.attn_mask,
+                    sparse_mode=3,
+                )
+                output[rows].copy_(result.view_as(query[rows]))
+            else:
+                self._prefill_rows(query[rows], *context, output[rows], attn_mask=metadata.attn_mask)
+            if step is not None and step.final:
+                ring_slot = precision[index].slot if precision is not None else None
+                self._finalize_deferred(step, *context, kv_cache, metadata, ring_slot)
+        output[start:].zero_()
+        notify_kv_cache_written()
+        return output
+
     def _forward_precision(
         self,
         query: torch.Tensor,
@@ -551,6 +700,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         metadata: AscendTurboQuantMetadata,
         output: torch.Tensor,
         requests: tuple[PrecisionRequest, ...],
+        *,
+        notify: bool = True,
     ) -> torch.Tensor:
         if not requests:
             return output.zero_()
@@ -641,7 +792,8 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 output[rows].copy_(self._merge_precision(history, recent))
         if native:
             self._precision_e8_decode(query, compressed, metadata, recent_batch, output)
-        notify_kv_cache_written()
+        if notify:
+            notify_kv_cache_written()
         output[metadata.num_actual_tokens :].zero_()
         return output
 
@@ -1624,6 +1776,13 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             ):
                 raise ValueError("TurboQuant metadata disagrees with backend execution plan")
             plan.validate_dispatch(precision=requests is not None, sink_tail=chunks is not None)
+        if getattr(attn_metadata, "turboquant_deferred", None) is not None:
+            if output is None or output_scale is not None or output_block_scale is not None:
+                raise ValueError("Deferred prefill requires an unquantized output buffer")
+            if _stream_is_capturing() or attn_metadata.attn_state == AscendAttentionState.DecodeOnly:
+                raise RuntimeError("Deferred prompts require eager prefill attention")
+            self._bind_codec_constants(layer, query.device)
+            return self._forward_deferred(layer.layer_name, query, key, value, kv_cache, attn_metadata, output)
         if chunks is not None or requests is not None:
             assert output is not None
             if output_scale is not None or output_block_scale is not None:

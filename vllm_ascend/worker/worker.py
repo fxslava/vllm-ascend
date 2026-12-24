@@ -122,6 +122,7 @@ from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_reso
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.profiler.turboquant_prefill import profile_prefill
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import resolve_plan
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -917,7 +918,7 @@ class NPUWorker(GPUWorker):
         num_blocks * (sum of ALL groups' pages), which exceeds available
         memory whenever more than one group is non-trivial. Scale the
         advertised budget to cover those private allocations. For TurboQuant,
-        deduct fixed rings first and charge each physical state slot once.
+        deduct fixed rings and the BF16 prefill pool first, then charge each physical state slot once.
         Compact E8 pages can make the scheduler budget larger than the physical budget.
         """
         if self.vllm_config.attention_config.hisparse_config is not None:
@@ -961,7 +962,10 @@ class NPUWorker(GPUWorker):
         if any(isinstance(spec, AscendTurboQuantAttentionSpec) for spec in per_layer_specs):
             pool = get_e8_mamba_pool(self.vllm_config, kv_cache_groups)
             capacity = CacheCapacityPlan.from_groups(
-                kv_cache_groups, self.vllm_config.scheduler_config.max_num_seqs, pool
+                kv_cache_groups,
+                self.vllm_config.scheduler_config.max_num_seqs,
+                pool,
+                deferred_prefill_bytes=resolve_plan(self.vllm_config).deferred_prefill_bytes,
             )
             return capacity.scheduler_budget(available_memory)
         has_attention = any(isinstance(spec, AttentionSpec) for spec in per_layer_specs)

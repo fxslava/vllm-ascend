@@ -35,6 +35,7 @@ from vllm_ascend.attention.turboquant_telemetry import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capabilities import supports_decode_capture
+from vllm_ascend.quantization.methods.kv_cache.turboquant.deferred import DeferredStep
 from vllm_ascend.quantization.methods.kv_cache.turboquant.e8 import (
     E8_OPS_NAMESPACE,
     E8BatchPlan,
@@ -62,6 +63,9 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuant
 
 @dataclass
 class AscendTurboQuantMetadata(AscendMetadata):
+    turboquant_deferred: tuple[DeferredStep | None, ...] | None = None
+    fallback_strip_plans: dict[int, TurboQuantStripPlan] | None = None
+    fallback_e8_slots: dict[int, torch.Tensor] | None = None
     turboquant_context_lens: torch.Tensor = None
     turboquant_tiling: torch.Tensor = None
     turboquant_workspace: torch.Tensor = None
@@ -297,7 +301,58 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 metadata.block_tables = view.copy_(table[:, :columns])
         metadata.turboquant_plan = self.plan
         metadata.turboquant_native_e8 = self._standalone_e8
+        metadata.turboquant_deferred = getattr(common_attn_metadata, "turboquant_deferred", None)
         return metadata
+
+    def _prepare_deferred(self, common, queries, lengths, steps):
+        """Build one final mapping per request, shared by every full-attention layer."""
+        pages = common.turboquant_block_table_cpu
+        if any(t.device.type != "cpu" for t in (queries, lengths, pages)):
+            raise ValueError("Deferred prefill requires CPU scheduler mirrors")
+        window = self.plan.gqa.precision_window
+        plans = {}
+        e8_slots = {}
+        used_blocks = set()
+        offset = 0
+        for index, step in enumerate(steps):
+            count, end = int(queries[index]), int(lengths[index])
+            if count <= 0 or count > end:
+                raise ValueError("Invalid deferred prefill row")
+            if not window:
+                width = -(-end // self._block_size)
+                blocks = pages[index, :width].tolist()
+                if len(set(blocks)) != width or any(
+                    b in used_blocks or not 0 <= b < common.turboquant_num_blocks for b in blocks
+                ):
+                    raise ValueError("Invalid or shared deferred prefill block")
+                used_blocks.update(blocks)
+            if step is not None:
+                if step.start != end - count or step.end != end:
+                    raise ValueError("Deferred prompt interval disagrees with attention metadata")
+                step.prepare(pages[index], common.turboquant_num_blocks, self._block_size, window, self._uses_e8)
+            elif not window and self._uses_e8:
+                # The native scatter ABI requires aligned slots. Materialize once per
+                # fallback row across layers instead of copying each layer's slice.
+                e8_slots[index] = common.slot_mapping[offset : offset + count].to(torch.int64, copy=True)
+            elif not window and not self._uses_e8 and self._prefill_kernel_enabled:
+                slots = self._prefill_slots_from_host(
+                    pages[index : index + 1], queries[index : index + 1], lengths[index : index + 1], count
+                )
+                plans[index] = turboquant_plan_strip_ingestion(slots, self._block_size)
+            offset += count
+        if offset != common.num_actual_tokens:
+            raise ValueError("Deferred prefill must cover the entire live batch")
+        if window:
+            return None  # The precision planner still owns ring slots and mixed decode rows.
+        fields = {"turboquant_prefill_workspace": self._prefill_workspace, "turboquant_trusted_prefill_slots": True}
+        if self._uses_e8:
+            if e8_slots:
+                fields["fallback_e8_slots"] = e8_slots
+                fields["turboquant_e8_batch"] = self._build_e8_batch(common, lengths, queries)
+        elif None in steps:
+            fields["fallback_strip_plans"] = plans
+            fields["turboquant_ingestion_slot_mapping"] = common.slot_mapping[:offset].to(torch.int32)
+        return fields
 
     def build_for_cudagraph_capture(self, common_attn_metadata: Any) -> AscendMetadata:
         if getattr(self, "_uses_swa_sink", False):
@@ -324,6 +379,13 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         num_decodes: int,
         num_prefills: int,
     ) -> dict[str, Any]:
+        steps = getattr(common_attn_metadata, "turboquant_deferred", None)
+        if steps is not None:
+            if common_attn_metadata.attn_state == AscendAttentionState.DecodeOnly or _stream_is_capturing():
+                raise RuntimeError("Deferred prompts require eager prefill attention")
+            fields = self._prepare_deferred(common_attn_metadata, query_lens, seq_lens, steps)
+            if fields is not None:
+                return fields
         if getattr(self, "_uses_swa_sink", False):
             self._reject_multi_token_steps(common_attn_metadata, seq_lens.numel())
             padded_tokens = int(

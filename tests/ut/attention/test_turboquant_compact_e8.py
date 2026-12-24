@@ -53,7 +53,12 @@ def test_e8_scheduler_geometry(monkeypatch, initial, expected):
 
 
 @pytest.mark.parametrize("block,window,requests", [(64, 1, 2), (1024, 73, 3), (1024, 1031, 1)])
-def test_e8_compact_hybrid_allocation_and_recycling(block, window, requests):
+@pytest.mark.parametrize("deferred_pages", [0, 3])
+def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, requests, deferred_pages):
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    budget = deferred_pages * 128 * (2 * 4096 + 8)
     page = 4 * 2**20
     dense = FullAttentionSpec(block_size=block, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
     attn = turboquant_cache_spec(
@@ -65,6 +70,11 @@ def test_e8_compact_hybrid_allocation_and_recycling(block, window, requests):
     specs = {"a": attn, "b": attn, **{f"m{i}": state for i in range(6)}}
     groups = kv_cache_planning._get_kv_cache_groups_uniform_page_size(specs)
     config = SimpleNamespace(
+        additional_config={
+            "turboquant_deferred_prefill_bytes": budget,
+            "swa_sink_prefill": {"enabled": True, "swa_window": window},
+        },
+        parallel_config=SimpleNamespace(),
         num_blocks=4,
         kv_cache_groups=groups,
         kv_transfer_config=None,
@@ -74,8 +84,8 @@ def test_e8_compact_hybrid_allocation_and_recycling(block, window, requests):
     )
     pool = get_e8_mamba_pool(config, groups)
     assert pool is not None
-    capacity = CacheCapacityPlan.from_groups(groups, requests, pool)
-    available = 4 * 2 * (block * 544 + 32) + 2 * requests * window * 4096
+    capacity = CacheCapacityPlan.from_groups(groups, requests, pool, deferred_prefill_bytes=budget)
+    available = 4 * 2 * (block * 544 + 32) + 2 * requests * window * 4096 + budget
     assert capacity.scheduler_budget(available) == 4 * 2 * page
     assert capacity.scheduler_budget(available - 1) // (2 * page) == 3
     backend = AscendTurboQuantBackend
@@ -86,7 +96,13 @@ def test_e8_compact_hybrid_allocation_and_recycling(block, window, requests):
     ):
         views = attn_utils.allocate_kv_cache_main(config, CPU, KVCacheLayout.LBNHC, [block] * len(groups))
     storage = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for layer in views.values() for t in layer}
-    assert len(storage) == 3 and sum(storage.values()) == available
+    assert len(storage) == 3 and sum(storage.values()) == available - budget
+    staging = config.turboquant_runtime.deferred
+    if budget:
+        assert staging.storage.nbytes + staging.mapping.nbytes == budget
+        assert staging.storage.data_ptr() not in storage and staging.mapping.data_ptr() not in storage
+    else:
+        assert staging is None
     key, value, exact_k, exact_v = views["a"]
     assert key.shape == value.shape == (4, block // 64, 4, 4352)
     assert exact_k.shape == exact_v.shape == (requests, window, 4, 256)

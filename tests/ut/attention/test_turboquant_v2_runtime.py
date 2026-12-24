@@ -9,7 +9,11 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, E8MambaPool
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import (
+    CacheCapacityPlan,
+    DeferredPrefillGeometry,
+    E8MambaPool,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import BlockGeometry
 from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import (
     TurboQuantRuntime,
@@ -29,7 +33,7 @@ class Packed(NS):
         return BlockGeometry.from_spec(self).scheduler_bytes
 
 
-def make_runtime(e8=False, window=0, legacy=False, block=128, hybrid=False):
+def make_runtime(e8=False, window=0, legacy=False, block=128, hybrid=False, deferred_pages=0):
     packed = Packed(
         uses_e8=e8,
         uses_swa_sink=bool(window or legacy),
@@ -55,7 +59,8 @@ def make_runtime(e8=False, window=0, legacy=False, block=128, hybrid=False):
         cache_config=NS(get_resolved_kv_cache_layout=lambda: NS(is_layer_compact=True, is_block_compact=True)),
     )
     pool = E8MambaPool.from_groups(config, groups, NS, Packed)
-    capacity = CacheCapacityPlan.from_groups(groups, 2, pool)
+    budget = DeferredPrefillGeometry(("attention",), deferred_pages, packed.num_kv_heads, packed.head_size).nbytes
+    capacity = CacheCapacityPlan.from_groups(groups, 2, pool, deferred_prefill_bytes=budget)
     runtime = TurboQuantRuntime(config, capacity, 2, Packed)
     raw = allocate_pages(capacity, 4, lambda n: torch.zeros(n, dtype=torch.int8))
     return runtime, packed, raw, groups
@@ -117,6 +122,129 @@ def test_manager_block_expansion_and_batch_order():
     assert common.turboquant_num_blocks == 8
     runtime.begin(schedule(preempted=["b"], finished=["a"]))
     assert not runtime.pages
+
+
+def deferred_rows(runtime, batch, request_ids):
+    runtime.begin(batch)
+    common = NS(num_reqs=len(request_ids), offload_dummy=False, turboquant_deferred=None)
+    runtime.populate(common, 0, request_ids, 128)
+    return common.turboquant_deferred
+
+
+@pytest.mark.parametrize("e8", [False, True])
+@pytest.mark.parametrize("window", [0, 37])
+def test_deferred_prefill_reserves_whole_prompt_and_preserves_fallback(e8, window):
+    runtime, *_ = make_runtime(e8=e8, window=window, deferred_pages=2)
+    assert (runtime.slots is not None) == bool(window)
+    batch = schedule(new=[("a", [0], 0), ("b", [2], 0)])
+    for req in batch.scheduled_new_reqs:
+        req.prompt_token_ids = range(129)
+    fallback, first = deferred_rows(runtime, batch, ["b", "a"])
+    assert fallback is None and not first.final
+    key, value = first.consume("attention")
+    key.fill_(7)
+    value.fill_(11)
+    runtime.finish()
+
+    batch = schedule(cached=[("a", [1], 128)])
+    batch.num_scheduled_tokens = {"a": 1}
+    (tail,) = deferred_rows(runtime, batch, ["a"])
+    assert tail.final
+    key, value = tail.consume("attention")
+    assert key[:128].eq(7).all() and value[:128].eq(11).all()
+    runtime.finish()
+
+    # A has entered decode. B cannot switch representations even though
+    # releasing A made enough space available.
+    batch = schedule(cached=[("a", [], 129), ("b", [3], 128)])
+    batch.num_scheduled_tokens = {"a": 1, "b": 1}
+    assert deferred_rows(runtime, batch, ["a", "b"]) is None
+    runtime.finish()
+
+
+def test_deferred_prefill_concurrent_cancel_and_mixed_decode():
+    runtime, *_ = make_runtime(deferred_pages=3)
+    batch = schedule(new=[("a", [0], 0), ("b", [2], 0)])
+    batch.scheduled_new_reqs[0].prompt_token_ids = range(160)
+    batch.scheduled_new_reqs[1].prompt_token_ids = range(127)
+    batch.num_scheduled_tokens["b"] = 64
+    first, second = deferred_rows(runtime, batch, ["a", "b"])
+    first_key, _ = first.consume("attention")
+    second_key, _ = second.consume("attention")
+    assert first_key.data_ptr() != second_key.data_ptr()
+    second_key.fill_(13)
+    runtime.finish()
+
+    batch = schedule(finished=["a"], cached=[("b", [], 64)])
+    batch.num_scheduled_tokens = {"b": 63}
+    (tail,) = deferred_rows(runtime, batch, ["b"])
+    assert tail.final
+    assert tail.consume("attention")[0][:64].eq(13).all()
+    runtime.finish()
+
+    batch = schedule(new=[("c", [0], 0)], cached=[("b", [], 127)])
+    batch.scheduled_new_reqs[0].prompt_token_ids = range(300)
+    batch.num_scheduled_tokens["b"] = 1
+    decode, reused = deferred_rows(runtime, batch, ["b", "c"])
+    assert decode is None and reused.consume("attention")[0].data_ptr() == first_key.data_ptr()
+    runtime.finish()
+
+
+@pytest.mark.parametrize("interruption", ["preemption", "failure"])
+def test_deferred_requires_recompute_after_interruption(interruption):
+    runtime, *_ = make_runtime(deferred_pages=2)
+    batch = schedule(new=[("a", [1], 0)])
+    batch.scheduled_new_reqs[0].prompt_token_ids = range(200)
+    (step,) = deferred_rows(runtime, batch, ["a"])
+    step.consume("attention")
+    if interruption == "preemption":
+        runtime.finish()
+        runtime.begin(schedule(preempted=["a"]))
+        runtime.finish()
+    else:
+        runtime.abort(batch)
+
+    partial = schedule(new=[("a", [1, 2], 128)])
+    with pytest.raises(RuntimeError, match="recompute"):
+        runtime.begin(partial)
+    runtime.abort(partial)
+    # V2 resubmits new requests with both original and recomputed lengths.
+    batch = schedule(new=[("a", [0], 0)])
+    req = batch.scheduled_new_reqs[0]
+    req.prompt_token_ids = range(80)
+    req.prefill_token_ids = range(128)
+    (retry,) = deferred_rows(runtime, batch, ["a"])
+    assert retry.final
+    retry.consume("attention")
+    runtime.finish()
+
+
+def test_deferred_unknown_prompt_and_prefix_are_ineligible():
+    runtime, *_ = make_runtime(deferred_pages=4)
+    batch = schedule(new=[("unknown", [0], 0), ("prefix", [1, 2], 128)])
+    batch.scheduled_new_reqs[1].prompt_token_ids = range(256)
+    assert deferred_rows(runtime, batch, ["unknown", "prefix"]) is None
+    runtime.finish()
+
+
+def test_deferred_incomplete_layer_submission_never_allows_decode():
+    runtime, *_ = make_runtime(window=37, deferred_pages=1)
+    batch = schedule(new=[("lost", [0], 0)])
+    batch.scheduled_new_reqs[0].prefill_token_ids = range(128)
+    (stale,) = deferred_rows(runtime, batch, ["lost"])
+    with pytest.raises(RuntimeError, match="every attention layer"):
+        runtime.finish()
+    runtime.abort(batch)
+    with pytest.raises(RuntimeError, match="recompute"):
+        runtime.begin(schedule(cached=[("lost", [1], 128)]))
+
+    batch = schedule(new=[("replacement", [0], 0)], finished=["lost"])
+    batch.scheduled_new_reqs[0].prefill_token_ids = range(128)
+    (retry,) = deferred_rows(runtime, batch, ["replacement"])
+    with pytest.raises(RuntimeError, match="Stale"):
+        stale.consume("attention")
+    retry.consume("attention")
+    runtime.finish()
 
 
 def test_checkpoint_restore_and_private_slot_reuse():

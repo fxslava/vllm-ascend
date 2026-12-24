@@ -681,6 +681,8 @@ class AscendConfig:
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
+    # Per-worker cap for original BF16 K/V and their destination slots during prefill.
+    turboquant_deferred_prefill_bytes: int = Field(default=0, ge=0, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True

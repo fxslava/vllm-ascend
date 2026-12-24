@@ -8,6 +8,7 @@ import torch
 
 from vllm_ascend.attention.turboquant_telemetry import prefill_host_time
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, group_layers
+from vllm_ascend.quantization.methods.kv_cache.turboquant.deferred import DeferredPrefillPool, DeferredStep
 from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import (
     SWA_SINK_BF16_BLOCKS,
     SWA_SINK_BLOCK_SIZE,
@@ -46,7 +47,7 @@ def state_views(raw, spec, blocks, compact):
 class TurboQuantRuntime:
     """Bound to the worker's private KVCacheConfig, never the serialized engine."""
 
-    def __init__(self, config, capacity, requests, packed_type):
+    def __init__(self, config, capacity, requests, packed_type, *, device="cpu"):
         self.capacity = capacity
         self.blocks = config.num_blocks
         self.requests = requests
@@ -56,7 +57,11 @@ class TurboQuantRuntime:
             for _, spec in group_layers(group)
             if isinstance(spec, packed_type)
         }
-        self.slots = TurboQuantSwaSinkSlots(requests) if capacity.fixed_bytes else None
+        self.slots = TurboQuantSwaSinkSlots(requests) if capacity.ring_bytes else None
+        self.deferred = DeferredPrefillPool(capacity.deferred, device) if capacity.deferred is not None else None
+        self._active: set[str] = set()
+        self._needs_recompute: set[str] = set()
+        self._steps: dict[str, DeferredStep] = {}
         self.pages: dict[str, tuple[list[int], ...]] = {}
         self.pending: list[str] = []
 
@@ -85,6 +90,10 @@ class TurboQuantRuntime:
         removed = set(output.finished_req_ids)
         removed.update(output.preempted_req_ids or ())
         removed.update(req.req_id for req in output.scheduled_new_reqs)
+        if removed and (self._active or self._needs_recompute):
+            for rid in self._active.intersection(removed):
+                self._invalidate(rid)
+            self._needs_recompute.difference_update(output.finished_req_ids)
         for rid in removed:
             self.pages.pop(rid, None)
         if self.slots:
@@ -102,12 +111,52 @@ class TurboQuantRuntime:
                 else:
                     raise RuntimeError("TurboQuant cannot resume a prefix without its exact KV state")
             self._schedule_checkpoint(output, rid, req.num_computed_tokens)
+            if self.deferred is not None:
+                # V2 sends a preempted request as new. Its recomputation range
+                # may include previously sampled tokens beyond the prompt.
+                ids = getattr(req, "prefill_token_ids", None)
+                if ids is None:
+                    ids = getattr(req, "prompt_token_ids", None)
+                if req.num_computed_tokens == 0:
+                    self._needs_recompute.discard(rid)
+                    if ids is not None and self.deferred.reserve(rid, len(ids)):
+                        self._active.add(rid)
+                self._schedule_deferred(output, rid, req.num_computed_tokens)
         cached = output.scheduled_cached_reqs
+        if self._active or self._needs_recompute:
+            for rid, start in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
+                self._schedule_deferred(output, rid, start)
         for rid, delta, start in zip(cached.req_ids, cached.new_block_ids, cached.num_computed_tokens, strict=True):
             if delta is not None:
                 for group_id in self.groups:
                     self.pages[rid][group_id].extend(delta[group_id])
             self._schedule_checkpoint(output, rid, start)
+
+    def _schedule_deferred(self, output, rid, start):
+        if rid in self._needs_recompute:
+            raise RuntimeError("Interrupted TurboQuant prefill must recompute from token zero")
+        count = output.num_scheduled_tokens.get(rid, 0)
+        if rid in self._active and count:
+            step = self.deferred.step(rid, start, start + count)
+            if step is None:
+                raise RuntimeError("TurboQuant deferred prefill lost its reservation")
+            self._steps[rid] = step
+
+    def _invalidate(self, rid):
+        self.deferred.release(rid)
+        self._active.remove(rid)
+        self._needs_recompute.add(rid)
+
+    def abort(self, output):
+        """A failed step may have submitted only some layer writes."""
+        interrupted = self._active.intersection(output.num_scheduled_tokens)
+        if self.slots:
+            self.slots.release(interrupted)
+        for rid in interrupted:
+            self._invalidate(rid)
+            self.pages.pop(rid, None)
+        self._steps.clear()
+        self.pending.clear()
 
     def _schedule_checkpoint(self, output, rid, start):
         if (
@@ -121,6 +170,13 @@ class TurboQuantRuntime:
         for rid in self.pending:
             self.slots.publish_checkpoints(rid, self.pages[rid])
         self.pending.clear()
+        if self._steps:
+            for step in self._steps.values():
+                self.deferred.commit(step)
+            for rid, step in self._steps.items():
+                if step.final:
+                    self._active.remove(rid)
+            self._steps.clear()
 
     @prefill_host_time
     def populate(self, common: Any, group_id: int, request_ids, kernel_size: int):
@@ -145,6 +201,8 @@ class TurboQuantRuntime:
         common.turboquant_num_blocks *= ratio
         if self.slots:
             common.turboquant_bf16_slots_cpu = self.slots.for_batch(request_ids, common.num_reqs)
+        if self._steps:
+            common.turboquant_deferred = tuple(self._steps.get(rid) for rid in request_ids)
 
 
 def preserve_prompt_rows(batch, uniform_tokens):

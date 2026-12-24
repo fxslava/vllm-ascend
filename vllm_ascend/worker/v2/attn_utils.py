@@ -1601,9 +1601,23 @@ def allocate_kv_cache_main(
     if any(isinstance(spec, AscendTurboQuantAttentionSpec) for spec in CacheCapacityPlan.layer_specs(groups)):
         requests = vllm_config.scheduler_config.max_num_seqs
         pool = get_e8_mamba_pool(vllm_config, groups)
-        capacity = CacheCapacityPlan.from_groups(groups, requests, pool)
+        capacity = CacheCapacityPlan.from_groups(
+            groups, requests, pool, deferred_prefill_bytes=resolve_plan(vllm_config).deferred_prefill_bytes
+        )
+        if capacity.deferred:
+            if shared_layers:
+                raise ValueError("Deferred prefill does not support KV sharing across layers")
+            geometry = capacity.deferred
+            logger.info(
+                "TurboQuant BF16 prefill pool: %d bytes, %d pages of %d tokens, %d layers, %d KV bytes/token",
+                geometry.nbytes,
+                geometry.num_pages,
+                geometry.page_size,
+                len(geometry.layer_names),
+                geometry.bytes_per_token,
+            )
         kv_cache_config.turboquant_runtime = TurboQuantRuntime(
-            kv_cache_config, capacity, requests, AscendTurboQuantAttentionSpec
+            kv_cache_config, capacity, requests, AscendTurboQuantAttentionSpec, device=device
         )
         raw_tensors = allocate_pages(
             capacity, kv_cache_config.num_blocks, lambda size: torch.zeros(size, dtype=torch.int8, device=device)

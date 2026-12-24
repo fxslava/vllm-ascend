@@ -335,7 +335,8 @@ def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale
     assert components[1].shape == (3, 32, 1, 1)
 
 
-def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch):
+@pytest.mark.parametrize("deferred_pages", [0, 3])
+def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch, deferred_pages):
     block = 1024
     page = block * 4096
     window = 73
@@ -351,7 +352,12 @@ def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch):
     monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: groups)
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
     worker.get_kv_cache_spec = lambda: {g.layer_names[0]: g.kv_cache_spec for g in groups}
+    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    deferred_bytes = deferred_pages * 128 * (4096 + 8)
     worker.vllm_config = SimpleNamespace(
+        additional_config={"turboquant_deferred_prefill_bytes": deferred_bytes},
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: SimpleNamespace(is_layer_compact=True, is_block_compact=True)
@@ -359,7 +365,7 @@ def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch):
         kv_transfer_config=None,
         scheduler_config=SimpleNamespace(max_num_seqs=slots),
     )
-    reserve = slots * window * 4096
+    reserve = slots * window * 4096 + deferred_bytes
     physical = block * 544 + 32
     scale = worker._scale_kv_cache_memory_for_multi_group
     assert scale(reserve + 4 * physical) == 4 * page

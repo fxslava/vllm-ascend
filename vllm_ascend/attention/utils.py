@@ -44,6 +44,7 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.deferred import DeferredStep
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
@@ -435,6 +436,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     turboquant_block_table_cpu: torch.Tensor | None = None
     turboquant_num_blocks: int = 0
     turboquant_bf16_slots_cpu: torch.Tensor | None = None
+    turboquant_deferred: "tuple[DeferredStep | None, ...] | None" = None
 
     # CPU tensor of already computed tokens count per request.
     num_computed_tokens_cpu: torch.Tensor = None
@@ -519,6 +521,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             turboquant_block_table_cpu=self.turboquant_block_table_cpu,
             turboquant_num_blocks=self.turboquant_num_blocks,
             turboquant_bf16_slots_cpu=_slice_reqs(self.turboquant_bf16_slots_cpu),
+            turboquant_deferred=_slice_reqs(self.turboquant_deferred),
             slot_mapping=self.slot_mapping,
             causal=self.causal,
             actual_seq_lengths_q=self.actual_seq_lengths_q[:num_actual_tokens],

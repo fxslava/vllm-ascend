@@ -849,8 +849,8 @@ class NPUModelRunner(GPUModelRunner):
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         runtime = getattr(getattr(self, "kv_cache_config", None), "turboquant_runtime", None)
-        if runtime is not None and not dummy_run and not is_profile:
-            runtime.begin(scheduler_output)
+        if dummy_run or is_profile:
+            runtime = None
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
         # Eager PrecisionDebugger is started only for real scheduler steps.
         # Graph dumping is already active from load_model(), so dummy forwards
@@ -873,6 +873,8 @@ class NPUModelRunner(GPUModelRunner):
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
+                if runtime is not None:
+                    runtime.begin(scheduler_output)
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -883,10 +885,12 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     **profile_kwargs,
                 )
-                if runtime is not None and not dummy_run and not is_profile:
+                if runtime is not None:
                     runtime.finish()
                 forward_failed = False
             finally:
+                if forward_failed and runtime is not None:
+                    runtime.abort(scheduler_output)
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
