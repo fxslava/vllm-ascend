@@ -108,7 +108,7 @@ class TurboQuantPlan:
     prefill: SwaSinkPrefillConfig
     block_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE
     continuation_mode: str = "tnd"
-    deferred_prefill_bytes: int = 0
+    deferred_prefill_tokens: int = 0
 
     def __post_init__(self) -> None:
         if self.ops.quant_mode != self.gqa.codec:
@@ -116,9 +116,9 @@ class TurboQuantPlan:
         if self.continuation_mode not in ("tnd", "bsnd1024", "bsnd128"):
             raise ValueError("additional_config.turboquant_continuation must be tnd, bsnd1024 or bsnd128")
         # Plans are bound before AscendConfig validates the additional configuration.
-        if type(self.deferred_prefill_bytes) is not int or self.deferred_prefill_bytes < 0:
-            raise ValueError("additional_config.turboquant_deferred_prefill_bytes must be a nonnegative integer")
-        if self.deferred_prefill_bytes:
+        if type(self.deferred_prefill_tokens) is not int or self.deferred_prefill_tokens < 0:
+            raise ValueError("additional_config.turboquant_deferred_prefill_tokens must be a nonnegative integer")
+        if self.deferred_prefill_tokens:
             if not self.gqa.enabled or self.gqa.codec not in (GQACodec.LM4, GQACodec.E8):
                 raise ValueError("Deferred prefill requires ENABLE_TURBOQUANT=1 and TURBOQUANT_QUANT_MODE=LM4 or E8")
             if self.gqa.retention not in (Retention.FULL, Retention.PRECISION):
@@ -188,7 +188,7 @@ def resolve_plan(config: Any) -> TurboQuantPlan:
         fia_version=launch.fia_version,
         prefill=prefill,
         continuation_mode=additional.get("turboquant_continuation", "tnd"),
-        deferred_prefill_bytes=additional.get("turboquant_deferred_prefill_bytes", 0),
+        deferred_prefill_tokens=additional.get("turboquant_deferred_prefill_tokens", 0),
     )
 
 
@@ -233,8 +233,8 @@ def validate_gqa(vllm_config: Any) -> None:
     policy = resolve_gqa(vllm_config)
     hybrid = policy.uses_exact_cache
     mode = policy.codec.value
-    if "turboquant_deferred_prefill_bytes" in (getattr(vllm_config, "additional_config", None) or {}):
-        if resolve_plan(vllm_config).deferred_prefill_bytes:
+    if "turboquant_deferred_prefill_tokens" in (getattr(vllm_config, "additional_config", None) or {}):
+        if resolve_plan(vllm_config).deferred_prefill_tokens:
             _validate_deferred_prefill(vllm_config)
     if not policy.enabled:
         if hybrid:

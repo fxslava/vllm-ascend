@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, DeferredPrefillGeometry
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import bind_plan, resolve_plan, validate_gqa
 
@@ -25,21 +26,30 @@ def engine(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("budget", [True, -1, 0.5, "4096", None])
-def test_deferred_budget_is_strict(engine, budget):
-    engine.additional_config["turboquant_deferred_prefill_bytes"] = budget
+@pytest.mark.parametrize("tokens", [True, False, -1, 0.5, "4096", None])
+def test_deferred_tokens_are_strict(engine, tokens):
+    engine.additional_config["turboquant_deferred_prefill_tokens"] = tokens
     with pytest.raises(ValueError, match="nonnegative integer"):
         validate_gqa(engine)
+    with pytest.raises(ValueError, match="turboquant_deferred_prefill_tokens"):
+        AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **engine.additional_config)
+
+
+def test_deferred_token_schema():
+    offload = SimpleNamespace(enabled=False)
+    assert AscendConfig(sparse_kv_offload_config=offload).turboquant_deferred_prefill_tokens == 0
+    config = AscendConfig(sparse_kv_offload_config=offload, turboquant_deferred_prefill_tokens=65536)
+    assert config.turboquant_deferred_prefill_tokens == 65536
 
 
 @pytest.mark.parametrize("window", [False, True])
-def test_deferred_budget_is_bound_per_engine(engine, window):
-    assert resolve_plan(engine).deferred_prefill_bytes == 0
-    engine.additional_config.update(turboquant_deferred_prefill_bytes=2**24, turboquant_hybrid=window)
+def test_deferred_tokens_are_bound_per_engine(engine, window):
+    assert resolve_plan(engine).deferred_prefill_tokens == 0
+    engine.additional_config.update(turboquant_deferred_prefill_tokens=65536, turboquant_hybrid=window)
     validate_gqa(engine)
     bind_plan(engine)
-    engine.additional_config["turboquant_deferred_prefill_bytes"] = 0
-    assert resolve_plan(engine).deferred_prefill_bytes == 2**24
+    engine.additional_config["turboquant_deferred_prefill_tokens"] = 0
+    assert resolve_plan(engine).deferred_prefill_tokens == 65536
 
 
 @pytest.mark.parametrize(
@@ -55,14 +65,14 @@ def test_deferred_budget_is_bound_per_engine(engine, window):
     ],
 )
 def test_deferred_rejects_incompatible_engines(engine, section, key, value, error):
-    engine.additional_config["turboquant_deferred_prefill_bytes"] = 2**24
+    engine.additional_config["turboquant_deferred_prefill_tokens"] = 65536
     setattr(getattr(engine, section), key, value)
     with pytest.raises(ValueError, match=error):
         validate_gqa(engine)
 
 
 def test_deferred_requires_supported_policy(engine, monkeypatch):
-    engine.additional_config["turboquant_deferred_prefill_bytes"] = 2**24
+    engine.additional_config["turboquant_deferred_prefill_tokens"] = 65536
     engine.additional_config["turboquant_legacy_sink_tail"] = True
     with pytest.raises(ValueError, match="sliding precision"):
         validate_gqa(engine)
@@ -94,24 +104,48 @@ def test_budget_uses_rank_local_attention_geometry(layers, heads, size, raw_byte
     groups = [attention, SimpleNamespace(layer_names=["recurrent"], kv_cache_spec=state)]
     page_bytes = 128 * (raw_bytes + 8)
     baseline = CacheCapacityPlan.from_groups(groups, 3, None)
-    plan = CacheCapacityPlan.from_groups(groups, 3, None, deferred_prefill_bytes=4 * page_bytes - 1)
+    plan = CacheCapacityPlan.from_groups(groups, 3, None, deferred_prefill_tokens=257)
     assert baseline.deferred is None and plan.deferred.layer_names == tuple(specs)
     assert plan.deferred.bytes_per_token == raw_bytes
     assert plan.deferred.num_pages == 3
-    assert plan.fixed_bytes == plan.deferred.nbytes == 3 * page_bytes
+    assert plan.deferred.nbytes == 3 * page_bytes
+    assert plan.fixed_bytes == plan.deferred.reserved_bytes > plan.deferred.nbytes
+    assert CacheCapacityPlan.from_groups(groups, 1, None, deferred_prefill_tokens=257).deferred == plan.deferred
     assert plan.private == baseline.private
     assert plan.scheduler_bytes_per_block == baseline.scheduler_bytes_per_block
     assert plan.physical_bytes_per_block == baseline.physical_bytes_per_block
     available = plan.allocation_bytes(11)
     assert plan.scheduler_budget(available) == 11 * baseline.scheduler_bytes_per_block
-    with pytest.raises(ValueError, match="one page"):
-        CacheCapacityPlan.from_groups(groups, 3, None, deferred_prefill_bytes=page_bytes - 1)
+    with pytest.raises(ValueError, match="available KV cache budget"):
+        plan.scheduler_budget(plan.fixed_bytes - 1)
+    with pytest.raises(ValueError, match="one persistent KV block"):
+        plan.scheduler_budget(plan.allocation_bytes(1) - 1)
+
+
+@pytest.mark.parametrize("tokens,pages", [(1, 1), (127, 1), (128, 1), (129, 2), (65536, 512), (65537, 513)])
+def test_shared_token_capacity_rounds_up(tokens, pages):
+    groups = [SimpleNamespace(layer_names=["a"], kv_cache_spec=packed())]
+    geometry = DeferredPrefillGeometry.from_groups(groups, tokens)
+    assert geometry.requested_tokens == tokens
+    assert geometry.num_pages == pages
+    assert geometry.capacity_tokens == pages * 128
+    assert geometry.kv_bytes == pages * 128 * 4096
+    assert geometry.nbytes == geometry.kv_bytes + geometry.capacity_tokens * 8
+    segment = (2 if geometry.nbytes < 2**20 else 20) * 2**20
+    assert geometry.reserved_bytes % segment == 0
+    assert geometry.nbytes < geometry.reserved_bytes <= geometry.nbytes + segment
+
+
+def test_deferred_overflow():
+    groups = [SimpleNamespace(layer_names=["a"], kv_cache_spec=packed())]
+    with pytest.raises(ValueError, match="addressable"):
+        CacheCapacityPlan.from_groups(groups, 1, None, deferred_prefill_tokens=2**63)
 
 
 def test_deferred_rejects_inconsistent_groups():
     groups = [SimpleNamespace(layer_names=[name], kv_cache_spec=packed()) for name in ("a", "b")]
     with pytest.raises(ValueError, match="single TurboQuant"):
-        DeferredPrefillGeometry.from_groups(groups, 2**24)
+        DeferredPrefillGeometry.from_groups(groups, 128)
     mixed = SimpleNamespace(kv_cache_specs={"a": packed(), "b": packed(heads=2)})
     with pytest.raises(ValueError, match="homogeneous"):
-        DeferredPrefillGeometry.from_groups([SimpleNamespace(layer_names=["a", "b"], kv_cache_spec=mixed)], 2**24)
+        DeferredPrefillGeometry.from_groups([SimpleNamespace(layer_names=["a", "b"], kv_cache_spec=mixed)], 128)

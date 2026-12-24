@@ -5,9 +5,17 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from vllm.utils.math_utils import round_up
+from vllm.utils.mem_constants import MiB_bytes
 
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_KERNEL_BLOCK_SIZE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import TURBOQUANT_PLANES, FixedReserve, StateGeometry
+
+# Budget a fresh allocation under torch_npu's default expandable segments.
+# Include one allocator block for alignment and bookkeeping before segment rounding.
+_ALLOCATOR_BLOCK = 512
+_SMALL_SEGMENT = 2 * MiB_bytes
+_LARGE_SEGMENT = 20 * MiB_bytes
 
 
 def group_layers(group: Any) -> Iterator[tuple[str, Any]]:
@@ -79,26 +87,47 @@ class DeferredPrefillGeometry:
     """Worker-local BF16 pages, independent of scheduler and recurrent page padding."""
 
     layer_names: tuple[str, ...]
-    num_pages: int
+    requested_tokens: int
     num_kv_heads: int
     head_size: int
+    dtype: torch.dtype = torch.bfloat16
     page_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE
+
+    def __post_init__(self):
+        if type(self.requested_tokens) is not int or self.requested_tokens <= 0:
+            raise ValueError("A deferred prefill pool requires a positive integer token count")
+        if self.reserved_bytes > torch.iinfo(torch.int64).max:
+            raise ValueError("Deferred prefill token capacity exceeds addressable device memory")
+
+    @property
+    def capacity_tokens(self) -> int:
+        return round_up(self.requested_tokens, self.page_size)
+
+    @property
+    def num_pages(self) -> int:
+        return self.capacity_tokens // self.page_size
 
     @property
     def bytes_per_token(self) -> int:
-        return len(self.layer_names) * TURBOQUANT_PLANES * self.num_kv_heads * self.head_size * torch.bfloat16.itemsize
+        return len(self.layer_names) * TURBOQUANT_PLANES * self.num_kv_heads * self.head_size * self.dtype.itemsize
 
     @property
-    def bytes_per_page(self) -> int:
-        # One destination map shared by all layers. LM4 uses an int32 view of the same allocation.
-        return self.page_size * (self.bytes_per_token + torch.int64.itemsize)
+    def kv_bytes(self) -> int:
+        return self.capacity_tokens * self.bytes_per_token
 
     @property
     def nbytes(self) -> int:
-        return self.num_pages * self.bytes_per_page
+        # One destination map shared by all layers. LM4 uses an int32 view of the same allocation.
+        return self.kv_bytes + self.capacity_tokens * torch.int64.itemsize
+
+    @property
+    def reserved_bytes(self) -> int:
+        size = self.nbytes + _ALLOCATOR_BLOCK
+        return round_up(size, _SMALL_SEGMENT if size <= MiB_bytes else _LARGE_SEGMENT)
 
     @classmethod
-    def from_groups(cls, groups: list, budget: int) -> "DeferredPrefillGeometry":
+    def from_groups(cls, groups: list, tokens: int) -> "DeferredPrefillGeometry":
+        # Worker specs already reflect pipeline ownership and TP sharding or replication of KV heads.
         layers = [
             (index, name, spec)
             for index, group in enumerate(groups)
@@ -122,10 +151,7 @@ class DeferredPrefillGeometry:
         ):
             raise ValueError("Deferred prefill requires homogeneous BF16 attention layers with matching K/V geometry")
         names = tuple(name for _, name, _ in layers)
-        page_bytes = cls(names, 1, heads, size).bytes_per_page
-        if budget < page_bytes:
-            raise ValueError(f"Deferred prefill needs at least {page_bytes} bytes for one page, got {budget}")
-        return cls(names, budget // page_bytes, heads, size)
+        return cls(names, tokens, heads, size, first.dtype)
 
 
 @dataclass(frozen=True)
@@ -143,7 +169,7 @@ class CacheCapacityPlan:
 
     @classmethod
     def from_groups(
-        cls, groups: list, requests: int, state_pool: E8MambaPool | None, *, deferred_prefill_bytes: int = 0
+        cls, groups: list, requests: int, state_pool: E8MambaPool | None, *, deferred_prefill_tokens: int = 0
     ) -> "CacheCapacityPlan":
         private = {}
         scheduler = 0
@@ -163,7 +189,7 @@ class CacheCapacityPlan:
                         private[name] = AllocationGroup.from_spec(layer, requests)
             scheduler = max(scheduler, group_bytes)
         deferred = (
-            DeferredPrefillGeometry.from_groups(groups, deferred_prefill_bytes) if deferred_prefill_bytes else None
+            DeferredPrefillGeometry.from_groups(groups, deferred_prefill_tokens) if deferred_prefill_tokens else None
         )
         return cls(scheduler, private, state_pool, deferred)
 
@@ -178,7 +204,7 @@ class CacheCapacityPlan:
 
     @property
     def fixed_bytes(self) -> int:
-        return self.ring_bytes + (self.deferred.nbytes if self.deferred else 0)
+        return self.ring_bytes + (self.deferred.reserved_bytes if self.deferred else 0)
 
     def allocation_bytes(self, blocks: int) -> int:
         if blocks < 0:
@@ -193,6 +219,11 @@ class CacheCapacityPlan:
             )
         remaining = available - self.fixed_bytes
         physical = self.physical_bytes_per_block
+        if self.deferred and remaining < physical:
+            raise ValueError(
+                f"Deferred prefill for {self.deferred.requested_tokens} tokens leaves {remaining} bytes, "
+                f"less than one persistent KV block ({physical} bytes). Reduce turboquant_deferred_prefill_tokens."
+            )
         scheduler = self.scheduler_bytes_per_block
         if scheduler and physical and physical != scheduler:
             return remaining * scheduler // physical

@@ -965,7 +965,7 @@ class NPUWorker(GPUWorker):
                 kv_cache_groups,
                 self.vllm_config.scheduler_config.max_num_seqs,
                 pool,
-                deferred_prefill_bytes=resolve_plan(self.vllm_config).deferred_prefill_bytes,
+                deferred_prefill_tokens=resolve_plan(self.vllm_config).deferred_prefill_tokens,
             )
             return capacity.scheduler_budget(available_memory)
         has_attention = any(isinstance(spec, AttentionSpec) for spec in per_layer_specs)

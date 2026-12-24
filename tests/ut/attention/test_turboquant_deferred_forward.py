@@ -48,8 +48,8 @@ def _setup(monkeypatch, codec, window, kv_heads=1):
         precision_window=window,
         retention=Retention.PRECISION if window else Retention.FULL,
     )
-    geometry = DeferredPrefillGeometry((LAYER,), 4, backend.num_kv_heads, HEAD_SIZE)
-    backend.plan = replace(backend.plan, gqa=policy, deferred_prefill_bytes=geometry.nbytes)
+    geometry = DeferredPrefillGeometry((LAYER,), 512, backend.num_kv_heads, HEAD_SIZE)
+    backend.plan = replace(backend.plan, gqa=policy, deferred_prefill_tokens=geometry.requested_tokens)
     backend.adapter.plan = backend.plan
     backend.attn_type = "decoder"
     backend.key_cache = backend.value_cache = None

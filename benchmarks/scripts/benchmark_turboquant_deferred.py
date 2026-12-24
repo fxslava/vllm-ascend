@@ -26,7 +26,7 @@ from vllm_ascend.attention.turboquant_continuation import CAUSAL_TEMPLATE_SIZE
 from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadata, AscendTurboQuantMetadataBuilder
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 from vllm_ascend.core.kv_cache_interface import turboquant_cache_spec
-from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, DeferredPrefillGeometry
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_KERNEL_BLOCK_SIZE,
     TURBOQUANT_KERNEL_HEAD_SIZE,
@@ -77,10 +77,7 @@ def init_base(backend, **kwargs):
 def make_layer(args, length, device):
     max_length = length + args.decode
     blocks = -(-max_length // BLOCK)
-    budget = 0
-    if args.mode == "deferred":
-        budget = DeferredPrefillGeometry((LAYER,), -(-length // BLOCK), KV_HEADS, HEAD_SIZE).nbytes
-    additional = {"turboquant_deferred_prefill_bytes": budget}
+    additional = {"turboquant_deferred_prefill_tokens": length if args.mode == "deferred" else 0}
     if args.window:
         additional["swa_sink_prefill"] = {"enabled": True, "mode": "precision", "swa_window": args.window}
     config = SimpleNamespace(
@@ -99,7 +96,7 @@ def make_layer(args, length, device):
         precision_window=plan.gqa.precision_window,
     )
     groups = [SimpleNamespace(layer_names=[LAYER], kv_cache_spec=spec)]
-    capacity = CacheCapacityPlan.from_groups(groups, 1, None, deferred_prefill_bytes=budget)
+    capacity = CacheCapacityPlan.from_groups(groups, 1, None, deferred_prefill_tokens=plan.deferred_prefill_tokens)
     runtime = TurboQuantRuntime(
         SimpleNamespace(kv_cache_groups=groups, num_blocks=blocks), capacity, 1, type(spec), device=device
     )
@@ -166,7 +163,11 @@ def benchmark(args, length):
         chunk=args.chunk,
         seed=args.seed,
         persistent_cache_bytes=sum(t.nbytes for t in cache),
-        pool_bytes=pool.storage.nbytes + pool.mapping.nbytes if pool else 0,
+        pool_requested_tokens=backend.plan.deferred_prefill_tokens,
+        pool_aligned_tokens=pool.geometry.capacity_tokens if pool else 0,
+        pool_pages=pool.geometry.num_pages if pool else 0,
+        pool_bytes=pool.geometry.nbytes if pool else 0,
+        pool_reserved_bytes=pool.geometry.reserved_bytes if pool else 0,
     )
 
     def run_step(start, end):

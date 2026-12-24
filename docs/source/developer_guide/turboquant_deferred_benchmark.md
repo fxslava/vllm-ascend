@@ -31,7 +31,8 @@ select_codec() {
 ```
 
 The complete matrix includes 8K, 16K, 32K, 64K and 128K prompts in 8192-token chunks.
-An extra run with `--lengths 16391` exercises a seven-token tail.
+The probe requests a shared pool equal to each prompt length in deferred mode and zero tokens in baseline mode.
+An extra run with `--lengths 16391` exercises a seven-token tail and rounding to 16,512 pool tokens.
 
 ```bash
 mkdir -p tq-results
@@ -57,7 +58,8 @@ and after each step. This intentionally serializes steps, so use the serving run
 | `wall_ms` | Host wall time through NPU completion, including metadata preparation, attention and any writes. |
 | `finalization_ms` | NPU event interval around the final compressed writer and any precision-ring commit. Destination planning contributes to wall time separately. Null outside deferred finalization. |
 | `bf16_cosine` | Cosine of the chunk output against causal TND mode 3 FIA over original BF16 K/V. Measured outside the timer on iteration zero. |
-| `persistent_cache_bytes`, `pool_bytes` | Per-layer cache planes including any precision ring, and the BF16 reservation including its slot map. |
+| `pool_requested_tokens`, `pool_aligned_tokens`, `pool_pages` | Requested capacity, usable capacity after rounding up and number of 128-token pages. |
+| `persistent_cache_bytes`, `pool_bytes`, `pool_reserved_bytes` | Per-layer cache planes including any precision ring, BF16 storage including its slot map, and planner reservation including allocator overhead. |
 | `peak_allocated_bytes`, `temporary_peak_bytes` | Peak NPU tensor allocation during the step and increase above the resident allocation at entry. Resident memory includes synthetic inputs and reusable workspaces. |
 | `calls` | Invocation counts. Missing keys mean zero. `_gather_dense_kv` includes optimized NZ reconstruction. `gather` can be nested inside it. `read_e8_packets` counts packet-plane reads. Keep these counters separate. |
 | `layer_prefill_tokens_per_s`, `layer_decode_tokens_per_s` | Serial eager rates over one complete prompt and its decode steps, respectively. |
@@ -71,7 +73,8 @@ writes, history reads or a missing or repeated finalization. Retain the last chu
 
 Start a fresh server for each codec, window and mode. Use the same model and scheduler options throughout.
 For 16 full-attention layers with four local KV heads of dimension 256, one worker needs 65536 BF16 KV bytes
-plus eight slot bytes per token. A 131072-token reservation needs 8590983168 bytes. The example allows 9 GiB.
+plus eight slot bytes per token. The example requests 131072 shared tokens for the longest prompt.
+This needs 8590983168 bytes of backing storage plus allocator headroom on that worker.
 Check the logged pool size and available compressed cache capacity before submitting the longest request.
 Use a checkpoint supporting the requested context. Add the checkpoint's weight quantization options if needed.
 
@@ -83,8 +86,8 @@ extra=$(python - <<'PY'
 import json
 import os
 
-budget = {"baseline": 0, "deferred": 9 * 2**30}[os.environ["MODE"]]
-config = {"turboquant_deferred_prefill_bytes": budget}
+tokens = {"baseline": 0, "deferred": 131072}[os.environ["MODE"]]
+config = {"turboquant_deferred_prefill_tokens": tokens}
 window = int(os.environ["WINDOW"])
 if window:
     config["swa_sink_prefill"] = {"enabled": True, "mode": "precision", "swa_window": window}

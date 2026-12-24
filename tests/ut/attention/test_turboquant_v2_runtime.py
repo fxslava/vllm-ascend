@@ -11,7 +11,6 @@ import torch
 
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import (
     CacheCapacityPlan,
-    DeferredPrefillGeometry,
     E8MambaPool,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import BlockGeometry
@@ -59,8 +58,7 @@ def make_runtime(e8=False, window=0, legacy=False, block=128, hybrid=False, defe
         cache_config=NS(get_resolved_kv_cache_layout=lambda: NS(is_layer_compact=True, is_block_compact=True)),
     )
     pool = E8MambaPool.from_groups(config, groups, NS, Packed)
-    budget = DeferredPrefillGeometry(("attention",), deferred_pages, packed.num_kv_heads, packed.head_size).nbytes
-    capacity = CacheCapacityPlan.from_groups(groups, 2, pool, deferred_prefill_bytes=budget)
+    capacity = CacheCapacityPlan.from_groups(groups, 2, pool, deferred_prefill_tokens=deferred_pages * 128)
     runtime = TurboQuantRuntime(config, capacity, 2, Packed)
     raw = allocate_pages(capacity, 4, lambda n: torch.zeros(n, dtype=torch.int8))
     return runtime, packed, raw, groups

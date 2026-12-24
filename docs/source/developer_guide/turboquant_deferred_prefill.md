@@ -7,37 +7,46 @@ The feature is experimental and disabled by default.
 
 ## Selection and capacity
 
-For one 128K prompt on a worker with 16 full-attention layers, four local KV heads and head dimension 256,
-use the existing TurboQuant launch settings and add the following options.
+For a shared pool of 65,536 tokens, add these options to the existing TurboQuant launch settings.
 
 ```bash
 --dtype bfloat16 --enable-chunked-prefill --max-num-batched-tokens 8192 \
---no-enable-prefix-caching --additional-config '{"turboquant_deferred_prefill_bytes":9663676416}'
+--no-enable-prefix-caching --additional-config '{"turboquant_deferred_prefill_tokens":65536}'
 ```
 
-Set `turboquant_deferred_prefill_bytes` to zero for the compressed baseline.
-The option applies per worker, in bytes. Use full attention or the existing sliding precision window (SPW).
+Omit `turboquant_deferred_prefill_tokens` or set it to zero for the compressed baseline.
+Positive integers specify the total number of tokens shared by concurrent requests on a worker.
+The pool rounds up to whole 128-token pages. Each admitted prompt also occupies whole pages.
+For example, 65,536 tokens can hold one 64K prompt or two 32K prompts at once. A request for 65,537 tokens
+creates 513 pages with 65,664 usable slots. The scheduler's maximum sequence count does not multiply this capacity.
+
+Use full attention or the existing sliding precision window (SPW).
 The implementation requires homogeneous, private full-attention KV in one TurboQuant group, unsharded context,
 the normal KV memory planner and no dual batch overlap. Shared prefixes, visibility masking, legacy sink-tail
 retention and KV sharing across layers are unsupported. Keep speculative decoding and KV transfer disabled
 as required by TurboQuant. The feature adds no external operators.
 
-`DeferredPrefillGeometry.from_groups` uses each worker's actual attention layer names and local head geometry.
-The size of a page is 128 times the sum of the following two terms.
+`DeferredPrefillGeometry.from_groups` reads each worker's attention specs after pipeline partitioning
+and tensor parallel sharding or replication. Only local full-attention layers contribute.
+The backing allocation holds the following data for each aligned token.
 
-- Two planes × two BF16 bytes × local attention layers × local KV heads × head dimension
+- Two planes × dtype size in bytes × local attention layers × local KV heads × head dimension
 - Eight bytes per token for a destination map shared across those layers
 
-For the example above this gives 65,536 BF16 bytes and 8 map bytes per token.
-A 131,072-token prompt needs 8,590,983,168 bytes. Exactly 8 GiB falls short.
-The example reserves up to 9 GiB. Budgets round down to whole pages. A positive budget below one page is invalid.
+For 16 local full-attention layers, four local KV heads and head dimension 256, BF16 K/V needs 65,536 bytes
+per token. The 65,536-token example allocates 4 GiB of K/V and 512 KiB for the map in one tensor.
+The planner allows one extra 512-byte allocator block and rounds up to a 2 MiB segment for requests up to
+1 MiB or a 20 MiB segment for larger allocations, following the default expandable-segment configuration.
+Startup logs report requested and aligned tokens, pages, allocated GiB and planned GiB including this allowance.
+Actual allocator usage can vary with allocator settings, reuse and fragmentation.
 
 `NPUWorker._scale_kv_cache_memory_for_multi_group` deducts the reservation together with SPW rings
 before translating the profiled or explicitly configured KV budget to scheduler blocks.
 `allocate_kv_cache_main` constructs the same capacity plan and creates the pool during worker cache initialization.
 The temporary backing has a fixed address and never contributes to a scheduler block's stride.
 GDN/Mamba state keeps its original private or shared compact allocation. A larger pool reduces available persistent
-capacity. Allow additional headroom for activations, FIA workspace and the existing codec temporaries.
+capacity. If the pool and persistent KV cannot fit, startup fails. Reduce the token setting to free memory.
+Allow additional headroom for activations, FIA workspace and the existing codec temporaries.
 
 ## Ownership and integration audit
 

@@ -42,6 +42,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
@@ -1602,23 +1603,41 @@ def allocate_kv_cache_main(
         requests = vllm_config.scheduler_config.max_num_seqs
         pool = get_e8_mamba_pool(vllm_config, groups)
         capacity = CacheCapacityPlan.from_groups(
-            groups, requests, pool, deferred_prefill_bytes=resolve_plan(vllm_config).deferred_prefill_bytes
+            groups, requests, pool, deferred_prefill_tokens=resolve_plan(vllm_config).deferred_prefill_tokens
         )
-        if capacity.deferred:
+        geometry = capacity.deferred
+        if geometry:
             if shared_layers:
                 raise ValueError("Deferred prefill does not support KV sharing across layers")
-            geometry = capacity.deferred
-            logger.info(
-                "TurboQuant BF16 prefill pool: %d bytes, %d pages of %d tokens, %d layers, %d KV bytes/token",
-                geometry.nbytes,
-                geometry.num_pages,
-                geometry.page_size,
-                len(geometry.layer_names),
-                geometry.bytes_per_token,
-            )
+            if device.type == "npu":
+                # Check the final block count too, including explicit KV budgets. Cached
+                # allocator blocks can be reused even when the device reports little free memory.
+                free, _ = torch.npu.mem_get_info(device)
+                available = free + torch.npu.memory_reserved(device) - torch.npu.memory_allocated(device)
+                required = capacity.allocation_bytes(kv_cache_config.num_blocks)
+                if required > available:
+                    raise ValueError(
+                        f"Insufficient device memory for {geometry.requested_tokens} deferred prefill tokens "
+                        f"and persistent KV cache ({required} bytes required, {available} available). "
+                        "Reduce turboquant_deferred_prefill_tokens or the KV cache budget."
+                    )
         kv_cache_config.turboquant_runtime = TurboQuantRuntime(
             kv_cache_config, capacity, requests, AscendTurboQuantAttentionSpec, device=device
         )
+        if geometry:
+            logger.info(
+                "TurboQuant shared BF16 prefill pool: requested=%d tokens, aligned=%d tokens, "
+                "pages=%d (%d tokens/page), allocated=%.6f GiB, planned=%.6f GiB including allocator overhead, "
+                "%d local layers, %d KV bytes/token",
+                geometry.requested_tokens,
+                geometry.capacity_tokens,
+                geometry.num_pages,
+                geometry.page_size,
+                geometry.nbytes / GiB_bytes,
+                geometry.reserved_bytes / GiB_bytes,
+                len(geometry.layer_names),
+                geometry.bytes_per_token,
+            )
         raw_tensors = allocate_pages(
             capacity, kv_cache_config.num_blocks, lambda size: torch.zeros(size, dtype=torch.int8, device=device)
         )

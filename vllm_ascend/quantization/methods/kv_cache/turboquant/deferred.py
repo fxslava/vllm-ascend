@@ -81,12 +81,14 @@ class DeferredPrefillPool:
     """First-fit contiguous page runs let TND consume a view without gathering or concatenating."""
 
     def __init__(self, geometry: DeferredPrefillGeometry, device: torch.device):
+        self.geometry = geometry
         self.page_size = geometry.page_size
         self.layers = {name: index for index, name in enumerate(geometry.layer_names)}
-        rows = geometry.num_pages * geometry.page_size
-        shape = (len(self.layers), 2, rows, geometry.num_kv_heads, geometry.head_size)
-        self.storage = torch.empty(shape, dtype=torch.bfloat16, device=device)
-        self.mapping = torch.empty(rows, dtype=torch.int64, device=device)
+        shape = (len(self.layers), 2, geometry.capacity_tokens, geometry.num_kv_heads, geometry.head_size)
+        # Whole pages align both views. Charge allocator overhead once for the shared backing.
+        backing = torch.empty(geometry.nbytes, dtype=torch.uint8, device=device)
+        self.storage = backing[: geometry.kv_bytes].view(geometry.dtype).view(shape)
+        self.mapping = backing[geometry.kv_bytes :].view(torch.int64)
         if self.storage.nbytes + self.mapping.nbytes != geometry.nbytes:
             raise ValueError("Deferred allocation disagrees with the worker memory plan")
         self._free = [(0, geometry.num_pages)]

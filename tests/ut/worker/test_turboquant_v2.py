@@ -335,8 +335,8 @@ def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale
     assert components[1].shape == (3, 32, 1, 1)
 
 
-@pytest.mark.parametrize("deferred_pages", [0, 3])
-def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch, deferred_pages):
+@pytest.mark.parametrize("tokens", [0, 257])
+def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch, tokens):
     block = 1024
     page = block * 4096
     window = 73
@@ -355,9 +355,9 @@ def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch, defer
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
-    deferred_bytes = deferred_pages * 128 * (4096 + 8)
+    deferred_bytes = 20 * 2**20 if tokens else 0
     worker.vllm_config = SimpleNamespace(
-        additional_config={"turboquant_deferred_prefill_bytes": deferred_bytes},
+        additional_config={"turboquant_deferred_prefill_tokens": tokens},
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: SimpleNamespace(is_layer_compact=True, is_block_compact=True)

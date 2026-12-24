@@ -11,10 +11,13 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.deferred import Deferr
 
 
 def test_contiguous_reservation_and_layer_ownership():
-    geometry = DeferredPrefillGeometry(("first", "last"), 3, 2, 128)
+    geometry = DeferredPrefillGeometry(("first", "last"), 257, 2, 128)
     pool = DeferredPrefillPool(geometry, torch.device("cpu"))
     addresses = pool.storage.data_ptr(), pool.mapping.data_ptr()
     assert pool.storage.nbytes + pool.mapping.nbytes == geometry.nbytes
+    assert pool.storage.untyped_storage().nbytes() == geometry.nbytes
+    assert pool.mapping.data_ptr() == pool.storage.data_ptr() + geometry.kv_bytes
+    assert geometry.capacity_tokens == 384
     for rid in ("a", "b", "c"):
         assert pool.reserve(rid, geometry.page_size)
     pool.release("a")
@@ -45,7 +48,7 @@ def test_contiguous_reservation_and_layer_ownership():
 
 @pytest.mark.parametrize("e8", [True, False])
 def test_final_map_is_private_and_rejects_stale_ownership(e8):
-    pool = DeferredPrefillPool(DeferredPrefillGeometry(("a",), 4, 1, 128), torch.device("cpu"))
+    pool = DeferredPrefillPool(DeferredPrefillGeometry(("a",), 512, 1, 128), torch.device("cpu"))
     assert pool.reserve("x", 129) and pool.reserve("y", 129)
     x = pool.step("x", 0, 129)
     y = pool.step("y", 0, 129)

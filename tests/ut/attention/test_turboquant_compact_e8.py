@@ -53,12 +53,12 @@ def test_e8_scheduler_geometry(monkeypatch, initial, expected):
 
 
 @pytest.mark.parametrize("block,window,requests", [(64, 1, 2), (1024, 73, 3), (1024, 1031, 1)])
-@pytest.mark.parametrize("deferred_pages", [0, 3])
-def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, requests, deferred_pages):
+@pytest.mark.parametrize("tokens", [0, 257])
+def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, requests, tokens):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
-    budget = deferred_pages * 128 * (2 * 4096 + 8)
+    budget = 20 * 2**20 if tokens else 0
     page = 4 * 2**20
     dense = FullAttentionSpec(block_size=block, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
     attn = turboquant_cache_spec(
@@ -71,7 +71,7 @@ def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, 
     groups = kv_cache_planning._get_kv_cache_groups_uniform_page_size(specs)
     config = SimpleNamespace(
         additional_config={
-            "turboquant_deferred_prefill_bytes": budget,
+            "turboquant_deferred_prefill_tokens": tokens,
             "swa_sink_prefill": {"enabled": True, "swa_window": window},
         },
         parallel_config=SimpleNamespace(),
@@ -84,7 +84,7 @@ def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, 
     )
     pool = get_e8_mamba_pool(config, groups)
     assert pool is not None
-    capacity = CacheCapacityPlan.from_groups(groups, requests, pool, deferred_prefill_bytes=budget)
+    capacity = CacheCapacityPlan.from_groups(groups, requests, pool, deferred_prefill_tokens=tokens)
     available = 4 * 2 * (block * 544 + 32) + 2 * requests * window * 4096 + budget
     assert capacity.scheduler_budget(available) == 4 * 2 * page
     assert capacity.scheduler_budget(available - 1) // (2 * page) == 3
@@ -93,16 +93,29 @@ def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, 
     with (
         patch.object(attn_utils, "get_current_vllm_config", return_value=config),
         patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers),
+        patch.object(attn_utils.logger, "info") as info,
     ):
+        if tokens:
+            npu = SimpleNamespace(
+                mem_get_info=lambda _: (available - 101, available),
+                memory_reserved=lambda _: 120,
+                memory_allocated=lambda _: 20,
+            )
+            with patch.object(torch, "npu", npu, create=True), pytest.raises(ValueError, match="Insufficient device"):
+                attn_utils.allocate_kv_cache_main(config, SimpleNamespace(type="npu"), KVCacheLayout.LBNHC, [])
         views = attn_utils.allocate_kv_cache_main(config, CPU, KVCacheLayout.LBNHC, [block] * len(groups))
+    logs = [call.args[0] % call.args[1:] for call in info.call_args_list if "BF16 prefill pool" in call.args[0]]
     storage = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for layer in views.values() for t in layer}
     assert len(storage) == 3 and sum(storage.values()) == available - budget
     staging = config.turboquant_runtime.deferred
     if budget:
-        assert staging.storage.nbytes + staging.mapping.nbytes == budget
+        assert staging.storage.nbytes + staging.mapping.nbytes == 384 * (2 * 4096 + 8)
+        assert staging.geometry.reserved_bytes == budget
+        assert len(logs) == 1 and "requested=257 tokens, aligned=384 tokens, pages=3" in logs[0]
+        assert f"allocated={staging.geometry.nbytes / 2**30:.6f} GiB" in logs[0]
         assert staging.storage.data_ptr() not in storage and staging.mapping.data_ptr() not in storage
     else:
-        assert staging is None
+        assert staging is None and not logs
     key, value, exact_k, exact_v = views["a"]
     assert key.shape == value.shape == (4, block // 64, 4, 4352)
     assert exact_k.shape == exact_v.shape == (requests, window, 4, 256)
