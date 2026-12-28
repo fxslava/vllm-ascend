@@ -27,8 +27,9 @@ def allocate_pages(capacity: CacheCapacityPlan, blocks: int, allocate: Callable[
     pages = {name: allocate(layer.allocation_bytes(blocks)) for name, layer in capacity.private.items()}
     pool = capacity.state_pool
     if pool is not None:
-        backing = allocate(blocks * pool.bytes_per_block)
-        stride = blocks * pool.page_size_bytes
+        rows = pool.row_count(blocks)
+        backing = allocate(rows * pool.bytes_per_row)
+        stride = rows * pool.page_size_bytes
         for name, index in pool.layer_indices.items():
             pages[name] = backing[index * stride : (index + 1) * stride]
     return pages
@@ -52,6 +53,13 @@ class TurboQuantRuntime:
         self.capacity = capacity
         self.blocks = config.num_blocks
         self.requests = requests
+        pool = capacity.state_pool
+        self.state_groups = pool.group_ids if pool is not None else ()
+        if self.state_groups and pool.request_capacity != requests:
+            raise ValueError("Recurrent pool and runtime request limits disagree")
+        self._state_device = torch.device(device) if self.state_groups else None
+        self._state_stream = None
+        self.order_state_access()
         self.groups = {
             i: spec.block_size
             for i, group in enumerate(config.kv_cache_groups)
@@ -86,11 +94,33 @@ class TurboQuantRuntime:
         self.slots.register_checkpoints(group_id, (key[:live], value[:live]), (key[live:], value[live:]))
         return (*views, key[:live], value[:live])
 
+    def order_state_access(self) -> None:
+        """Serialize submissions across stream changes, including after failed forwards."""
+        if self._state_device is not None and self._state_device.type == "npu":
+            stream = torch.npu.current_stream(self._state_device)
+            if self._state_stream is not None and stream != self._state_stream:
+                stream.wait_stream(self._state_stream)
+            self._state_stream = stream
+
     def begin(self, output):
         """Apply V2 overwrite/append deltas before attention, without reading device tables."""
         self.pending.clear()
         removed = set(output.finished_req_ids)
         removed.update(output.preempted_req_ids or ())
+        if self.state_groups:
+            if output.kv_cache_block_copies:
+                raise RuntimeError("Global block copies cannot target request-local recurrent storage")
+            # V2 streaming updates remove and immediately re-add the same LIFO
+            # request index. Only the same live logical state may continue.
+            for req in output.scheduled_new_reqs:
+                if req.num_computed_tokens:
+                    previous = self.pages.get(req.req_id)
+                    if (
+                        req.req_id in removed
+                        or previous is None
+                        or any(previous[i] != req.block_ids[i] for i in self.state_groups)
+                    ):
+                        raise RuntimeError("Stale recurrent state must recompute from token zero")
         removed.update(req.req_id for req in output.scheduled_new_reqs)
         if removed and (self._active or self._needs_recompute):
             for rid in self._active.intersection(removed):
@@ -129,6 +159,8 @@ class TurboQuantRuntime:
             for rid, start in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
                 self._schedule_deferred(output, rid, start)
         for rid, delta, start in zip(cached.req_ids, cached.new_block_ids, cached.num_computed_tokens, strict=True):
+            if self.state_groups and rid not in self.pages:
+                raise RuntimeError("Missing recurrent state must recompute from token zero")
             if delta is not None:
                 for group_id in self.groups:
                     self.pages[rid][group_id].extend(delta[group_id])
@@ -152,10 +184,12 @@ class TurboQuantRuntime:
     def abort(self, output):
         """A failed step may have submitted only some layer writes."""
         interrupted = self._active.intersection(output.num_scheduled_tokens)
-        if self.slots:
-            self.slots.release(interrupted)
         for rid in interrupted:
             self._invalidate(rid)
+        invalid = output.num_scheduled_tokens if self.state_groups else interrupted
+        if self.slots:
+            self.slots.release(invalid)
+        for rid in invalid:
             self.pages.pop(rid, None)
         self._steps.clear()
         self.pending.clear()

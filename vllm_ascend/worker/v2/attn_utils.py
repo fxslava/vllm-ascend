@@ -1746,11 +1746,12 @@ def _reshape_kv_cache_v2(
                 continue
             if runtime is not None and isinstance(kv_cache_spec, MambaSpec):
                 pool = runtime.capacity.state_pool
+                pooled = pool is not None and layer_name in pool.layer_indices
                 kv_caches[layer_name] = state_views(
                     kv_cache_raw_tensors[layer_name],
                     kv_cache_spec,
-                    runtime.blocks,
-                    pool is not None and layer_name in pool.layer_indices,
+                    pool.row_count(runtime.blocks) if pooled else runtime.blocks,
+                    pooled,
                 )
                 continue
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):

@@ -10,6 +10,7 @@ import torch
 from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
@@ -27,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, MambaPool
 from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import SWA_SINK_BLOCK_SIZE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
@@ -681,6 +683,55 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
         )
 
 
+def _request_indexed_pool(config: VllmConfig, groups: list[KVCacheGroupSpec], pool: MambaPool) -> MambaPool:
+    """Specialize homogeneous GDN with exactly one private state per request and group."""
+    cache = config.cache_config
+    parallel = config.parallel_config
+    requests = config.scheduler_config.max_num_seqs
+    max_length = getattr(getattr(config, "model_config", None), "max_model_len", None)
+    if (
+        getattr(cache, "mamba_cache_mode", None) != "none"
+        or getattr(cache, "enable_prefix_caching", None) is not False
+        or getattr(cache, "use_replayssm", False)
+        or getattr(cache, "num_gpu_blocks_override", None) is not None
+        or getattr(config, "speculative_config", None) is not None
+        or getattr(getattr(config, "attention_config", None), "hisparse_config", None) is not None
+        or getattr(parallel, "enable_dbo", False)
+        or getattr(parallel, "ubatch_size", 0) > 1
+        or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+        or getattr(parallel, "decode_context_parallel_size", 1) != 1
+        or not isinstance(max_length, int)
+        or max_length <= 0
+        or requests <= 0
+        or not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES)
+    ):
+        return pool
+
+    group_ids = []
+    for group_id, group in enumerate(groups):
+        spec = group.kv_cache_spec
+        if getattr(group, "is_eagle_group", False):
+            return pool
+        if isinstance(spec, AscendTurboQuantAttentionSpec):
+            continue
+        # A mixed group cannot address attention and state with different IDs.
+        if (
+            type(spec) is not MambaSpec
+            or spec.mamba_type != MambaAttentionBackendEnum.GDN_ATTN
+            or spec.mamba_cache_mode != "none"
+            or spec.block_size < max_length
+            or spec.num_speculative_blocks
+            or spec.num_prefill_checkpoint_blocks
+        ):
+            return pool
+        group_ids.append(group_id)
+
+    # Every group now receives the same worker row. Give each layer its own
+    # region, including a separate null row for graph and profiling traffic.
+    indices = {name: index for index, name in enumerate(pool.layer_indices)}
+    return MambaPool(indices, pool.page_size_bytes, requests, tuple(group_ids))
+
+
 def get_turboquant_cache_plan(config: VllmConfig, groups: list[KVCacheGroupSpec]) -> CacheCapacityPlan:
     """Use the same worker-local storage policy for budgeting and allocation."""
     layout = config.cache_config.get_resolved_kv_cache_layout()
@@ -696,6 +747,8 @@ def get_turboquant_cache_plan(config: VllmConfig, groups: list[KVCacheGroupSpec]
     pool = None
     if local:
         pool = MambaPool.from_groups(groups, MambaSpec, AscendTurboQuantAttentionSpec, compact_full=compact_full)
+        if compact_full and pool is not None:
+            pool = _request_indexed_pool(config, groups, pool)
     return CacheCapacityPlan.from_groups(
         groups,
         config.scheduler_config.max_num_seqs,

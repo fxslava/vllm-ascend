@@ -33,14 +33,28 @@ def group_layers(group: Any) -> Iterator[tuple[str, Any]]:
 
 @dataclass(frozen=True)
 class MambaPool:
-    """Only recurrent groups share ordinals. A global ID has one live owner."""
+    """Recurrent regions indexed by global block or by a persistent V2 request row."""
 
     layer_indices: dict[str, int]
     page_size_bytes: int
+    request_capacity: int | None = None
+    group_ids: tuple[int, ...] = ()
+
+    def row_count(self, blocks: int) -> int:
+        # Row zero is reserved for padding and dummy writes in every layer.
+        return blocks if self.request_capacity is None else self.request_capacity + 1
+
+    @property
+    def bytes_per_row(self) -> int:
+        return (max(self.layer_indices.values()) + 1) * self.page_size_bytes
 
     @property
     def bytes_per_block(self) -> int:
-        return (max(self.layer_indices.values()) + 1) * self.page_size_bytes
+        return self.bytes_per_row if self.request_capacity is None else 0
+
+    @property
+    def fixed_bytes(self) -> int:
+        return self.row_count(0) * self.bytes_per_row
 
     @classmethod
     def from_groups(
@@ -218,7 +232,8 @@ class CacheCapacityPlan:
 
     @property
     def fixed_bytes(self) -> int:
-        return self.ring_bytes + (self.deferred.reserved_bytes if self.deferred else 0)
+        state = self.state_pool.fixed_bytes if self.state_pool else 0
+        return state + self.ring_bytes + (self.deferred.reserved_bytes if self.deferred else 0)
 
     def allocation_bytes(self, blocks: int) -> int:
         if blocks < 0:
@@ -228,7 +243,7 @@ class CacheCapacityPlan:
     def scheduler_budget(self, available: int) -> int:
         if available < self.fixed_bytes:
             raise ValueError(
-                f"TurboQuant needs {self.fixed_bytes} bytes for exact KV rings, checkpoints and deferred prefill, "
+                f"TurboQuant needs {self.fixed_bytes} bytes for exact KV rings, checkpoints, state and prefill, "
                 f"but the available KV cache budget is {available} bytes"
             )
         remaining = available - self.fixed_bytes
@@ -237,6 +252,11 @@ class CacheCapacityPlan:
             raise ValueError(
                 f"Deferred prefill for {self.deferred.requested_tokens} tokens leaves {remaining} bytes, "
                 f"less than one persistent KV block ({physical} bytes). Reduce turboquant_deferred_prefill_tokens."
+            )
+        if self.state_pool and self.state_pool.request_capacity is not None and remaining < physical:
+            raise ValueError(
+                f"TurboQuant state reserve leaves {remaining} bytes, less than one persistent KV block "
+                f"({physical} bytes). Reduce max_num_seqs or increase the KV cache budget."
             )
         scheduler = self.scheduler_bytes_per_block
         if scheduler and physical and physical != scheduler:

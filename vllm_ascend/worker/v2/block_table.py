@@ -33,6 +33,7 @@ class AscendBlockTables(BlockTables):
     # granularity and kernel-block mapping belongs to AttentionGroup.
 
     block_sizes_tensor: torch.Tensor
+    _recurrent_groups: tuple[int, ...] = ()
 
     def __init__(
         self,
@@ -80,14 +81,35 @@ class AscendBlockTables(BlockTables):
             device=self.device,
         )
 
+    def bind_recurrent_rows(self, group_ids: tuple[int, ...], requests: int) -> None:
+        """Use the persistent V2 request index for private, single-state groups."""
+        if requests != self.max_num_reqs or any(not 0 <= i < self.num_kv_cache_groups for i in group_ids):
+            raise ValueError("Recurrent pool and worker block table dimensions disagree")
+        self._recurrent_groups = group_ids
+
     def append_block_ids(
         self,
         req_index: int,
         new_block_ids: tuple[list[int], ...],
         overwrite: bool,
     ) -> None:
-        # Keep public block IDs at KV-cache-manager granularity. The
-        # AttentionGroup owns the kernel-granularity mapping.
+        if self._recurrent_groups:
+            if not 0 <= req_index < self.max_num_reqs or len(new_block_ids) != self.num_kv_cache_groups:
+                raise ValueError("Invalid recurrent request row or group count")
+            if overwrite:
+                # Only ownership transitions need translation. Attention lists
+                # stay logical and upstream still redirects warmup writes to 0.
+                projected = list(new_block_ids)
+                for group_id in self._recurrent_groups:
+                    ids = new_block_ids[group_id]
+                    if len(ids) != 1 or ids[0] <= 0:
+                        raise ValueError("Expected one live recurrent block per request")
+                    projected[group_id] = [req_index + 1]
+                new_block_ids = tuple(projected)
+            else:
+                for group_id in self._recurrent_groups:
+                    if new_block_ids[group_id]:
+                        raise ValueError("Cannot append to a request-local recurrent row")
         return super().append_block_ids(req_index, new_block_ids, overwrite)
 
     def compute_slot_mappings(

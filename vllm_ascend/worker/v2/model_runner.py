@@ -576,6 +576,9 @@ class NPUModelRunner(GPUModelRunner):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
+            runtime = getattr(self.kv_cache_config, "turboquant_runtime", None)
+            if runtime is not None and runtime.state_groups:
+                self.block_tables.bind_recurrent_rows(runtime.state_groups, runtime.requests)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
@@ -848,6 +851,10 @@ class NPUModelRunner(GPUModelRunner):
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         runtime = getattr(getattr(self, "kv_cache_config", None), "turboquant_runtime", None)
+        if runtime is not None and runtime.state_groups:
+            runtime.order_state_access()
+            if (dummy_run or is_profile) and (context_len or valid_dummy_state_slots) and self.req_states.num_reqs:
+                raise RuntimeError("Cannot profile non-null recurrent rows while requests are live")
         if dummy_run or is_profile:
             runtime = None
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
