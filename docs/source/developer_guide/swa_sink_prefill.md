@@ -12,6 +12,8 @@ Set `ENABLE_TURBOQUANT=1` to enable packed GQA attention. Select the codebook
 with `VLLM_ASCEND_TURBOQUANT_QUANT_MODE`. The accepted values are `LM4` or `1`
 (the default) and `E8` or `2`. Leave the selector unset when compression
 is disabled. Uniform quantization and the INT4 alias have been retired.
+Replace the unprefixed selector in launch scripts before restarting. Start
+with a fresh KV cache when switching codecs.
 
 Dense attention uses `TURBOQUANT_FIA_VERSION=auto` by default. It tries
 the original fused inference attention API when available and switches to
@@ -40,10 +42,9 @@ speculative decoding or prefix reuse.
 
 ## Native installation on Ascend 950
 
-The plugin includes the 51 native files from `csrc/attention/turboquant`
-at `codex/swa-sink` commit `2c38570bd6225fca69aa62e91c2b625a25ea51c0`
-(Git tree `0d1a96356f8810fd16c07e102df8e74d785db58f`). The directory
-includes the original notices and `SOURCE_SYNC.json`.
+The plugin bundles LM4 and compact E8 kernels in `csrc/attention/turboquant`.
+That directory contains the operator contracts in `README.md` and source
+provenance in `SOURCE_SYNC.json`.
 
 Use a provisioned Ascend build environment with the normal plugin dependencies,
 including the existing CATLASS checkout and offline ACLNN build inputs.
