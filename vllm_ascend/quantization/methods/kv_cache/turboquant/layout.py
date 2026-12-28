@@ -1,21 +1,14 @@
-"""Byte layout of the TurboQuant three-plane KV cache page.
+"""Byte layout of LM4 and E8 KV cache planes.
 
-One page of the TurboQuant cache holds three things, and exactly one module
-describes all three so they cannot drift apart:
+An LM4 scheduler block contributes to three contiguous planes.
 
 * the packed key plane, ``block_size * num_kv_heads * head_size/2`` INT8,
 * the packed value plane, the same again,
 * the fp32 scale plane, ``2 * num_kv_heads * block_size`` floats --- one scale
-  per (plane, head, token). The reference layout is plane-major; NZ ingress
+  per (plane, head, token). The reference layout is plane-major. NZ ingress
   stores slot-major K/V head records in the same nominal allocation shape.
 
-Three consumers share it: the KV cache spec
-(:class:`vllm_ascend.core.kv_cache_interface.AscendTurboQuantAttentionSpec`)
-budgets a page from it, the model runner carves and views the planes with it,
-and the backend (:mod:`vllm_ascend.attention.turboquant_v1`) writes the
-bytes it describes. A page budget that disagreed with the bytes written is
-silent corruption rather than an error, which is why the arithmetic lives here
-once.
+E8 uses two planes with FP32 scales embedded in each 64-row packet.
 
 No backend or vLLM imports are required for page sizing.
 """
@@ -148,17 +141,12 @@ def turboquant_carve_planes(
     *,
     uses_e8: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-    """Carve one layer's raw INT8 allocation into the three planes.
+    """Carve all blocks of K, then all blocks of V, then any LM4 scales.
 
-    ``buffer`` is the layer's own contiguous byte region, as the allocator hands
-    it over: a page budget, not a shape. The planes are taken from its head in
-    physical order (packed keys, packed values, scales) so a page padded to a
-    larger common size -- which is what a hybrid model does, see
-    :meth:`NPUModelRunner._as_turboquant_spec` -- simply leaves its tail unused.
-
-    Each plane starts on an aligned GM burst, which the kernels require of every
-    operand base address, and is a whole number of pages, which the views
-    require.
+    Every kernel page in a plane follows the previous one without a gap.
+    Bytes beyond the first page belong to later pages and planes. Only the
+    suffix after the entire layer payload can be unused hybrid padding.
+    Each operand base must remain aligned to a 32-byte GM burst.
     """
     if buffer.dtype is not torch.int8:
         raise ValueError(f"the TurboQuant page budget must be raw int8 bytes, got {buffer.dtype}")
@@ -201,9 +189,9 @@ def turboquant_plane_views(
     *,
     uses_e8: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-    """View the three carved planes as the backend reads them.
+    """View the carved planes at kernel granularity.
 
-    ``(key, value)`` are ``(num_blocks, block_size, num_kv_heads, head_size/2)``
+    LM4 ``(key, value)`` are ``(num_blocks, block_size, num_kv_heads, head_size/2)``
     INT8 and the scale plane is ``(2, num_blocks, num_kv_heads, block_size)``
     fp32. The block count is derived from the planes themselves rather than
     passed in, so a padded page budget cannot silently produce a view over the
@@ -318,6 +306,8 @@ class BlockGeometry:
             raise ValueError(f"TurboQuant padded page {scheduler} is smaller than its payload {real}")
         if spec.page_size_padded is not None and scheduler % TURBOQUANT_GM_BURST_BYTES:
             raise ValueError(f"TurboQuant page must contain whole {TURBOQUANT_GM_BURST_BYTES}-byte GM bursts")
+        # Hybrid scheduling needs a common page budget large enough for recurrent state.
+        # Compact E8 precision keeps that budget but allocates only the packet payload here.
         physical = real if spec.uses_e8 and spec.precision_window else scheduler
         return cls(plane, scales, scheduler, physical)
 

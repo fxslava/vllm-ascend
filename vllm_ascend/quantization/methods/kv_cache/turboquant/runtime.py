@@ -22,6 +22,8 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
 
 
 def allocate_pages(capacity: CacheCapacityPlan, blocks: int, allocate: Callable[[int], torch.Tensor]):
+    # A scheduler ID can be recycled into any group. Keep packed planes private
+    # because their offsets can overlap a different ID in a page-strided state buffer.
     pages = {name: allocate(layer.allocation_bytes(blocks)) for name, layer in capacity.private.items()}
     pool = capacity.state_pool
     if pool is not None:
@@ -184,6 +186,9 @@ class TurboQuantRuntime:
             return
         if request_ids is None:
             raise RuntimeError("TurboQuant needs V2 request IDs for the CPU block table")
+        # Match AttentionGroup.map_to_kernel_block_table. LM4 splits a 1024-token
+        # block b into pages 8*b + [0..7] while preserving the original token slots.
+        # E8 keeps b and indexes its sixteen 64-row tiles inside the block.
         ratio, remainder = divmod(self.groups[group_id], kernel_size)
         if remainder or ratio == 0:
             raise ValueError("TurboQuant invalid scheduler to kernel block ratio")
