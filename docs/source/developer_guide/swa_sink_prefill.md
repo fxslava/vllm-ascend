@@ -8,14 +8,39 @@ the attention context.
 
 ## Configuration
 
-Set `ENABLE_TURBOQUANT=1` to enable packed GQA attention. Select the codebook
-with `VLLM_ASCEND_TURBOQUANT_QUANT_MODE`. The accepted values are `LM4` or `1`
-(the default) and `E8` or `2`. Leave the selector unset when compression
-is disabled. Uniform quantization and the INT4 alias have been retired.
-Replace the unprefixed selector in launch scripts before restarting. Start
-with a fresh KV cache when switching codecs.
+Select packed GQA with one environment variable. Run one of these commands
+for a compatible BF16 model with head dimension 256 on Ascend 950. Native
+LM4 ingestion requires four KV heads per rank. Keep the KV dtype at `auto`
+and start with a fresh cache when changing codecs.
 
-Dense attention uses `TURBOQUANT_FIA_VERSION=auto` by default. It tries
+```bash
+VLLM_ASCEND_TURBOQUANT_QUANT_MODE=LM4 vllm serve "$MODEL" --dtype bfloat16
+VLLM_ASCEND_TURBOQUANT_QUANT_MODE=E8 vllm serve "$MODEL" --dtype bfloat16
+```
+
+With both settings unset, packed GQA is off. The selector accepts `LM4`
+(or `1`) and `E8` (or `2`). The optional `VLLM_ASCEND_ENABLE_TURBOQUANT=1`
+selects LM4 when the selector is absent. An explicit disable (`0`) conflicts
+with a selector. Weight-only quantization remains independent. Checkpoint
+attention quantization, another KV dtype, speculative decoding and KV transfer
+are incompatible with packed GQA.
+
+Native kernels are selected by default. Remove old native stage lists from
+launchers. To request PyTorch implementations set
+`VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES` to a comma-separated list or `all`.
+Both codecs accept `scatter` and `decode`. LM4 also accepts `reshape_and_cache`
+for strip ingestion and E8 accepts `dequantize` for packet reconstruction.
+LM4 native decode needs at least one native cache writer for NZ layout.
+Missing required kernels fail initialization. Reinstall the matching
+extension or explicitly request a supported fallback.
+
+Standalone native scatter and decode allow full single-token decode graphs
+after warmup. Falling back for prefill or packet reconstruction preserves
+this eligibility. Exact windows, sink/tail attention and fallback scatter
+or decode require eager attention. The rest of the model can still use
+piecewise capture where supported. Use `--enforce-eager` to disable graphs.
+
+Dense attention uses `VLLM_ASCEND_TURBOQUANT_FIA_VERSION=auto` by default. It tries
 the original fused inference attention API when available and switches to
 v2 after a runtime refusal when retry is permitted. Select `v2` explicitly
 when the runtime exposes the original API but rejects it on Ascend 950,
@@ -26,9 +51,8 @@ For a compatible hybrid model, select E8 and leave the cache dtype at its
 default of `auto`. Start with the reference implementation.
 
 ```bash
-export ENABLE_TURBOQUANT=1
 export VLLM_ASCEND_TURBOQUANT_QUANT_MODE=E8
-export TURBOQUANT_KERNEL_STAGES=none
+export VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES=all
 vllm serve "$MODEL" --dtype bfloat16 --kv-cache-dtype auto \
     --enforce-eager --no-enable-prefix-caching \
     --additional-config '{"swa_sink_prefill":{"enabled":true,"mode":"precision","swa_window":128}}'
@@ -67,19 +91,19 @@ location and the extension from outside the checkout, since a local import
 can hide an older installed plugin. Run the following from the repository root.
 
 ```bash
-export TQ_CHECKOUT="$(pwd -P)"
+checkout="$(pwd -P)"
 (
   cd /tmp
   python -m pip show vllm-ascend
-  python - <<'PY'
-import os
+  python - "$checkout" <<'PY'
+import sys
 from pathlib import Path
 import torch
 import torch_npu
 import vllm_ascend
 import vllm_ascend.vllm_ascend_C as ext
 
-package = Path(os.environ["TQ_CHECKOUT"]) / "vllm_ascend"
+package = Path(sys.argv[1]) / "vllm_ascend"
 for module in (vllm_ascend, ext):
     path = Path(module.__file__).resolve()
     print(path)
@@ -114,8 +138,8 @@ PY
 If paths point to a previous checkout, check the active interpreter, its
 editable project location and `PYTHONPATH` before reinstalling. Restart
 workers to unload previously imported extensions. For standalone E8, omit
-the hybrid additional configuration, enable `TURBOQUANT_KERNEL_STAGES=scatter,decode`
-and leave `TURBOQUANT_OPS_NAMESPACE` unset. E8 uses `turboquant_e8_ops`
+the hybrid additional configuration and unset
+`VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES`. E8 uses `turboquant_e8_ops`
 for packet operations and `turboquant_ops` for AIC capacity. For native
 precision mode, also confirm the builder reports `decode_with_stats`.
 
