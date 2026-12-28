@@ -178,11 +178,6 @@ of `TURBOQUANT_KERNEL_STAGES` are enabled and registered. A captured decode
 replays the whole launch sequence; only the metadata build and the tiling
 upload stay on the host, once per step for the whole model.
 
-Also keep the diagnostic switches off when measuring:
-`VLLM_ASCEND_TURBOQUANT_TRACE=0` (dispatch logging walks every tensor's shape,
-stride and layout per call) and `TURBOQUANT_PROFILE=0` (a profiler context per
-layer per step). Both are off by default.
-
 ### Host work and fallback paths
 
 The following is a source audit, not an NPU latency measurement. The fused
@@ -203,8 +198,7 @@ the reference rotation, gather, or dequantization operators.
 
 `TURBOQUANT_KERNEL_STAGES` defaults to `none`. For a kernel measurement,
 enable `reshape_and_cache,scatter,decode` and check that all three ops are
-registered in the selected namespace. Missing ops log fallback warnings;
-`VLLM_ASCEND_TURBOQUANT_TRACE=1` logs the selected branch and tensor devices.
+registered in the selected namespace. Missing ops log fallback warnings.
 PyTorch reference execution on NPU tensors is still NPU tensor computation,
 but the scalar checks above synchronize with the host.
 
@@ -229,8 +223,7 @@ pinned asynchronous binding, after warmup. The NPU tests compare queued
 descriptor snapshots against the CPU builder, including non-default stream
 ordering, source lifetime under allocator churn, invalid lengths, and context
 staging reuse. Use an enclosing torch-npu profiler around several serving
-steps to rank the remaining prefill work and kernel execution; per-layer
-`TURBOQUANT_PROFILE=1` contexts perturb latency and should only diagnose paths.
+steps to rank the remaining prefill work and kernel execution.
 
 ## The cache formats now meet
 

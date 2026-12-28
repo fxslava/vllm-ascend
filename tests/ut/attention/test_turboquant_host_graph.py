@@ -12,7 +12,6 @@ from tests.ut.attention.test_turboquant_op_schemas import _schema_strings
 from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadata
-from vllm_ascend.attention.turboquant_telemetry import NullDispatchObserver
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_KERNEL_BLOCK_SIZE as BLOCK_SIZE,
 )
@@ -103,7 +102,7 @@ class _Backend(turboquant_v1.AscendTurboQuantBackendImpl):
         self.kv_sharing_target_layer_name = None
         self.num_heads, self.num_kv_heads, self.head_size = NUM_HEADS, KV_HEADS, HEAD_SIZE
         self.scale = HEAD_SIZE**-0.5
-        self.adapter = turboquant_ops.TurboQuantOpsAdapter(dispatch_observer=NullDispatchObserver())
+        self.adapter = turboquant_ops.TurboQuantOpsAdapter()
         self.emulator = None
         self._bind_codec_constants(SimpleNamespace(), torch.device("cpu"))
         self.key_cache, self.value_cache, self.scale_cache = make_cache(

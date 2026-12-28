@@ -48,13 +48,6 @@ def _bool_env(name: str, default: bool) -> bool:
 # begin-env-vars-definition
 
 
-def _strict_binary_env(name: str, default: str = "0") -> bool:
-    value = os.getenv(name, default)
-    if value not in {"0", "1"}:
-        raise ValueError(f"{name} must be either '0' or '1', got {value!r}")
-    return value == "1"
-
-
 def _turboquant_quant_mode() -> int:
     """Resolve the serving spelling and its legacy alias without hiding conflicts."""
     modes = {"0": 0, "UNIFORM": 0, "1": 1, "INT4": 1, "LM4": 1, "2": 2, "E8": 2}
@@ -124,28 +117,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Select 0/UNIFORM (default), 1/INT4/LM4 or 2/E8. The legacy alias must agree if set.
     "TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
     "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
-    # Enable diagnostic tracing with 1 (default 0).
-    "VLLM_ASCEND_TURBOQUANT_TRACE": lambda: _strict_binary_env("VLLM_ASCEND_TURBOQUANT_TRACE"),
     # Choose native stages as a comma-separated list or none (default) for reference execution.
     "TURBOQUANT_KERNEL_STAGES": lambda: os.getenv("TURBOQUANT_KERNEL_STAGES", "none"),
     # Registered torch.ops namespace for native kernels (default turboquant_ops).
     "TURBOQUANT_OPS_NAMESPACE": lambda: os.getenv("TURBOQUANT_OPS_NAMESPACE", "turboquant_ops"),
-    # Enable profiling with 1, true, yes or on (default 0).
-    "TURBOQUANT_PROFILE": lambda: os.getenv("TURBOQUANT_PROFILE", "0").strip().lower() in {"1", "true", "yes", "on"},
-    # Non-sensitive worker diagnostics. Enable bounded prefill profiling with or without TurboQuant with 1 (default 0).
-    "VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL": lambda: _strict_binary_env("VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL"),
-    # Writable local directory (default ./turboquant_traces). Traces can contain model metadata.
-    "VLLM_ASCEND_TURBOQUANT_PROFILE_DIR": lambda: os.getenv(
-        "VLLM_ASCEND_TURBOQUANT_PROFILE_DIR", "./turboquant_traces"
-    ),
-    # Maximum captured scheduler steps per worker (positive integer, default 1).
-    "VLLM_ASCEND_TURBOQUANT_PROFILE_MAX_CAPTURES": lambda: int(
-        os.getenv("VLLM_ASCEND_TURBOQUANT_PROFILE_MAX_CAPTURES", "1")
-    ),
-    # Minimum scheduled tokens in a single-request prefill chunk (integer >= 2, default 2).
-    "VLLM_ASCEND_TURBOQUANT_PROFILE_MIN_TOKENS": lambda: int(
-        os.getenv("VLLM_ASCEND_TURBOQUANT_PROFILE_MIN_TOKENS", "2")
-    ),
     # Select fused attention API v1 or v2, or auto (default) for runtime detection.
     "TURBOQUANT_FIA_VERSION": lambda: os.getenv("TURBOQUANT_FIA_VERSION", "auto"),
 }
@@ -154,10 +129,9 @@ env_variables: dict[str, Callable[[], Any]] = {
 
 
 def register_turboquant_envs(environment_variables: dict[str, Callable[[], Any]]) -> None:
-    """Register the legacy mode alias and bounded worker profiling controls."""
-    for name, handler in env_variables.items():
-        if name == "VLLM_ASCEND_TURBOQUANT_QUANT_MODE" or name.startswith("VLLM_ASCEND_TURBOQUANT_PROFILE_"):
-            environment_variables.setdefault(name, handler)
+    """Register the prefixed mode selector with vLLM."""
+    name = "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"
+    environment_variables.setdefault(name, env_variables[name])
 
 
 def __getattr__(name: str):

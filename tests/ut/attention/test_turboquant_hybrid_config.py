@@ -54,18 +54,12 @@ def test_quant_mode_typos_fail_instead_of_using_int4(monkeypatch, value):
 
 
 @pytest.mark.usefixtures("clean_mode_env")
-def test_plugin_registration_recognizes_legacy_mode_and_profile_controls(monkeypatch):
+def test_plugin_registration_recognizes_prefixed_mode(monkeypatch):
     registry = {}
     envs.register_turboquant_envs(registry)
     envs.register_turboquant_envs(registry)
-    assert set(registry) == {
-        "VLLM_ASCEND_TURBOQUANT_QUANT_MODE",
-        "VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL",
-        "VLLM_ASCEND_TURBOQUANT_PROFILE_DIR",
-        "VLLM_ASCEND_TURBOQUANT_PROFILE_MIN_TOKENS",
-        "VLLM_ASCEND_TURBOQUANT_PROFILE_MAX_CAPTURES",
-    }
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
+    assert set(registry) == {"VLLM_ASCEND_TURBOQUANT_QUANT_MODE"}
     assert registry["VLLM_ASCEND_TURBOQUANT_QUANT_MODE"]() == 2
     assert "VLLM_ASCEND_TURBOQUANT_QUANT_MOD" not in registry
     assert not "TURBOQUANT_QUANT_MODE".startswith("VLLM_")

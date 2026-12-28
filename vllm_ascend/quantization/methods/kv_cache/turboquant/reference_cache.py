@@ -12,7 +12,6 @@ from vllm_ascend.attention.turboquant_prefill_workspace import (
     E8_SCORE_ROWS,
     TurboQuantPrefillWorkspace,
 )
-from vllm_ascend.attention.turboquant_telemetry import prefill_range
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_NZ_FP32_PER_BLOCK,
@@ -258,7 +257,6 @@ def write_e8_slots(
         packets[packet.unsqueeze(-1), scale_pos] = plane_scales.unsqueeze(-1).view(torch.uint8)
 
 
-@prefill_range()
 def write_slots(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -489,7 +487,6 @@ def gather_pages_strip(
     )
 
 
-@prefill_range()
 def gather_pages_nz(
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
@@ -529,7 +526,6 @@ def gather_pages_nz(
     )
 
 
-@prefill_range()
 def reconstruct_live_nz(
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,

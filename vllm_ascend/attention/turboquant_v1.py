@@ -1,6 +1,6 @@
 """TurboQuant attention integration and public backend entry point.
 
-Codec, dispatch, planning, metadata and telemetry live in dedicated modules.
+Codec, dispatch, planning and metadata live in dedicated modules.
 Existing public imports from this entry point remain supported."""
 
 from __future__ import annotations
@@ -52,16 +52,6 @@ from vllm_ascend.attention.turboquant_precision import (
     commit_ring,
 )
 from vllm_ascend.attention.turboquant_prefill_workspace import PREFILL_STAGING_MAX_ROWS
-from vllm_ascend.attention.turboquant_telemetry import (
-    TURBOQUANT_PROFILE_ENV,
-    TURBOQUANT_PROFILE_NOTICE,
-    TURBOQUANT_PROFILE_TRACE_DIR,
-    InferenceTelemetry,
-    prefill_range,
-    record_prefill_fia,
-    trace_turboquant_phase,
-    turboquant_profile_enabled,
-)
 from vllm_ascend.attention.utils import notify_kv_cache_written
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant import gqa as turboquant_config
@@ -198,10 +188,6 @@ __all__ = [
     "TURBOQUANT_KEY_PLANE",
     "TURBOQUANT_VALUE_PLANE",
     "TURBOQUANT_PI_SEED",
-    "TURBOQUANT_PROFILE_ENV",
-    "TURBOQUANT_PROFILE_TRACE_DIR",
-    "TURBOQUANT_PROFILE_NOTICE",
-    "turboquant_profile_enabled",
     "TURBOQUANT_QUANT_MODE",
     "TURBOQUANT_REGISTERED_OPS",
     "TURBOQUANT_STAGES_ENV",
@@ -317,26 +303,6 @@ class AscendTurboQuantBackend(AscendAttentionBackend):
                 cache[dst_indices] = cache[src_indices]
 
 
-def _ingestion_label(backend, attn_metadata, num_actual_tokens, phase):
-    config = backend.adapter.config
-    stages = ",".join(sorted(stage.value for stage in config.kernel_stages)) or "none"
-    lengths = getattr(attn_metadata, "seq_lens_list", None)
-    requests = len(lengths) if lengths is not None else 0
-    return (
-        f"ingestion kernel_stages={stages} quant_mode={int(config.quant_mode)} phase={phase.name} "
-        f"num_actual_tokens={num_actual_tokens} num_requests={requests} "
-        f"trusted_prefill_slots={getattr(attn_metadata, 'turboquant_trusted_prefill_slots', False)}"
-    )
-
-
-def _history_label(backend, attn_metadata, batch_size, dtype, *, row=0, prefix=None):
-    rows = prefix if prefix is not None else max(attn_metadata.seq_lens_list[:batch_size])
-    workspace = getattr(attn_metadata, "turboquant_prefill_workspace", None)
-    capacity = workspace.dense.shape[1] if workspace is not None else 0
-    overflow = workspace is not None and rows > capacity
-    return f"_gather_dense_kv rows={rows} workspace_rows={capacity} overflow={overflow}"
-
-
 class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
     _uses_e8: bool = False
 
@@ -354,7 +320,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         kv_sharing_target_layer_name: str | None,
         sinks: torch.Tensor = None,
         adapter: TurboQuantOpsAdapter | None = None,
-        telemetry: InferenceTelemetry | None = None,
         plan: TurboQuantPlan | None = None,
         **kwargs: Any,
     ) -> None:
@@ -412,9 +377,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         self.scale_cache: torch.Tensor | None = None
         self._use_fia_v2: bool | None = None
         self._warned_scale_carve = False
-        self.telemetry = (
-            telemetry if telemetry is not None else InferenceTelemetry(enabled=turboquant_profile_enabled())
-        )
         staged = ", ".join(sorted(stage.value for stage in self.adapter.config.kernel_stages))
         logger.info_once(
             "TurboQuant backend active: %s KV cache, kernel stages=%s, ops namespace=%s",
@@ -543,7 +505,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         """Physical page views for the runner's cache copy and zeroing paths."""
         return self.adapter.block_major_cache_views(kv_cache)
 
-    @prefill_range()
     def _finalize_deferred(self, step, key, value, cache, metadata, ring_slot):
         """Publish the compressed prefix and exact suffix on the attention stream."""
         slots = step.slots
@@ -834,7 +795,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         result = self._merge_precision((emulator.inverse_rotate(context), history_lse), (recent, recent_lse))
         output[rows] = result.to(output.dtype)
 
-    @prefill_range()
     def _prefill_rows(self, query, key, value, output, positions=None, causal=True, *, attn_mask=None):
         """Only widen continuations. Preserve fresh SPW, mixed decode and ring-only decode."""
         mode = "bsnd128"
@@ -1260,7 +1220,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             ).squeeze(0)
         return result
 
-    @prefill_range()
     def reshape_and_cache(
         self,
         query: torch.Tensor,
@@ -1324,7 +1283,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         notify_kv_cache_written()
         return query, key, value, output
 
-    @prefill_range(_ingestion_label)
     def _ingestion_inputs(
         self,
         attn_metadata: AscendMetadata,
@@ -1350,7 +1308,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             return TurboQuantIngestionPhase.PREFILL
         return TurboQuantIngestionPhase.DECODE
 
-    @prefill_range(_history_label)
     def _gather_dense_kv(
         self,
         attn_metadata: AscendMetadata,
@@ -1424,9 +1381,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         zero = torch.zeros((), dtype=dtype, device=dense_key.device)
         return torch.where(live_token_mask, dense_key, zero), torch.where(live_token_mask, dense_value, zero)
 
-    @trace_turboquant_phase
-    @prefill_range()
-    @record_prefill_fia
     def _run_dense_attention(
         self,
         query: torch.Tensor,
@@ -1601,7 +1555,6 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             query_rot.narrow(0, 0, required_rotated_query_floats),
         )
 
-    @prefill_range()
     def _forward_prefill_no_cache(
         self,
         query: torch.Tensor,
@@ -1823,17 +1776,14 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 if getattr(attn_metadata, "turboquant_slot_mapping", None) is None:
                     raise RuntimeError("TurboQuant decode slot mapping must be prepared before graph capture")
             self._bind_codec_constants(layer, query.device)
-        forward_arguments: dict[str, Any] = {
-            "layer": layer,
-            "query": query,
-            "key": key,
-            "value": value,
-            "kv_cache": kv_cache,
-            "attn_metadata": attn_metadata,
-            "output": output,
-            "output_scale": output_scale,
-            "output_block_scale": output_block_scale,
-        }
-        if attn_metadata is None or _stream_is_capturing():
-            return super().forward(**forward_arguments)
-        return self.telemetry.run(super().forward, query.device.type, **forward_arguments)
+        return super().forward(
+            layer=layer,
+            query=query,
+            key=key,
+            value=value,
+            kv_cache=kv_cache,
+            attn_metadata=attn_metadata,
+            output=output,
+            output_scale=output_scale,
+            output_block_scale=output_block_scale,
+        )

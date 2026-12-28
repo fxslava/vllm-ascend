@@ -22,7 +22,6 @@ Three properties are pinned here:
 import logging
 import types
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -38,11 +37,6 @@ from tests.helpers.turboquant import (
 from vllm_ascend.attention import turboquant_ops, turboquant_v1
 from vllm_ascend.attention.turboquant_ingestion import turboquant_plan_strip_ingestion
 from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter, _is_op_registered, load_turboquant_extension
-from vllm_ascend.attention.turboquant_telemetry import (
-    DispatchImplementation,
-    NullDispatchObserver,
-    create_dispatch_observer,
-)
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
@@ -178,56 +172,6 @@ def turboquant_caplog(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.Monk
     finally:
         if added:
             logger.removeHandler(caplog.handler)
-
-
-def test_dispatch_trace_reports_cpu_tensor_layout(
-    monkeypatch: pytest.MonkeyPatch, turboquant_caplog: pytest.LogCaptureFixture, emulator: TurboQuantEmulator
-) -> None:
-    caplog = turboquant_caplog
-    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_TRACE", "1")
-    caplog.set_level(logging.INFO)
-    x = torch.randn(3, HEAD_SIZE * 2)[:, ::2]
-
-    make_adapter().rotate(x, emulator)
-
-    assert "op=npu_turboquant_rotate implementation=pytorch devices=['cpu']" in caplog.text
-    assert "activations(shape=(3, 64), stride=(128, 2)" in caplog.text
-    assert "device=cpu" in caplog.text
-    assert "contiguous=False" in caplog.text
-
-
-def test_dispatch_trace_reports_custom_operator(
-    monkeypatch: pytest.MonkeyPatch, turboquant_caplog: pytest.LogCaptureFixture, emulator: TurboQuantEmulator
-) -> None:
-    caplog = turboquant_caplog
-    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_TRACE", "1")
-    caplog.set_level(logging.INFO)
-    entry = OpRecorder((torch.zeros(1, dtype=torch.int8), torch.ones(1)))
-    register_ops(monkeypatch, npu_turboquant_quantize_pack=entry)
-    rotated = torch.randn(3, HEAD_SIZE)
-
-    make_adapter(TurboQuantKernelStage.QUANTIZE).quantize_and_pack(rotated, emulator)
-
-    assert "op=npu_turboquant_quantize_pack implementation=custom_op devices=['cpu']" in caplog.text
-    assert "rotated(shape=(3, 64)" in caplog.text
-    assert "contiguous=True" in caplog.text
-
-
-def test_dispatch_observer_can_be_injected_without_enabling_logging(emulator):
-    observer = Mock()
-    adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(), dispatch_observer=observer)
-    activations = torch.randn(2, HEAD_SIZE)
-    assert torch.equal(adapter.rotate(activations, emulator), emulator.rotate(activations))
-    observer.record.assert_called_once_with(
-        TURBOQUANT_OP_ROTATE, DispatchImplementation.PYTORCH, activations=activations
-    )
-
-
-def test_disabled_dispatch_observer_does_not_inspect_tensors(monkeypatch):
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_TRACE", raising=False)
-    observer = create_dispatch_observer()
-    assert isinstance(observer, NullDispatchObserver)
-    observer.record("probe", DispatchImplementation.PYTORCH, activations=object())
 
 
 def test_rotate_reference_runs_when_the_stage_is_off(emulator: TurboQuantEmulator) -> None:
