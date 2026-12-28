@@ -523,10 +523,10 @@ private:
         RunVectorSteadyTail<0>(task, heads, steady_limit - task.tile);
     }
 
-    template <uint32_t PHASE, uint32_t RING = kSlots>
+    template <uint32_t PHASE>
     __aicore__ inline void CubeScores(const uint32_t rows)
     {
-        constexpr uint32_t kSlot = PHASE % RING;
+        constexpr uint32_t kSlot = PHASE % kSlots;
         constexpr uint32_t kWindow = PHASE % kWindows;
         AscendC::CrossCoreWaitFlag(static_cast<uint16_t>(kOptFlagSlotReady + kSlot));
         mm_.template GemmScores<true>(vector_.Scores(kWindow), mm_.L1Key(kSlot), rows, headSize_, kCubeTileRows);
@@ -535,59 +535,55 @@ private:
             static_cast<uint16_t>(kOptFlagScoresReady + kWindow));
     }
 
-    template <uint32_t PHASE, uint32_t RING = kSlots>
+    template <uint32_t PHASE>
     __aicore__ inline void CubeContext(const uint32_t rows)
     {
-        constexpr uint32_t kSlot = PHASE % RING;
+        constexpr uint32_t kSlot = PHASE % kSlots;
         AscendC::CrossCoreWaitFlag(static_cast<uint16_t>(kOptFlagProbsReady));
         mm_.template GemmContext<true>(vector_.Context(), mm_.L1Value(kSlot), rows, kCubeTileRows, headSize_);
         vllm_ascend::turboquant::SyncEvent<AscendC::HardEvent::FIX_S>();
         AscendC::CrossCoreSetFlag<kSubBlockSyncMode, PIPE_FIX>(static_cast<uint16_t>(kOptFlagContextReady));
     }
 
-    template <uint32_t PHASE, uint32_t RING = kSlots>
+    template <uint32_t PHASE>
     __aicore__ inline void ReleaseCubeSlot()
     {
-        constexpr uint32_t kSlot = PHASE % RING;
+        constexpr uint32_t kSlot = PHASE % kSlots;
         vllm_ascend::turboquant::SyncEvent<AscendC::HardEvent::FIX_S>();
         AscendC::CrossCoreSetFlag<kSubBlockSyncMode, PIPE_FIX>(
             static_cast<uint16_t>(kOptFlagSlotFree + kSlot));
     }
 
-    template <uint32_t PHASE, uint32_t RING = kSlots, bool PACKED = true, bool SCALES = true>
+    template <uint32_t PHASE>
     __aicore__ inline void ReadPipelineTile(PipelineTask &task)
     {
-        constexpr uint32_t kSlot = PHASE % RING;
+        constexpr uint32_t kSlot = PHASE % kSlots;
         const uint32_t absolute = task.tileOrigin + task.readTile;
-        static_assert(SCALES);
         ++task.readTile;
-        vector_.template ReadTileToSlot<PACKED, SCALES>(
+        vector_.ReadTileToSlot(
             TilePhysical(task, absolute), (absolute & task.pageMask) << fd::kDecodeTileRowsShift,
             task.kvHead, kSlot);
     }
 
-    template <uint32_t PHASE, uint32_t RING = kSlots, bool PREPARED = false>
+    template <uint32_t PHASE>
     __aicore__ inline void VectorSoftmax(PipelineTask &task, const TurboQuantTaskHeads &heads)
     {
-        constexpr uint32_t kSlot = PHASE % RING;
+        constexpr uint32_t kSlot = PHASE % kSlots;
         constexpr uint32_t kWindow = PHASE % kWindows;
         const uint32_t tile = task.consumeTile;
         ++task.consumeTile;
         const uint32_t valid = tile == task.lastTile ? task.lastValid : kCubeTileRows;
 
-        if constexpr (!PREPARED) {
-            AscendC::CrossCoreWaitFlag(static_cast<uint16_t>(kOptFlagScoresReady + kWindow));
-        }
-        vector_.template ComputeSoftmaxAndStageProbs<kWindow, PREPARED>(mm_, valid, heads, kSlot);
+        AscendC::CrossCoreWaitFlag(static_cast<uint16_t>(kOptFlagScoresReady + kWindow));
+        vector_.template ComputeSoftmaxAndStageProbs<kWindow>(mm_, valid, heads, kSlot);
         vllm_ascend::turboquant::SyncEvent<AscendC::HardEvent::MTE3_S>();
         AscendC::CrossCoreSetFlag<kSubBlockSyncMode, PIPE_MTE3>(static_cast<uint16_t>(kOptFlagProbsReady));
     }
 
-    template <uint32_t PROBABILITY_WINDOW = 0>
     __aicore__ inline void VectorAccumulate(const TurboQuantTaskHeads &heads)
     {
         AscendC::CrossCoreWaitFlag(static_cast<uint16_t>(kOptFlagContextReady));
-        vector_.template ComputeAccumulate<PROBABILITY_WINDOW>(heads);
+        vector_.ComputeAccumulate(heads);
     }
 
     template <uint32_t PHASE>

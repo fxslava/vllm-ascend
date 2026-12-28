@@ -325,16 +325,11 @@ public:
                           AscendC::CMPMODE::GT, static_cast<uint32_t>(kCubeTileRows));
     }
 
-    template <bool PACKED = true, bool SCALES = true>
     __aicore__ inline void ReadTileToSlot(const uint32_t physical, const uint32_t rowBase, const uint32_t kvHead,
                                           const uint32_t slot)
     {
-        static_assert(PACKED || SCALES);
-        ReadPlane<PACKED, SCALES>(physical, rowBase, kvHead, slot);
-        if constexpr (SCALES) {
-
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(readEvents_[slot]);
-        }
+        ReadPlane(physical, rowBase, kvHead, slot);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(readEvents_[slot]);
     }
 
     __aicore__ inline void StageSlotToL1(Mm &mm, const uint32_t kvHead, const uint32_t slot)
@@ -345,89 +340,29 @@ public:
         StageTileToL1(kvBuf_[slot].template Get<int8_t>(), l1Dst);
     }
 
-    template <uint32_t WINDOW, bool PREPARED>
+    template <uint32_t WINDOW>
     __aicore__ inline void ComputeSoftmaxAndStageProbs(Mm &mm, const uint32_t valid,
                                                        const TurboQuantTaskHeads &heads, const uint32_t slot)
     {
         if (heads.mine == 0) {
             return;
         }
-        static_assert(!PREPARED || (!Mm::kIsFp4 && WINDOW < 2));
-        constexpr uint32_t panel = PREPARED ? WINDOW * kPairProbabilityPanelStride : 0;
-        const auto probOperand = probOperandBuf_.Get<OperandT>()[panel];
+        const auto probOperand = probOperandBuf_.Get<OperandT>();
         const auto probsL1 = mm.L1Probs();
         const uint32_t probElems = Mm::OperandElems(kCubeTileRows);
-        if constexpr (!PREPARED) {
-            const auto reduce = reduceBuf_.Get<float>();
-            const auto keyScale = reduce[kReduceKeyScale];
-            const auto valueScale = reduce[kReduceValueScale];
-            ascend_micro::vector_cube_tile_scales(keyScale, valueScale,
-                ScaleTile(slot),
-                scaleIndexBuf_.Get<int32_t>().ReinterpretCast<uint32_t>(), scoreScale_, invGain_);
-            RunTileSoftmax(Scores(WINDOW), valid, heads.mine, keyScale, valueScale);
-        }
+        const auto reduce = reduceBuf_.Get<float>();
+        const auto keyScale = reduce[kReduceKeyScale];
+        const auto valueScale = reduce[kReduceValueScale];
+        ascend_micro::vector_cube_tile_scales(keyScale, valueScale,
+            ScaleTile(slot),
+            scaleIndexBuf_.Get<int32_t>().ReinterpretCast<uint32_t>(), scoreScale_, invGain_);
+        RunTileSoftmax(Scores(WINDOW), valid, heads.mine, keyScale, valueScale);
         SyncVectorToMte3();
         for (uint32_t head = 0; head < heads.mine; ++head) {
             AscendC::DataCopy(probsL1[OperandIndex((heads.base + head) * kOperandC0)],
                               probOperand[OperandIndex(head * probElems)], probRowToL1Params_);
         }
-        if constexpr (!PREPARED) {
-            SyncMte3ToVector();
-        }
-    }
-
-    template <uint32_t WINDOW>
-    __aicore__ inline void PreparePairLogits()
-    {
-        static_assert(WINDOW < 2);
-        const auto keyScale = PairKeyScale<WINDOW>();
-        const auto scaleTile = ScaleTile(WINDOW);
-        const auto offsets = scaleIndexBuf_.Get<int32_t>().ReinterpretCast<uint32_t>();
-        AscendC::Gather(keyScale, scaleTile, offsets, 0, kCubeTileRows);
-        AscendC::Muls(keyScale, keyScale, scoreScale_, kCubeTileRows);
-    }
-
-    __aicore__ inline void ComputePreparedSoftmaxPair(const uint32_t secondValid)
-    {
-        static_assert(kScoreWindows == 2);
-        const AscendC::LocalTensor<float> reduce = reduceBuf_.Get<float>();
-        const auto firstValueScale = reduce[kReducePairFirstValueScale];
-        const auto secondValueScale = reduce[kReducePairSecondValueScale];
-        const auto valueOffsets = scaleIndexBuf_.Get<int32_t>().ReinterpretCast<uint32_t>()[kCubeTileRows];
-        AscendC::Gather(firstValueScale, ScaleTile(0), valueOffsets, 0, kCubeTileRows);
-        AscendC::Gather(secondValueScale, ScaleTile(1), valueOffsets, 0, kCubeTileRows);
-        AscendC::Muls(firstValueScale, firstValueScale, invGain_, kCubeTileRows);
-        AscendC::Muls(secondValueScale, secondValueScale, invGain_, kCubeTileRows);
-
-        const auto packed = probOperandBuf_.Get<fp8_e4m3fn_t>();
-        ascend_micro::native_cube_softmax_pair_vf(
-            reinterpret_cast<__ubuf__ float*>(Scores(0).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(Scores(1).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(firstValueScale.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(secondValueScale.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(StateField(kStateRunMax).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(StateField(kStateRunSum).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(PairState(0, kPairMaximum).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(PairState(0, kPairAlpha).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(PairState(1, kPairMaximum).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(PairState(1, kPairAlpha).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(PairKeyScale<0>().GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(PairKeyScale<1>().GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(StateField(kStateQInv).GetPhyAddr()),
-            secondValid,
-            reinterpret_cast<__ubuf__ float*>(StateField(kStateProbScale).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(StateField(kStatePart).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ fp8_e4m3fn_t*>(packed.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ fp8_e4m3fn_t*>(packed[kPairProbabilityPanelStride].GetPhyAddr()),
-            OperandMax<MODE>(), TurboQuantCodec4::kEps);
-    }
-
-    __aicore__ inline void ComputePreparedAccumulatorDecay(const TurboQuantTaskHeads &heads,
-                                                            const uint32_t window)
-    {
-        ascend_micro::vector_cube_decay_accumulator(accBuf_.Get<float>(), PairState(window, kPairAlpha),
-                                                    StateField(kStateRunMax), PairState(window, kPairMaximum),
-                                                    heads.mine, headSize_, rowRepeatParams_);
+        SyncMte3ToVector();
     }
 
     __aicore__ inline void ComputeAccumulatorDecay(const TurboQuantTaskHeads &heads)
@@ -440,16 +375,13 @@ public:
                                                     headSize_, rowRepeatParams_);
     }
 
-    template <uint32_t PROBABILITY_WINDOW = 0>
     __aicore__ inline void ComputeAccumulate(const TurboQuantTaskHeads &heads)
     {
         if (heads.mine == 0) {
             return;
         }
-        static_assert(PROBABILITY_WINDOW < 2);
-        constexpr uint32_t probabilityScale = PROBABILITY_WINDOW == 1 ? kStatePart : kStateProbScale;
         ascend_micro::vector_cube_accumulate(accBuf_.Get<float>(), contextBuf_.Get<float>(),
-                                             StateField(probabilityScale), StateField(kStateAccInv), heads.mine,
+                                             StateField(kStateProbScale), StateField(kStateAccInv), heads.mine,
                                              headSize_, rowRepeatParams_);
     }
 
@@ -515,15 +447,7 @@ private:
     static constexpr uint32_t kStateFields    = 12;
     static constexpr uint32_t kStateField     = kHalfRows * kFp32PerBlock;
 
-    static constexpr uint32_t kPairProbabilityPanelStride = 4 * kCubeTileRows;
-    static constexpr uint32_t kPairProbabilityPanelBytes = ascend_micro::kRegisterSoftmaxHeads * kCubeTileRows;
     static_assert(sizeof(fp8_e4m3fn_t) == 1);
-    static_assert(kPairProbabilityPanelStride % 32 == 0);
-    static_assert(kPairProbabilityPanelBytes <= kPairProbabilityPanelStride);
-    static_assert(kPairProbabilityPanelStride + kPairProbabilityPanelBytes <=
-                  ascend_micro::fused_decode_opt::kUbSizes[20]);
-
-    static_assert(ascend_micro::kRegisterSoftmaxHeads * kFp32PerBlock <= kStateField);
     static_assert(kStateProbScale < kStatePart && kStatePart < kStateAccInv);
 
     static constexpr uint8_t  kTileBlocks     = static_cast<uint8_t>(kCubeTileRows / kFp32PerBlock);
@@ -531,45 +455,16 @@ private:
     static constexpr uint32_t kReduceFloats     = 512;
     static constexpr uint32_t kReduceKeyScale   = 0;
     static constexpr uint32_t kReduceValueScale = kCubeTileRows;
-    static constexpr uint32_t kReducePairFirstValueScale = 2 * kCubeTileRows;
-    static constexpr uint32_t kReducePairSecondValueScale = 7 * kCubeTileRows;
     static constexpr uint32_t kReduceNormalSums = 3 * kCubeTileRows + kFp32PerBlock;
     static constexpr uint32_t kReduceNormalInvs = kReduceNormalSums + 2 * kCubeTileRows;
 
-    static constexpr uint32_t kPairSecondKeyScale = kReduceValueScale;
-    static_assert(kReduceKeyScale + kCubeTileRows <= kPairSecondKeyScale);
-    static_assert(kPairSecondKeyScale + kCubeTileRows <= kReduceNormalSums);
-    static_assert(kPairSecondKeyScale + kCubeTileRows <= kReducePairFirstValueScale);
-
-    template <uint32_t WINDOW>
-    __aicore__ inline AscendC::LocalTensor<float> PairKeyScale()
-    {
-        static_assert(WINDOW < 2);
-        constexpr uint32_t offset = WINDOW == 0 ? kReduceKeyScale : kPairSecondKeyScale;
-        return reduceBuf_.Get<float>()[offset];
-    }
-
+    static_assert(kReduceKeyScale + kCubeTileRows <= kReduceValueScale);
     static_assert(kReduceValueScale + kCubeTileRows <= kReduceNormalSums,
                   "the tile scales must not reach the normalisation broadcast");
-    static_assert(kReduceValueScale + kCubeTileRows == kReducePairFirstValueScale);
-    static_assert(kReducePairFirstValueScale + kCubeTileRows <= kReduceNormalSums);
-    static_assert(kReduceNormalInvs + kHalfRows * kFp32PerBlock <= kReducePairSecondValueScale);
-    static_assert(kReducePairSecondValueScale + kCubeTileRows == kReduceFloats);
     static_assert(kReduceNormalSums + (kHalfRows - 1) * kFp32PerBlock + kBrcbDstLanes <= kReduceNormalInvs,
                   "NormalizeHeads' broadcast must not reach its own reciprocals");
     static_assert(kReduceNormalInvs + kHalfRows * kFp32PerBlock <= kReduceFloats,
                   "the reciprocals must not run off the end of the buffer");
-
-    static constexpr uint32_t kPairStateOffset = 192;
-    static constexpr uint32_t kPairMaximum = 0;
-    static constexpr uint32_t kPairAlpha = ascend_micro::kRegisterSoftmaxHeads * kFp32PerBlock;
-    static constexpr uint32_t kPairStride = 2 * kPairAlpha;
-    static_assert((kPairStateOffset + 2 * kPairStride) * sizeof(float) <= ascend_micro::fused_decode_opt::kUbSizes[18]);
-
-    __aicore__ inline AscendC::LocalTensor<float> PairState(uint32_t window, uint32_t field)
-    {
-        return queryInBuf_.Get<float>()[kPairStateOffset + window * kPairStride + field];
-    }
 
     __aicore__ inline void ComputeLayout(const uint32_t numHeads, const uint32_t numKvHeads, const uint32_t headSize,
                                          const uint32_t blockSize, const uint32_t numSplits, const float scale)
@@ -703,21 +598,16 @@ private:
         return Plane() == kKeyPlane ? mm.L1Key(slot) : mm.L1Value(slot);
     }
 
-    template <bool PACKED, bool SCALES>
     __aicore__ inline void ReadPlane(const uint32_t physical, const uint32_t rowBase, const uint32_t kvHead,
                                      const uint32_t slot)
     {
         const uint64_t                 row     = static_cast<uint64_t>(physical) * blockSize_ + rowBase;
-        if constexpr (PACKED) {
-            const uint64_t tile = (row * numKvHeads_ +
-                                   static_cast<uint64_t>(kvHead) * kCubeTileRows) * packedBytes_;
-            AscendC::GlobalTensor<int8_t> &cacheGm = Plane() == kKeyPlane ? keyCacheGm_ : valueCacheGm_;
-            AscendC::DataCopy(kvBuf_[slot].template Get<int8_t>(), cacheGm[tile], tilePlaneBytes_);
-        }
-        if constexpr (SCALES) {
-            AscendC::DataCopy(ScaleTile(slot), scaleCacheGm_[row * scaleSlot_],
-                              kCubeTileRows * scaleSlot_);
-        }
+        const uint64_t tile = (row * numKvHeads_ +
+                               static_cast<uint64_t>(kvHead) * kCubeTileRows) * packedBytes_;
+        AscendC::GlobalTensor<int8_t> &cacheGm = Plane() == kKeyPlane ? keyCacheGm_ : valueCacheGm_;
+        AscendC::DataCopy(kvBuf_[slot].template Get<int8_t>(), cacheGm[tile], tilePlaneBytes_);
+        AscendC::DataCopy(ScaleTile(slot), scaleCacheGm_[row * scaleSlot_],
+                          kCubeTileRows * scaleSlot_);
     }
 
     __aicore__ inline void StageTileToL1(const AscendC::LocalTensor<int8_t>   &packed,
