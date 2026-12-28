@@ -44,7 +44,13 @@ Actual allocator usage can vary with allocator settings, reuse and fragmentation
 before translating the profiled or explicitly configured KV budget to scheduler blocks.
 `allocate_kv_cache_main` constructs the same capacity plan and creates the pool during worker cache initialization.
 The temporary backing has a fixed address and never contributes to a scheduler block's stride.
-GDN/Mamba state keeps its original private or shared compact allocation. A larger pool reduces available persistent
+For full-retention LM4 and E8 on a single pipeline stage, local layer- and block-compact layouts can store
+only the compressed planes, including scales. Scheduler padding and kernel page numbering stay unchanged.
+Compatible recurrent groups with identical state specs share storage by layer ordinal and global block ID.
+Their storage is always separate from attention. This policy also applies when deferred prefill is disabled.
+It preserves the existing E8 precision rings and does not enable KV transfer or BNSD attention.
+
+A larger prefill pool reduces available persistent
 capacity. If the pool and persistent KV cannot fit, startup fails. Reduce the token setting to free memory.
 Allow additional headroom for activations, FIA workspace and the existing codec temporaries.
 
