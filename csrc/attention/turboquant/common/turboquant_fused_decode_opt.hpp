@@ -96,6 +96,7 @@ struct Launch {
 
     std::uint32_t num_blocks = 0;
 
+    std::uint32_t probe_page = UINT32_MAX, probe_tile = 0;
     std::uint32_t aic_core_count = 0;
 };
 

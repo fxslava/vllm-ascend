@@ -116,6 +116,11 @@ public:
         numSplits_ = numSplits;
         fusedContextLimit_ = fusedContextLimit;
 
+        blockSizeShift_ = 0;
+        while ((1u << blockSizeShift_) < blockSize) {
+            ++blockSizeShift_;
+        }
+
         numBlocks_ = numBlocks;
         blockTableGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(blockTables));
         contextLenGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(contextLens), numTokens);
@@ -369,6 +374,7 @@ private:
                 if (heads.mine > 0 && tailRows != 0) {
                     vector_.ComputeTailMask(tailRows);
                 }
+                vector_.BeginArgmaxProbe(heads);
             }
             if ASCEND_IS_AIV {
                 RunVectorPipeline(task, heads);
@@ -381,6 +387,7 @@ private:
                 if (firstPhysical >= 0) {
                     vector_.DiscardPrologueIngress(heads, queryReady);
                 }
+                vector_.BeginArgmaxProbe(heads);
             }
         }
 
@@ -574,8 +581,13 @@ private:
         ++task.consumeTile;
         const uint32_t valid = tile == task.lastTile ? task.lastValid : kCubeTileRows;
 
+        const uint32_t absolute = task.tileOrigin + tile;
+        const uint32_t contextBase =
+            ((task.blockStart + (absolute >> task.pageShift)) << blockSizeShift_) +
+            ((absolute & task.pageMask) << fd::kDecodeTileRowsShift);
+        const uint32_t logicalPage = task.blockStart + (absolute >> task.pageShift);
         AscendC::CrossCoreWaitFlag(static_cast<uint16_t>(kOptFlagScoresReady + kWindow));
-        vector_.template ComputeSoftmaxAndStageProbs<kWindow>(mm_, valid, heads, kSlot);
+        vector_.template ComputeSoftmaxAndStageProbs<kWindow>(mm_, valid, heads, kSlot, contextBase, logicalPage);
         vllm_ascend::turboquant::SyncEvent<AscendC::HardEvent::MTE3_S>();
         AscendC::CrossCoreSetFlag<kSubBlockSyncMode, PIPE_MTE3>(static_cast<uint16_t>(kOptFlagProbsReady));
     }
@@ -689,6 +701,7 @@ private:
     uint32_t chunksPerGroup_ = 1;
     uint32_t headSize_ = 0;
     uint32_t blockSize_ = 0;
+    uint32_t blockSizeShift_ = 0;
     uint32_t maxBlocksPerSeq_ = 0;
     uint32_t numSplits_ = 1;
     bool balancedDispatch_ = false;

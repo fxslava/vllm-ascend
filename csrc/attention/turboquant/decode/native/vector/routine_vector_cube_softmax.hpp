@@ -26,6 +26,47 @@ struct NativeCubeSoftmaxEngine {
     float                         operand_max, epsilon;
     AscendC::BinaryRepeatParams   by_vector, by_block;
 
+    AscendC::LocalTensor<float>   probe_pos, probe_page, probe_ramp;
+    AscendC::LocalTensor<float>   probe_bc, probe_diff, probe_sel;
+    AscendC::LocalTensor<float>   probe_stage, probe_cand_pos, probe_cand_page;
+    AscendC::LocalTensor<float>   probe_pred;
+    std::uint32_t                 probe_context_base = 0, probe_page_id = 0;
+
+    __aicore__ inline void argmax_probe()
+    {
+#if defined(ASCEND_TQ_DECODE_TELEMETRY) && ASCEND_TQ_DECODE_TELEMETRY
+        const std::uint32_t lanes = heads * kStateLanes;
+        const AscendC::LocalTensor<std::uint8_t> predicate =
+            probe_pred.template ReinterpretCast<std::uint8_t>();
+        for (std::uint32_t head = 0; head < heads; ++head) {
+            AscendC::Brcb(probe_bc, tile_max[head * kStateLanes], 1, {1, 8});
+            AscendC::Sub(probe_diff, scores[head * kCubeTileKeys], probe_bc,
+                         std::uint64_t{kCubeTileKeys});
+            AscendC::Compares(predicate, probe_diff, 0.0f, AscendC::CMPMODE::EQ,
+                              std::uint32_t{kCubeTileKeys});
+            AscendC::Select(probe_sel, predicate, probe_ramp,
+                            static_cast<float>(kCubeTileKeys),
+                            AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE,
+                            std::uint32_t{kCubeTileKeys});
+            AscendC::ReduceRepeat<AscendC::ReduceType::MIN>(
+                probe_stage, probe_sel, static_cast<std::int32_t>(kCubeTileKeys), 1, 1, 1,
+                static_cast<std::int32_t>(kCubeTileBlocks), AscendC::ReduceOrder::ORDER_ONLY_VALUE);
+            AscendC::Brcb(probe_bc, probe_stage, 1, {1, 8});
+            AscendC::Adds(probe_cand_pos[head * kStateLanes], probe_bc, 0.0f,
+                          std::uint64_t{kStateLanes});
+        }
+        AscendC::Adds(probe_cand_pos, probe_cand_pos, static_cast<float>(probe_context_base),
+                      lanes);
+        AscendC::Sub(probe_diff, tile_max, run_max, lanes);
+        AscendC::Compares(predicate, probe_diff, 0.0f, AscendC::CMPMODE::GT, lanes);
+        AscendC::Select(probe_pos, predicate, probe_cand_pos, probe_pos,
+                        AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, lanes);
+        AscendC::Duplicate(probe_cand_page, static_cast<float>(probe_page_id), lanes);
+        AscendC::Select(probe_page, predicate, probe_cand_page, probe_page,
+                        AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, lanes);
+#endif
+    }
+
     template <AscendC::ReduceType Kind>
     __aicore__ inline void reduce(const AscendC::LocalTensor<float>& dst)
     {

@@ -25,6 +25,28 @@ constexpr uint32_t kPartialMaxLane = 0;
 constexpr uint32_t kPartialSumLane = kFp32PerBlock;
 constexpr uint32_t kMinBurstBytes = 128;
 
+constexpr uint32_t kTelemetryMaxLane = kPartialMaxLane;
+constexpr uint32_t kTelemetryPosLane = 1;
+constexpr uint32_t kTelemetryPageLane = 2;
+constexpr float kTelemetryInvalid = -1.0f;
+struct TelemetryPredicateLayout {
+    static constexpr uint32_t kPosition = 392;
+    static constexpr uint32_t kPage = 400;
+    static constexpr uint32_t kArgmax = 536;
+    static constexpr uint32_t kWidth = 8;
+    static constexpr uint32_t kArenaFloats = kArgmax + kWidth;
+};
+static_assert(TelemetryPredicateLayout::kPosition + TelemetryPredicateLayout::kWidth <=
+    TelemetryPredicateLayout::kPage);
+static_assert(TelemetryPredicateLayout::kPage + TelemetryPredicateLayout::kWidth <=
+    TelemetryPredicateLayout::kArgmax);
+static_assert(kTelemetryPosLane > kPartialMaxLane && kTelemetryPageLane < kPartialSumLane,
+              "the probe lanes must sit in the first tail block's dead padding");
+
+#ifndef ASCEND_TQ_DECODE_TELEMETRY
+#define ASCEND_TQ_DECODE_TELEMETRY 1
+#endif
+
 constexpr uint32_t kCubeTileRows = 64;
 constexpr uint32_t kCubeUnpackRows = 8;
 constexpr uint32_t kOperandC0 = 32;
