@@ -1265,9 +1265,15 @@ class NPUWorker(GPUWorker):
                     if req_states is not None:
                         registered = getattr(req_states, "req_id_to_index", None)
                         if isinstance(registered, dict):
-                            for req_id in [
-                                req_id for req_id in registered if req_id.startswith(warmup_req_id_prefixes)
-                            ]:
+                            warmup_ids = [rid for rid in registered if rid.startswith(warmup_req_id_prefixes)]
+                            config = getattr(self.model_runner, "kv_cache_config", None)
+                            runtime = getattr(config, "turboquant_runtime", None)
+                            if runtime is not None and warmup_ids:
+                                # Sampling can fail after a successful warmup forward
+                                # but before the scheduler sends its cleanup output.
+                                finished = set(warmup_ids)
+                                runtime.release_requests(finished, finished)
+                            for req_id in warmup_ids:
                                 try:
                                     req_states.remove_request(req_id)
                                 except Exception:

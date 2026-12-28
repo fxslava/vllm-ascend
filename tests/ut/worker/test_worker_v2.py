@@ -696,6 +696,8 @@ class TestNPUWorkerV2(TestBase):
             worker.compile_or_warm_up_model()
 
             released = [call.args[0] for call in worker.model_runner.req_states.remove_request.call_args_list]
+            runtime = worker.model_runner.kv_cache_config.turboquant_runtime
+            runtime.release_requests.assert_called_once_with(set(released), set(released))
             assert sorted(released) == [
                 "_context_warmup_1_",
                 "_v2_mixed_warmup_2_",

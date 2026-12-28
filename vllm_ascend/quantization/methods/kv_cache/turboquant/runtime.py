@@ -103,6 +103,17 @@ class TurboQuantRuntime:
                 stream.wait_stream(self._state_stream)
             self._state_stream = stream
 
+    def release_requests(self, removed: set[str], finished: set[str]) -> None:
+        """Retire worker mirrors and private reservations, including interrupted warmups."""
+        for rid in removed:
+            if rid in self._active:
+                self._invalidate(rid)
+            self.pages.pop(rid, None)
+            self._state_ends.pop(rid, None)
+        self._needs_recompute.difference_update(finished)
+        if self.slots:
+            self.slots.release(removed)
+
     def begin(self, output):
         """Apply V2 overwrite/append deltas before attention, without reading device tables."""
         self.pending.clear()
@@ -125,15 +136,8 @@ class TurboQuantRuntime:
                 or any(self.pages[rid][i] != req.block_ids[i] for i in self.state_groups)
             ):
                 raise RuntimeError("Stale recurrent state must recompute from token zero")
-        if removed and (self._active or self._needs_recompute):
-            for rid in self._active.intersection(removed):
-                self._invalidate(rid)
-            self._needs_recompute.difference_update(output.finished_req_ids)
-        for rid in removed:
-            self.pages.pop(rid, None)
-            self._state_ends.pop(rid, None)
-        if self.slots:
-            self.slots.release(removed)
+        if removed:
+            self.release_requests(removed, output.finished_req_ids)
         for req in output.scheduled_new_reqs:
             rid = req.req_id
             pages = tuple(list(ids) for ids in req.block_ids)

@@ -227,11 +227,16 @@ def test_streaming_requires_exact_submitted_length_and_retains_precision_slots(h
     runtime.begin(step)
     runtime.finish()
     old = runtime.slots.for_batch(["a", "b"], 2)
-    step.scheduled_new_reqs = [_admit("b", 30, 11), _admit("a", 91, 12)]
-    step.num_scheduled_tokens = {"a": 1, "b": 1}
+    step.scheduled_new_reqs = [_admit("b", 30, 11), _admit("_warmup_0_", 50), _admit("a", 91, 12)]
+    step.num_scheduled_tokens = {"a": 1, "b": 1, "_warmup_0_": 1}
     runtime.begin(step)
     runtime.finish()
     assert torch.equal(old, runtime.slots.for_batch(["a", "b"], 2))
+    finished = {"_warmup_0_"}
+    runtime.release_requests(finished, finished)
+    assert set(runtime.pages) == {"a", "b"}
+    assert set(runtime._state_ends) == {"a", "b"}
+    assert runtime.slots.acquire("replacement") == 2
     # An early stop drops a previously submitted token. The logical IDs
     # still match but the physical state now includes that discarded token.
     step.scheduled_new_reqs = [_admit("a", 91, 12)]
