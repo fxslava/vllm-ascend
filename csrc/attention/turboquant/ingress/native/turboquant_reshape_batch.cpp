@@ -80,9 +80,8 @@ extern "C" void launch_turboquant_reshape_and_cache_bf16(
 #endif
     if (block_size == 0u || num_blocks == 0u)
         throw std::invalid_argument("reshape_and_cache_bf16: cache geometry must be nonzero");
-    if (quant_mode > 1u)
-        throw std::invalid_argument("reshape_and_cache_bf16: quant_mode is 0 (uniform) or 1 "
-                                    "(Lloyd-Max)");
+    if (quant_mode != vllm_ascend::turboquant::kLm4QuantMode)
+        throw std::invalid_argument("reshape_and_cache_bf16: expected LM4 (quant_mode=1)");
     const std::uint32_t grid = turboquant_wave::TotalStrips(num_tokens, tokens_per_core);
     auto* key_gm = reinterpret_cast<BatchLaunchElement*>(const_cast<std::uint16_t*>(key));
     auto* value_gm = reinterpret_cast<BatchLaunchElement*>(const_cast<std::uint16_t*>(value));

@@ -175,7 +175,7 @@ struct TurboQuantTaskHeads {
 };
 
 template <TurboQuantMode MODE, typename scalar_t, typename Mm, typename Codec,
-          DecodeUnpack UNPACK = DecodeUnpack::kNative, uint32_t RING_SLOTS = kCubeSlots,
+          DecodeUnpack UNPACK = DecodeUnpack::kLloydMaxLut, uint32_t RING_SLOTS = kCubeSlots,
           uint32_t SCORE_WINDOWS = 1, uint32_t BANK_SKEW = 0>
 class TurboQuantVectorDecodeService {
 public:
@@ -185,9 +185,7 @@ public:
     static_assert(MODE == TurboQuantMode::KV4_FP8,
                   "the only decode kernels declared are kv4fp8; another mode needs its ingest and "
                   "softmax verified here before this service will carry it");
-    static_assert(UNPACK == DecodeUnpack::kNative || UNPACK == DecodeUnpack::kLloydMaxLut,
-                  "the tile pipeline carries the native expand and the Lloyd-Max gather expand; "
-                  "another variant is added as a routine here, not as a branch nobody runs");
+    static_assert(UNPACK == DecodeUnpack::kLloydMaxLut, "LM4 decode requires Lloyd-Max expansion");
     static_assert(kBatched, "kv4fp8 batches its heads; the per-head softmax path is gone");
     static_assert(kNzTiled, "kv4fp8 streams NZ-tiled planes; the row-major burst path is gone");
     static_assert(kNzTiled == Codec::kIsAffine, "only the byte-wise affine expand streams an NZ-tiled plane");
@@ -779,13 +777,8 @@ private:
         const AscendC::LocalTensor<OperandT> nzLow  = nzOperandBuf_.Get<OperandT>();
         const AscendC::LocalTensor<OperandT> nzHigh = nzLow[tilePlaneBytes_];
         for (uint32_t base = 0; base < tilePlaneBytes_; base += unpackChunkBytes_) {
-            if constexpr (Codec::kGatherLut) {
-                codec_.template UnpackAffineGather<OperandT>(nzLow[base], nzHigh[base], packed[base],
-                                                             unpackChunkBytes_);
-            } else {
-                codec_.template UnpackAffine<OperandT>(nzLow[base], nzHigh[base], packed[base],
-                                                       unpackChunkBytes_);
-            }
+            codec_.template UnpackAffineGather<OperandT>(nzLow[base], nzHigh[base], packed[base],
+                                                         unpackChunkBytes_);
         }
         SyncVectorToMte3();
         AscendC::DataCopy(l1Dst, nzLow, nzTileToL1Params_);

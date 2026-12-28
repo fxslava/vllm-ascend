@@ -115,9 +115,8 @@ void npu_turboquant_fused_decode(at::Tensor& query, at::Tensor& pi_signs, at::Te
     TORCH_CHECK(fused_context_limit >= 0 && fused_context_limit <= INT32_MAX, op,
                 ": fused_context_limit must be in [0, INT32_MAX], got ", fused_context_limit);
 
-    TORCH_CHECK(decode_unpack == static_cast<int64_t>(layout::DecodeUnpack::kNative) ||
-                    decode_unpack == static_cast<int64_t>(layout::DecodeUnpack::kLloydMaxLut),
-                op, ": decode_unpack is 0 (kNative) or 3 (kLloydMaxLut), got ", decode_unpack);
+    TORCH_CHECK(decode_unpack == static_cast<int64_t>(layout::DecodeUnpack::kLloydMaxLut),
+                op, ": expected LM4 (decode_unpack=3), got ", decode_unpack);
 
     TORCH_CHECK(query.dim() == 3 && output.dim() == 3, op,
                 ": query and output must be [num_tokens, num_heads, head_size]");

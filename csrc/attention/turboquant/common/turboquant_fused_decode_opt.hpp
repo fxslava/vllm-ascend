@@ -92,7 +92,7 @@ struct Launch {
 
     std::uint32_t element_type = 0;
 
-    std::uint32_t decode_unpack = 0;
+    std::uint32_t decode_unpack = static_cast<std::uint32_t>(vllm_ascend::turboquant::DecodeUnpack::kLloydMaxLut);
 
     std::uint32_t num_blocks = 0;
 

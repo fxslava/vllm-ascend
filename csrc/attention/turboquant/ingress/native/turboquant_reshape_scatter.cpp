@@ -161,33 +161,6 @@ __aicore__ inline AscendC::LocalTensor<T> View(std::uint32_t base, std::uint32_t
     return AscendC::LocalTensor<T>{kUb, base, elems};
 }
 
-__simd_callee__ inline void absmax_broadcast(AscendC::Reg::RegTensor<float>& m,
-                                             ascend_micro::RotRegSet& v,
-                                             ascend_micro::RotGatherTables& t,
-                                             AscendC::Reg::MaskReg& mask)
-{
-    AscendC::Reg::RegTensor<float> a0, a1, a2, a3, partner;
-    AscendC::Reg::Abs<float>(a0, v.v0, mask);
-    AscendC::Reg::Abs<float>(a1, v.v1, mask);
-    AscendC::Reg::Abs<float>(a2, v.v2, mask);
-    AscendC::Reg::Abs<float>(a3, v.v3, mask);
-    AscendC::Reg::Max<float>(m, a0, a1, mask);
-    AscendC::Reg::Max<float>(m, m, a2, mask);
-    AscendC::Reg::Max<float>(m, m, a3, mask);
-    AscendC::Reg::Gather<float, std::uint32_t>(partner, m, t.i0);
-    AscendC::Reg::Max<float>(m, m, partner, mask);
-    AscendC::Reg::Gather<float, std::uint32_t>(partner, m, t.i1);
-    AscendC::Reg::Max<float>(m, m, partner, mask);
-    AscendC::Reg::Gather<float, std::uint32_t>(partner, m, t.i2);
-    AscendC::Reg::Max<float>(m, m, partner, mask);
-    AscendC::Reg::Gather<float, std::uint32_t>(partner, m, t.i3);
-    AscendC::Reg::Max<float>(m, m, partner, mask);
-    AscendC::Reg::Gather<float, std::uint32_t>(partner, m, t.i4);
-    AscendC::Reg::Max<float>(m, m, partner, mask);
-    AscendC::Reg::Gather<float, std::uint32_t>(partner, m, t.i5);
-    AscendC::Reg::Max<float>(m, m, partner, mask);
-}
-
 __simd_callee__ inline void sumsq_broadcast(AscendC::Reg::RegTensor<float>& m,
                                             ascend_micro::RotRegSet& v,
                                             ascend_micro::RotGatherTables& t,
@@ -215,11 +188,10 @@ __simd_callee__ inline void sumsq_broadcast(AscendC::Reg::RegTensor<float>& m,
     AscendC::Reg::Add<float>(m, m, partner, mask);
 }
 
-template <bool LLOYD_MAX>
 __simd_vf__ inline void scatter_rotate_quantise_vf(__ubuf__ float* qout,
                                                    __ubuf__ float* scaleOut,
                                                    __ubuf__ float* src,
-                                                   __ubuf__ float* sign, float inv_sqrt_len,
+                                                   __ubuf__ float* sign,
                                                    std::uint16_t rows)
 {
     AscendC::Reg::MaskReg mask =
@@ -231,55 +203,14 @@ __simd_vf__ inline void scatter_rotate_quantise_vf(__ubuf__ float* qout,
     ascend_micro::RotSignRegs p;
     ascend_micro::rot_load_signs(p, sign);
 
-    AscendC::Reg::RegTensor<std::uint32_t> exp_mask, two_pow, inv_seed;
-    AscendC::Reg::RegTensor<float> one, inv_sqrt, zero;
-    if constexpr (!LLOYD_MAX) {
-        AscendC::Reg::Duplicate<std::uint32_t>(exp_mask, 0x7F800000u);
-        AscendC::Reg::Duplicate<std::uint32_t>(two_pow, 0x01000000u);
-        AscendC::Reg::Duplicate<std::uint32_t>(inv_seed, 0x7F000000u);
-        AscendC::Reg::Duplicate<float>(one, 1.0f);
-        AscendC::Reg::Duplicate<float>(inv_sqrt, inv_sqrt_len);
-        AscendC::Reg::Duplicate<float>(zero, 0.0f);
-    } else {
-
-        static_cast<void>(exp_mask);
-        static_cast<void>(two_pow);
-        static_cast<void>(inv_seed);
-        static_cast<void>(one);
-        static_cast<void>(inv_sqrt);
-        static_cast<void>(zero);
-        static_cast<void>(inv_sqrt_len);
-    }
-
     for (std::uint16_t r = 0; r < rows; ++r) {
         const std::uint32_t row = static_cast<std::uint32_t>(r);
         ascend_micro::RotRegSet v;
         ascend_micro::rot_load_row(v, src + row * kHeadSize);
         ascend_micro::rot_row_gather<ascend_micro::RotateDirection::Ingress>(v, t, p, mask);
 
-        AscendC::Reg::RegTensor<float> absmax;
-        AscendC::Reg::RegTensor<std::uint32_t> exp_bits, pow_bits, inv_bits;
-        if constexpr (LLOYD_MAX) {
-
-            sumsq_broadcast(absmax, v, t, mask);
-        } else {
-            absmax_broadcast(absmax, v, t, mask);
-
-            auto& abs_bits = reinterpret_cast<AscendC::Reg::RegTensor<std::uint32_t>&>(absmax);
-            AscendC::Reg::And<std::uint32_t>(exp_bits, abs_bits, exp_mask, mask);
-            AscendC::Reg::Sub<std::uint32_t>(pow_bits, exp_bits, two_pow, mask);
-            AscendC::Reg::Sub<std::uint32_t>(inv_bits, inv_seed, pow_bits, mask);
-            auto& inv = reinterpret_cast<AscendC::Reg::RegTensor<float>&>(inv_bits);
-
-            AscendC::Reg::Mul<float>(v.v0, v.v0, inv, mask);
-            AscendC::Reg::Mul<float>(v.v1, v.v1, inv, mask);
-            AscendC::Reg::Mul<float>(v.v2, v.v2, inv, mask);
-            AscendC::Reg::Mul<float>(v.v3, v.v3, inv, mask);
-            AscendC::Reg::Mins<float, float>(v.v0, v.v0, 7.0f, mask);
-            AscendC::Reg::Mins<float, float>(v.v1, v.v1, 7.0f, mask);
-            AscendC::Reg::Mins<float, float>(v.v2, v.v2, 7.0f, mask);
-            AscendC::Reg::Mins<float, float>(v.v3, v.v3, 7.0f, mask);
-        }
+        AscendC::Reg::RegTensor<float> sumsq;
+        sumsq_broadcast(sumsq, v, t, mask);
 #if TURBOQUANT_INGRESS_NZ
 
         AscendC::Reg::RegTensor<float> w0, w1, w2, w3;
@@ -297,19 +228,8 @@ __simd_vf__ inline void scatter_rotate_quantise_vf(__ubuf__ float* qout,
         ascend_micro::rot_store_row(qout + row * kHeadSize, v, mask);
 #endif
 
-        if constexpr (LLOYD_MAX) {
-            AscendC::Reg::StoreAlign<float, AscendC::Reg::StoreDist::DIST_NORM_B32>(
-                scaleOut + row * kVecLanes, absmax, lane0);
-        } else {
-            auto& pow_two = reinterpret_cast<AscendC::Reg::RegTensor<float>&>(pow_bits);
-            AscendC::Reg::RegTensor<float> scaled, scale;
-            AscendC::Reg::Mul<float>(scaled, pow_two, inv_sqrt, mask);
-            AscendC::Reg::MaskReg zero_row;
-            AscendC::Reg::Compare<float, AscendC::CMPMODE::EQ>(zero_row, absmax, zero, mask);
-            AscendC::Reg::Select<float>(scale, one, scaled, zero_row);
-            AscendC::Reg::StoreAlign<float, AscendC::Reg::StoreDist::DIST_NORM_B32>(
-                scaleOut + row * kVecLanes, scale, lane0);
-        }
+        AscendC::Reg::StoreAlign<float, AscendC::Reg::StoreDist::DIST_NORM_B32>(
+            scaleOut + row * kVecLanes, sumsq, lane0);
     }
 }
 
@@ -371,7 +291,6 @@ struct Geometry {
     std::uint32_t block_size;
     std::uint32_t num_blocks;
 
-    std::uint32_t quant_mode;
     float inv_sqrt_len;
 };
 
@@ -492,30 +411,14 @@ __aicore__ inline void RotateQuantise(const Run& item, const Geometry& geom)
     AscendC::Cast(View<float>(kUbAct, kPanelElems), View<bfloat16_t>(kUbRaw, kPanelElems),
                   AscendC::RoundMode::CAST_NONE, static_cast<std::int32_t>(elems));
     AscendC::PipeBarrier<PIPE_V>();
-    if (geom.quant_mode == 0u) {
-        scatter_rotate_quantise_vf<false>(
-            reinterpret_cast<__ubuf__ float*>(View<float>(kUbQ, kPanelElems).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(
-                View<float>(kUbScale, kMaxRun * kVecLanes).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(View<float>(kUbAct, kPanelElems).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(View<float>(kUbSign, kHeadSize).GetPhyAddr()),
-            geom.inv_sqrt_len, static_cast<std::uint16_t>(item.run));
-        AscendC::PipeBarrier<PIPE_V>();
-
-        AscendC::Cast(View<std::int32_t>(kUbQuant, kPanelElems), View<float>(kUbQ, kPanelElems),
-                      AscendC::RoundMode::CAST_RINT, static_cast<std::int32_t>(elems));
-    } else {
-        scatter_rotate_quantise_vf<true>(
-            reinterpret_cast<__ubuf__ float*>(View<float>(kUbQ, kPanelElems).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(
-                View<float>(kUbScale, kMaxRun * kVecLanes).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(View<float>(kUbAct, kPanelElems).GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(View<float>(kUbSign, kHeadSize).GetPhyAddr()),
-            geom.inv_sqrt_len, static_cast<std::uint16_t>(item.run));
-        AscendC::PipeBarrier<PIPE_V>();
-
-        LloydMaxQuantise(item, geom);
-    }
+    scatter_rotate_quantise_vf(
+        reinterpret_cast<__ubuf__ float*>(View<float>(kUbQ, kPanelElems).GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float*>(View<float>(kUbScale, kMaxRun * kVecLanes).GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float*>(View<float>(kUbAct, kPanelElems).GetPhyAddr()),
+        reinterpret_cast<__ubuf__ float*>(View<float>(kUbSign, kHeadSize).GetPhyAddr()),
+        static_cast<std::uint16_t>(item.run));
+    AscendC::PipeBarrier<PIPE_V>();
+    LloydMaxQuantise(item, geom);
 }
 
 #if TURBOQUANT_INGRESS_NZ
@@ -731,14 +634,13 @@ __aicore__ inline void Run_(__gm__ bfloat16_t* key_gm, __gm__ bfloat16_t* value_
     if (block_size % kStripHeight != 0u) return;
 #endif
 
-    if (quant_mode > 1u) return;
+    if (quant_mode != vllm_ascend::turboquant::kLm4QuantMode) return;
 
     Geometry geom;
     geom.num_kv_heads = num_kv_heads;
     geom.head_size = head_size;
     geom.block_size = block_size;
     geom.num_blocks = num_blocks;
-    geom.quant_mode = quant_mode;
     geom.inv_sqrt_len = inv_sqrt_len;
 
     AscendC::GlobalTensor<bfloat16_t> key, value;
@@ -904,9 +806,8 @@ extern "C" void launch_turboquant_reshape_scatter_aiv(
 #endif
     if (static_cast<std::uint64_t>(item_begin) + item_count > UINT32_MAX)
         throw std::invalid_argument("reshape_scatter_aiv: item range exceeds uint32 launch ABI");
-    if (quant_mode > 1u)
-        throw std::invalid_argument("reshape_scatter_aiv: quant_mode is 0 (uniform) or 1 "
-                                    "(Lloyd-Max)");
+    if (quant_mode != vllm_ascend::turboquant::kLm4QuantMode)
+        throw std::invalid_argument("reshape_scatter_aiv: expected LM4 (quant_mode=1)");
     turboquant_reshape_scatter_aiv<<<block_dim, nullptr, stream>>>(
         reinterpret_cast<bfloat16_t*>(key), reinterpret_cast<bfloat16_t*>(value), key_cache,
         value_cache, scale_cache, slot_mapping, pi_signs, cu_seqlens, num_requests,

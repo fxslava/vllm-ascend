@@ -6,6 +6,7 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include "../common/turboquant_launch.h"
+#include "../common/turboquant_mode.h"
 #include "../common/turboquant_wave_protocol.hpp"
 
 namespace vllm_ascend::turboquant_bindings {
@@ -15,10 +16,8 @@ constexpr std::int64_t kChampionTokensPerCore = 6 * kTokensPerStrip;
 constexpr std::int64_t kE8QuantMode = 2;
 
 void check_ingress_quant_mode(std::int64_t quant_mode, const char* op) {
-    TORCH_CHECK(quant_mode != kE8QuantMode, op,
-                ": device E8 encoding is gated by the r3/revision2 canary. Supply packed 4352-byte E8 K/V planes.");
-    TORCH_CHECK(quant_mode == 0 || quant_mode == 1, op, ": quant_mode is 0 (uniform) or 1 (Lloyd-Max), got ",
-                quant_mode);
+    TORCH_CHECK(quant_mode != kE8QuantMode, op, ": E8 requires separate packed K/V packet planes");
+    TORCH_CHECK(quant_mode == turboquant::kLm4QuantMode, op, ": expected LM4 (quant_mode=1), got ", quant_mode);
 }
 
 void check_launch_u32(std::int64_t value, const char* op, const char* name) {

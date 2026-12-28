@@ -245,38 +245,12 @@ public:
     }
 
     template <typename OperandT>
-    __aicore__ inline void UnpackAffine(const AscendC::LocalTensor<OperandT> &dstLow,
-                                        const AscendC::LocalTensor<OperandT> &dstHigh,
-                                        const AscendC::LocalTensor<int8_t> &srcPacked, const uint32_t bytes)
-    {
-        static_assert(kIsAffine, "UnpackAffine is only defined for a mode with uniform levels");
-        static_assert(!kLloydMaxLut,
-                      "the Adds expand can only produce a uniform level; a Lloyd-Max codec decodes through "
-                      "UnpackAffineGather");
-        static_assert(!kHasMsbPlane, "an affine mode stores one plane; there is no msb digit to fold in");
-        static_assert(Planes::kLowPerByte == 2, "the plane split assumes two nibbles per byte");
-        const uint32_t elems = 2u * bytes;
-
-        const AscendC::LocalTensor<half> nibbles = msb_.ReinterpretCast<half>();
-        ascend_micro::NativeDequant4Engine<half> unpack{};
-        unpack.packed = srcPacked;
-        unpack.output = nibbles;
-        ascend_micro::turboquant_dequant4_signed(unpack, elems);
-
-        const AscendC::LocalTensor<half> planes = expand_.ReinterpretCast<half>();
-        AscendC::DeInterleave(planes, planes[bytes], nibbles, static_cast<int32_t>(elems));
-
-        ComputeNibbleOperands(dstLow, planes, bytes);
-        ComputeNibbleOperands(dstHigh, planes[bytes], bytes);
-    }
-
-    template <typename OperandT>
     __aicore__ inline void UnpackAffineGather(const AscendC::LocalTensor<OperandT> &dstLow,
                                               const AscendC::LocalTensor<OperandT> &dstHigh,
                                               const AscendC::LocalTensor<int8_t> &srcPacked, const uint32_t bytes)
     {
         static_assert(kGatherLut, "the gather expand needs its centroid table; instantiate with GATHER_LUT");
-        static_assert(kIsAffine, "UnpackAffineGather mirrors UnpackAffine and shares its plane split");
+        static_assert(kIsAffine, "LM4 requires two nibbles per byte");
         static_assert(!kHasMsbPlane, "an affine mode stores one plane; there is no msb digit to fold in");
         static_assert(Planes::kLowPerByte == 2, "the plane split assumes two nibbles per byte");
         const uint32_t elems = 2u * bytes;
@@ -512,7 +486,6 @@ private:
 };
 
 using TurboQuantCodecKv3Fp4 = TurboQuantModeCodec<TurboQuantMode::KV3_FP4>;
-using TurboQuantCodecKv4Fp8 = TurboQuantModeCodec<TurboQuantMode::KV4_FP8>;
 using TurboQuantCodecKv5Fp8 = TurboQuantModeCodec<TurboQuantMode::KV5_FP8>;
 
 using TurboQuantCodecKv4Fp8LloydMaxEncode = TurboQuantModeCodec<TurboQuantMode::KV4_FP8, false, true>;

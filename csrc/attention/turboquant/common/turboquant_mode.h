@@ -6,6 +6,8 @@
 namespace vllm_ascend {
 namespace turboquant {
 
+constexpr uint32_t kLm4QuantMode = 1;
+
 enum class TurboQuantMode : int32_t {
     KV3_FP4 = 3,
     KV4_FP8 = 4,
@@ -183,15 +185,12 @@ template <TurboQuantMode MODE>
 constexpr bool kStoresNzTiles = MODE == TurboQuantMode::KV4_FP8;
 
 enum class DecodeUnpack : uint32_t {
-    kNative = 0,
-    kBypass = 1,
-    kGatherLut = 2,
     kLloydMaxLut = 3,
 };
 
 constexpr bool DecodeUnpackGathers(DecodeUnpack unpack)
 {
-    return unpack == DecodeUnpack::kGatherLut || unpack == DecodeUnpack::kLloydMaxLut;
+    return unpack == DecodeUnpack::kLloydMaxLut;
 }
 
 constexpr bool DecodeUnpackIsLloydMax(DecodeUnpack unpack)

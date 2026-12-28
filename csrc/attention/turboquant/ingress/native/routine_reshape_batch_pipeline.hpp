@@ -215,25 +215,26 @@ using turboquant_wave::RoundUpBlock;
 [[maybe_unused]] constexpr std::uint32_t kUbWork = NextSlot(kUbCast, kPanelBytes);
 [[maybe_unused]] constexpr std::uint32_t kUbFold128 = NextSlot(kUbWork, kPanelBytes);
 [[maybe_unused]] constexpr std::uint32_t kUbFold64 = NextSlot(kUbFold128, kTokens * 128u * 4u);
-[[maybe_unused]] constexpr std::uint32_t kUbFold8 = NextSlot(kUbFold64, kTokens * 64u * 4u);
-[[maybe_unused]] constexpr std::uint32_t kUbHalf = NextSlot(kUbFold8, kTokens * 8u * 4u);
-[[maybe_unused]] constexpr std::uint32_t kUbAbsMax = NextSlot(kUbHalf, kPanel * 2u);
-[[maybe_unused]] constexpr std::uint32_t kUbExpBits = NextSlot(kUbAbsMax, kScaleFloats * 4u);
-[[maybe_unused]] constexpr std::uint32_t kUbPow = NextSlot(kUbExpBits, kScaleFloats * 4u);
-[[maybe_unused]] constexpr std::uint32_t kUbInv = NextSlot(kUbPow, kScaleFloats * 4u);
+[[maybe_unused]] constexpr std::uint32_t kUbFoldPad = NextSlot(kUbFold64, kTokens * 64u * 4u);
+[[maybe_unused]] constexpr std::uint32_t kUbHalf = NextSlot(kUbFoldPad, kTokens * 8u * 4u);
+[[maybe_unused]] constexpr std::uint32_t kUbSumsq = NextSlot(kUbHalf, kPanel * 2u);
+[[maybe_unused]] constexpr std::uint32_t kUbGatherOffsets = NextSlot(kUbSumsq, kScaleFloats * 4u);
+[[maybe_unused]] constexpr std::uint32_t kUbSigma = NextSlot(kUbGatherOffsets, kScaleFloats * 4u);
+[[maybe_unused]] constexpr std::uint32_t kUbInv = NextSlot(kUbSigma, kScaleFloats * 4u);
 [[maybe_unused]] constexpr std::uint32_t kUbInvRep = NextSlot(kUbInv, kScaleFloats * 4u);
 [[maybe_unused]] constexpr std::uint32_t kUbInvBcast = NextSlot(kUbInvRep, 4u * kScaleFloats * 4u);
-[[maybe_unused]] constexpr std::uint32_t kUbOne = NextSlot(kUbInvBcast, kTokens * kLanesPerBlock * 4u);
-[[maybe_unused]] constexpr std::uint32_t kUbExpMask = NextSlot(kUbOne, kScaleFloats * 4u);
-[[maybe_unused]] constexpr std::uint32_t kUbInvSeed = NextSlot(kUbExpMask, kScaleFloats * 4u);
+// Preserve the pack ring offsets and bank alignment across both writer widths.
+[[maybe_unused]] constexpr std::uint32_t kUbPad0 = NextSlot(kUbInvBcast, kTokens * kLanesPerBlock * 4u);
+[[maybe_unused]] constexpr std::uint32_t kUbPad1 = NextSlot(kUbPad0, kScaleFloats * 4u);
+[[maybe_unused]] constexpr std::uint32_t kUbPad2 = NextSlot(kUbPad1, kScaleFloats * 4u);
 #if TURBOQUANT_INGRESS_NZ
 
-[[maybe_unused]] constexpr std::uint32_t kUbNzTmp = NextSlot(kUbInvSeed, kScaleFloats * 4u);
+[[maybe_unused]] constexpr std::uint32_t kUbNzTmp = NextSlot(kUbPad2, kScaleFloats * 4u);
 [[maybe_unused]] constexpr std::uint32_t kUbNzSrc = NextSlot(kUbNzTmp, kPanel * 2u);
 [[maybe_unused]] constexpr std::uint32_t kUbWoven = NextSlot(kUbNzSrc, kPanel * 2u);
 [[maybe_unused]] constexpr std::uint32_t kUbPackRing = NextSlot(kUbWoven, kPanel * 2u);
 #else
-[[maybe_unused]] constexpr std::uint32_t kUbPackRing = NextSlot(kUbInvSeed, kScaleFloats * 4u);
+[[maybe_unused]] constexpr std::uint32_t kUbPackRing = NextSlot(kUbPad2, kScaleFloats * 4u);
 #endif
 [[maybe_unused]] constexpr std::uint32_t kArenaEnd = kUbPackRing + kPackDepth * kPackSlotBytes;
 
@@ -284,17 +285,17 @@ static_assert(kChunks / 2u == kLandDepth * 2u);
 
 static_assert(kUbLandRing % kBlock == 0u && kUbCast % kBlock == 0u &&
               kUbWork % kBlock == 0u && kUbFold128 % kBlock == 0u &&
-              kUbFold64 % kBlock == 0u && kUbFold8 % kBlock == 0u &&
-              kUbHalf % kBlock == 0u && kUbAbsMax % kBlock == 0u &&
-              kUbExpBits % kBlock == 0u && kUbPow % kBlock == 0u &&
+              kUbFold64 % kBlock == 0u && kUbFoldPad % kBlock == 0u &&
+              kUbHalf % kBlock == 0u && kUbSumsq % kBlock == 0u &&
+              kUbGatherOffsets % kBlock == 0u && kUbSigma % kBlock == 0u &&
               kUbInv % kBlock == 0u && kUbInvRep % kBlock == 0u &&
-              kUbInvBcast % kBlock == 0u && kUbOne % kBlock == 0u &&
-              kUbExpMask % kBlock == 0u && kUbInvSeed % kBlock == 0u &&
+              kUbInvBcast % kBlock == 0u && kUbPad0 % kBlock == 0u &&
+              kUbPad1 % kBlock == 0u && kUbPad2 % kBlock == 0u &&
               kUbPackRing % kBlock == 0u);
 static_assert(kLandSlotBytes % kBlock == 0u && kPackSlotBytes % kBlock == 0u);
 static_assert(kLandSlotBytes % 256u != 0u && kPackSlotBytes % 256u != 0u);
 static_assert(kArenaEnd + turboquant_wave::kReadPadBytes <= turboquant_wave::kUbWindow);
-static_assert(kUbInvSeed + turboquant_wave::kReadPadBytes <= turboquant_wave::kUbWindow);
+static_assert(kUbPad2 + turboquant_wave::kReadPadBytes <= turboquant_wave::kUbWindow);
 static_assert(kPackedBytes % kBlock == 0u && kScaleFloats * 4u % kBlock == 0u);
 #if TURBOQUANT_INGRESS_NZ
 static_assert(kUbNzTmp % kBlock == 0u && kUbNzSrc % kBlock == 0u && kUbWoven % kBlock == 0u);
@@ -355,7 +356,6 @@ struct VectorState {
     Offset value_scale;
     std::uint32_t head_scale;
 
-    std::uint32_t quant_mode;
     float inv_sqrt_len;
 };
 
@@ -388,31 +388,6 @@ __aicore__ inline FrozenStripAddr CalculateStripAddr(__gm__ const std::int32_t* 
 template <class T>
 __aicore__ inline AscendC::LocalTensor<T> View(std::uint32_t base, std::uint32_t count) {
     return AscendC::LocalTensor<T>(kUb, base, count);
-}
-
-template <std::uint32_t N, std::uint32_t SrcPitch, std::uint32_t DstPitch, std::uint32_t... Cs>
-__aicore__ inline void KeyFoldEmit(const AscendC::LocalTensor<float>& dst,
-                                   const AscendC::LocalTensor<float>& src,
-                                   std::integer_sequence<std::uint32_t, Cs...>) {
-    constexpr std::uint32_t half = N / 2u;
-    constexpr std::int32_t mask = static_cast<std::int32_t>(half > 64u ? 64u : half);
-    AscendC::BinaryRepeatParams rp;
-    rp.dstBlkStride = 1; rp.src0BlkStride = 1; rp.src1BlkStride = 1;
-    rp.dstRepStride = static_cast<std::uint8_t>(DstPitch / kLanesPerBlock);
-    rp.src0RepStride = static_cast<std::uint8_t>(SrcPitch / kLanesPerBlock);
-    rp.src1RepStride = rp.src0RepStride;
-    (AscendC::Max<float>(dst[Cs * mask], src[Cs * mask], src[half + Cs * mask], mask, static_cast<std::uint8_t>(kTokens), rp), ...);
-}
-
-template <std::uint32_t N, std::uint32_t SrcPitch, std::uint32_t DstPitch>
-__aicore__ inline void KeyFold(const AscendC::LocalTensor<float>& dst, const AscendC::LocalTensor<float>& src) {
-    constexpr std::uint32_t half = N / 2u;
-    KeyFoldEmit<N, SrcPitch, DstPitch>(dst, src, std::make_integer_sequence<std::uint32_t, half / 64u>{});
-}
-
-template <std::uint32_t... Steps>
-__aicore__ inline void ValueFoldEmit(const AscendC::LocalTensor<float>& buf, std::integer_sequence<std::uint32_t, Steps...>) {
-    (AscendC::Max(buf, buf, buf[kPanel >> (Steps + 1u)], static_cast<std::int32_t>(kPanel >> (Steps + 1u))), ...);
 }
 
 template <std::uint32_t... Steps>
@@ -516,12 +491,10 @@ public:
 
     __aicore__ inline void InitVector(__gm__ std::int8_t* key_cache, __gm__ std::int8_t* value_cache,
                                       __gm__ float* scale_cache, std::uint32_t block_size,
-                                      std::uint32_t head_size, float inv_sqrt_len,
-                                      std::uint32_t quant_mode) {
+                                      std::uint32_t head_size, float inv_sqrt_len) {
         vector_.key_cache.SetGlobalBuffer(key_cache);
         vector_.value_cache.SetGlobalBuffer(value_cache);
         vector_.scale_cache.SetGlobalBuffer(scale_cache);
-        vector_.quant_mode = quant_mode;
 #if TURBOQUANT_INGRESS_NZ
 
         (void)block_size;
@@ -671,8 +644,8 @@ public:
                       "the Lloyd-Max binning scratch must fit the fold and half buffers");
         auto cast = View<float>(kUbCast, kPanel);
         auto work = View<float>(kUbWork, kPanel);
-        auto sumsq = View<float>(kUbAbsMax, kScaleFloats);
-        auto sigma = View<float>(kUbPow, kScaleFloats);
+        auto sumsq = View<float>(kUbSumsq, kScaleFloats);
+        auto sigma = View<float>(kUbSigma, kScaleFloats);
         auto invn = View<float>(kUbInv, kScaleFloats);
         auto quant = View<std::int32_t>(kUbCast, kPanel);
 
@@ -685,7 +658,7 @@ public:
                                 static_cast<std::uint16_t>(kTokens));
             AscendC::PipeBarrier<PIPE_V>();
 
-            auto gather_offsets = View<std::int32_t>(kUbExpBits, kScaleFloats);
+            auto gather_offsets = View<std::int32_t>(kUbGatherOffsets, kScaleFloats);
             AscendC::ArithProgression(gather_offsets, 0, 32, static_cast<std::int32_t>(kTokens));
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Gather(sumsq, f64, gather_offsets.ReinterpretCast<std::uint32_t>(), 0u,
@@ -755,7 +728,6 @@ public:
         constexpr std::int32_t all = static_cast<std::int32_t>(kPanel);
         auto landing = View<float>(kLandBase<land>, kPanel);
         auto cast = View<float>(kUbCast, kPanel);
-        auto work = View<float>(kUbWork, kPanel);
 
         AscendC::CrossCoreWaitFlag<2, kSync2AivWait>(kSync2PanelReady);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(kEvtRendezvous);
@@ -769,74 +741,8 @@ public:
         auto staged = View<half>(kUbHalf, kPanel);
         auto packed = View<std::int8_t>(kPackBase<pack>, kPackedBytes);
 
-        auto pow_two = View<float>(kUbPow, kScaleFloats);
-        if (vector_.quant_mode == 0u) {
-            auto abs_max = View<float>(kUbAbsMax, kScaleFloats);
-            auto one = View<float>(kUbOne, kScaleFloats);
-            AscendC::Abs(work, cast, all);
-            if constexpr (kIsKey<PHASE>) {
-                auto f128 = View<float>(kUbFold128, kTokens * 128u);
-                auto f64 = View<float>(kUbFold64, kTokens * 64u);
-                auto f8 = View<float>(kUbFold8, kTokens * 8u);
-                KeyFold<256u, 256u, 128u>(f128, work);
-                KeyFold<128u, 128u, 64u>(f64, f128);
-                AscendC::BlockReduceMax<float>(f8, f64, static_cast<std::uint8_t>(kTokens), 64, 1, 1, 8);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::BlockReduceMax<float>(abs_max, f8, 2, 64, 1, 1, 8);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Max(abs_max, abs_max, one, static_cast<std::int32_t>(kScaleFloats));
-            } else {
-                ValueFoldEmit(work, std::make_integer_sequence<std::uint32_t, 8u>{});
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Max(abs_max, work, one, static_cast<std::int32_t>(kScaleFloats));
-            }
-
-            auto exp_bits = View<std::int32_t>(kUbExpBits, kScaleFloats);
-            auto exp_mask = View<std::int32_t>(kUbExpMask, kScaleFloats);
-            auto inv_seed = View<std::int32_t>(kUbInvSeed, kScaleFloats);
-            auto pow_bits = View<std::int32_t>(kUbPow, kScaleFloats);
-            auto inv_bits = View<std::int32_t>(kUbInv, kScaleFloats);
-            auto inv = View<float>(kUbInv, kScaleFloats);
-            constexpr std::int32_t lanes = static_cast<std::int32_t>(kScaleFloats);
-
-            AscendC::And(exp_bits, abs_max.template ReinterpretCast<std::int32_t>(), exp_mask, lanes);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Adds(pow_bits, exp_bits, static_cast<std::int32_t>(-0x01000000), lanes);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Sub(inv_bits, inv_seed, pow_bits, lanes);
-
-            AscendC::BinaryRepeatParams bc;
-            bc.dstBlkStride = 1; bc.src0BlkStride = 1; bc.dstRepStride = 8; bc.src0RepStride = 8;
-            if constexpr (kIsKey<PHASE>) {
-                auto inv_bcast = View<float>(kUbInvBcast, kTokens * kLanesPerBlock);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Brcb(inv_bcast, inv, 2, {1, 8});
-                AscendC::PipeBarrier<PIPE_V>();
-                bc.src1BlkStride = 0; bc.src1RepStride = 1;
-                bc.dstRepStride = static_cast<std::uint8_t>(kHeadSize / kLanesPerBlock);
-                bc.src0RepStride = bc.dstRepStride;
-                KeyQuantiseEmit(work, cast, inv_bcast, bc, std::make_integer_sequence<std::uint32_t, kHeadSize / 64u>{});
-            } else {
-                auto inv_rep = View<float>(kUbInvRep, 4u * kScaleFloats);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(inv_rep, inv, 1.0f, lanes);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(inv_rep[kScaleFloats], inv_rep, 1.0f, lanes);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(inv_rep[2u * kScaleFloats], inv_rep, 1.0f, static_cast<std::int32_t>(2u * kScaleFloats));
-                AscendC::PipeBarrier<PIPE_V>();
-                bc.src1BlkStride = 1; bc.src1RepStride = 0;
-                AscendC::Mul<float>(work, cast, inv_rep, 64, static_cast<std::uint8_t>(kPanel / 64u), bc);
-            }
-
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mins(work, work, 7.0f, all);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(quant, work, AscendC::RoundMode::CAST_RINT, kPanel);
-        } else {
-
-            LloydMaxQuantisePanel<PHASE>();
-        }
+        auto sigma = View<float>(kUbSigma, kScaleFloats);
+        LloydMaxQuantisePanel<PHASE>();
 #if TURBOQUANT_INGRESS_NZ
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(staged, quant, AscendC::RoundMode::CAST_RINT, kPanel);
@@ -859,7 +765,7 @@ public:
         AscendC::Cast(nibbles, woven, AscendC::RoundMode::CAST_RINT, kPanel);
 
         auto slab = View<float>(kScaleBase<pack>, kNzScaleSlabFloats);
-        AscendC::Brcb(slab, pow_two, static_cast<std::uint8_t>(kTokens / kLanesPerBlock),
+        AscendC::Brcb(slab, sigma, static_cast<std::uint8_t>(kTokens / kLanesPerBlock),
                       {1, static_cast<std::uint16_t>(kLanesPerBlock)});
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Muls(slab, slab, vector_.inv_sqrt_len,
@@ -873,7 +779,7 @@ public:
         auto nibbles = packed.template ReinterpretCast<AscendC::int4b_t>();
         AscendC::Cast(nibbles, staged, AscendC::RoundMode::CAST_RINT, kPanel);
         auto scale = View<float>(kScaleBase<pack>, kScaleFloats);
-        AscendC::Muls(scale, pow_two, vector_.inv_sqrt_len,
+        AscendC::Muls(scale, sigma, vector_.inv_sqrt_len,
                       static_cast<std::int32_t>(kScaleFloats));
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(pack_evt);
 #endif
@@ -1014,11 +920,6 @@ public:
     template <std::uint32_t Core>
     __aicore__ inline void ExecuteVector(__gm__ const std::int32_t* slot_mapping, std::uint32_t num_kv_heads,
                                          std::uint32_t block_size, std::uint32_t num_blocks, std::uint32_t strips) {
-        AscendC::Duplicate(View<float>(kUbOne, kScaleFloats), 1.0f, static_cast<std::int32_t>(kScaleFloats));
-        AscendC::Duplicate(View<std::int32_t>(kUbExpMask, kScaleFloats), static_cast<std::int32_t>(0x7F800000), static_cast<std::int32_t>(kScaleFloats));
-        AscendC::Duplicate(View<std::int32_t>(kUbInvSeed, kScaleFloats), static_cast<std::int32_t>(0x7F000000), static_cast<std::int32_t>(kScaleFloats));
-        AscendC::PipeBarrier<PIPE_V>();
-
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(1);
         AscendC::CrossCoreSetFlag<2, kSync2AivAnnounce>(kSync2PanelFreePrime);
@@ -1104,7 +1005,7 @@ __aicore__ inline void KernelBody(
     const uint32_t strips = turboquant_wave::StripsPerBlock(tokensPerCore);
     if (strips == 0u) return;
 
-    if (quantMode > 1u) return;
+    if (quantMode != vllm_ascend::turboquant::kLm4QuantMode) return;
 
     AscendC::InitSocState();
 
@@ -1127,7 +1028,7 @@ __aicore__ inline void KernelBody(
         op.InitCube(key, value, numKvHeads, headSize);
         op.ExecuteCube(strips, tables);
     } else {
-        op.InitVector(keyCache, valueCache, scaleCache, blockSize, headSize, invSqrtLen, quantMode);
+        op.InitVector(keyCache, valueCache, scaleCache, blockSize, headSize, invSqrtLen);
         if (AscendC::GetSubBlockIdx() == 0) {
             op.template ExecuteVector<0>(slotMapping, numKvHeads, blockSize, numBlocks, strips);
         } else {

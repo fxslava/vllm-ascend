@@ -71,7 +71,7 @@ constexpr uint32_t kPipelinePhases =
     kCubePipelineSlots * kCubeScoreWindows / PipelineGcd(kCubePipelineSlots, kCubeScoreWindows);
 
 template <TurboQuantMode MODE, typename scalar_t, bool PRE_ROTATED = true,
-          DecodeUnpack UNPACK = DecodeUnpack::kNative>
+          DecodeUnpack UNPACK = DecodeUnpack::kLloydMaxLut>
 class TurboQuantFusedDecodeOpt {
 public:
     static constexpr uint32_t kSlots = kCubePipelineSlots;
@@ -377,22 +377,11 @@ private:
 
                 vector_.BeginArgmaxProbe(heads);
             }
-            constexpr uint32_t pairRows = ascend_micro::kRegisterSoftmaxHeads * kVectorSubcoresPerBlock;
-            const bool paired = MODE == TurboQuantMode::KV4_FP8 && UNPACK == DecodeUnpack::kNative &&
-                heads.rows == pairRows && task.numTiles >= 2;
             if ASCEND_IS_AIV {
-                if (paired) {
-                    RunVectorPaired(task, heads);
-                } else {
-                    RunVectorPipeline(task, heads);
-                }
+                RunVectorPipeline(task, heads);
             }
             if ASCEND_IS_AIC {
-                if (paired) {
-                    RunCubePaired(task, heads.rows);
-                } else {
-                    RunCubePipeline(task, heads.rows);
-                }
+                RunCubePipeline(task, heads.rows);
             }
         } else {
             if ASCEND_IS_AIV {
@@ -467,105 +456,6 @@ private:
 
         return static_cast<uint32_t>(blockTableGm_.GetValue(
             static_cast<uint64_t>(task.token) * maxBlocksPerSeq_ + blockCacheBase_ + page));
-    }
-
-    __aicore__ inline void RunCubePaired(const PipelineTask &task, const uint32_t rows)
-    {
-        CubeScores<0, 2>(rows);
-        CubeScores<1, 2>(rows);
-        uint32_t first = 0;
-        for (; task.numTiles - first >= 2; first += 2) {
-            const uint32_t remaining = task.numTiles - first;
-            CubeContext<0, 2>(rows);
-            if (remaining > 2) {
-                ReleaseCubeSlot<0, 2>();
-                CubeScores<0, 2>(rows);
-            }
-            CubeContext<1, 2>(rows);
-            if (remaining > 3) {
-                ReleaseCubeSlot<1, 2>();
-                CubeScores<1, 2>(rows);
-            }
-        }
-        if (first < task.numTiles) {
-            CubeContext<0, 2>(rows);
-        }
-    }
-
-    __aicore__ inline void PrepareDepthTwoScorePair(PipelineTask &task)
-    {
-        const uint32_t first = task.consumeTile;
-        const uint32_t second = first + 1;
-        const uint32_t firstAbsolute = task.tileOrigin + first;
-        const uint32_t secondAbsolute = task.tileOrigin + second;
-        const uint32_t firstPage = task.blockStart + (firstAbsolute >> task.pageShift);
-        const uint32_t secondPage = task.blockStart + (secondAbsolute >> task.pageShift);
-        const uint32_t firstContext = (firstPage << blockSizeShift_) +
-            ((firstAbsolute & task.pageMask) << fd::kDecodeTileRowsShift);
-        const uint32_t secondContext = (secondPage << blockSizeShift_) +
-            ((secondAbsolute & task.pageMask) << fd::kDecodeTileRowsShift);
-        AscendC::CrossCoreWaitFlag(static_cast<uint16_t>(kOptFlagScoresReady));
-        vector_.template PreparePairLogits<0>();
-        AscendC::CrossCoreWaitFlag(static_cast<uint16_t>(kOptFlagScoresReady + 1));
-        vector_.template PreparePairLogits<1>();
-        const uint32_t secondValid = second == task.lastTile ? task.lastValid : kCubeTileRows;
-        vector_.ComputePreparedSoftmaxPair(firstContext, firstPage, secondContext, secondPage, secondValid);
-    }
-
-    template <uint32_t SLOT>
-    __aicore__ inline void ReadDepthTwoPacked(const PipelineTask &task)
-    {
-        static_assert(SLOT < 2);
-        const uint32_t absolute = task.tileOrigin + task.readTile + SLOT;
-        vector_.template ReadTileToSlot<true, false>(TilePhysical(task, absolute),
-            (absolute & task.pageMask) << fd::kDecodeTileRowsShift, task.kvHead, SLOT);
-    }
-
-    template <uint32_t SLOT>
-    __aicore__ inline void ReplayDepthTwoSlot(PipelineTask &task, const TurboQuantTaskHeads &heads,
-                                               const bool refill)
-    {
-        VectorSoftmax<SLOT, 2, true>(task, heads);
-        vector_.ComputePreparedAccumulatorDecay(heads, SLOT);
-        VectorAccumulate<SLOT>(heads);
-        if (refill) {
-            AscendC::CrossCoreWaitFlag(static_cast<uint16_t>(kOptFlagSlotFree + SLOT));
-            StageToL1(task, SLOT);
-        }
-    }
-
-    __aicore__ inline void RunVectorPaired(PipelineTask &task, const TurboQuantTaskHeads &heads)
-    {
-        StageToL1(task, 0);
-        StageToL1(task, 1);
-        while (task.numTiles - task.consumeTile >= 2) {
-            const uint32_t remaining = task.numTiles - task.consumeTile;
-            const bool refillFirst = remaining > 2;
-            const bool refillSecond = remaining > 3;
-
-            if (refillFirst) {
-                ReadDepthTwoPacked<0>(task);
-            }
-            if (refillSecond) {
-                ReadDepthTwoPacked<1>(task);
-            }
-            PrepareDepthTwoScorePair(task);
-            if (refillFirst) {
-                SyncVectorToMte2();
-                ReadPipelineTile<0, 2, false, true>(task);
-                if (refillSecond) {
-                    ReadPipelineTile<1, 2, false, true>(task);
-                }
-            }
-            ReplayDepthTwoSlot<0>(task, heads, refillFirst);
-            ReplayDepthTwoSlot<1>(task, heads, refillSecond);
-        }
-        if (task.consumeTile < task.numTiles) {
-
-            VectorSoftmax<0, 2>(task, heads);
-            vector_.ComputeAccumulatorDecay(heads);
-            VectorAccumulate(heads);
-        }
     }
 
     __aicore__ inline void RunCubeShortPipeline(PipelineTask &, const uint32_t rows,
@@ -941,8 +831,6 @@ static_assert(!ascend_micro::fused_decode_opt::valid_launch(1, 1, 16, 1, 256, 12
         ASCEND_TQ_FUSED_DECODE_OPT_RAW_QUERY_BODY(MODE, TYPE, UNPACK)                                                \
     }
 
-ASCEND_TQ_DECLARE_MM_FUSED_DECODE_OPT(turboquant_mm_fused_decode_opt_kv4fp8_bf16, TurboQuantMode::KV4_FP8, bfloat16_t, DecodeUnpack::kNative)
-ASCEND_TQ_DECLARE_MM_FUSED_DECODE_OPT_RAW_QUERY(turboquant_mm_fused_decode_opt_raw_query_kv4fp8_bf16, TurboQuantMode::KV4_FP8, bfloat16_t, DecodeUnpack::kNative)
 
 ASCEND_TQ_DECLARE_MM_FUSED_DECODE_OPT(turboquant_mm_fused_decode_opt_kv4fp8_bf16_lm, TurboQuantMode::KV4_FP8, bfloat16_t, DecodeUnpack::kLloydMaxLut)
 ASCEND_TQ_DECLARE_MM_FUSED_DECODE_OPT_RAW_QUERY(turboquant_mm_fused_decode_opt_raw_query_kv4fp8_bf16_lm, TurboQuantMode::KV4_FP8, bfloat16_t, DecodeUnpack::kLloydMaxLut)
@@ -1024,26 +912,16 @@ void turboquant_mm_fused_decode_opt_impl(int32_t mode, AscendType type, void *st
         return;
     }
 
-    if (decodeUnpack != static_cast<uint32_t>(turboquant::DecodeUnpack::kNative) &&
-        decodeUnpack != static_cast<uint32_t>(turboquant::DecodeUnpack::kLloydMaxLut))
+    if (decodeUnpack != static_cast<uint32_t>(turboquant::DecodeUnpack::kLloydMaxLut))
         throw std::invalid_argument("fused decode launch with an unpack variant no kernel declares");
 
     if (type == AscendType::BF16) {
-        if (decodeUnpack == static_cast<uint32_t>(turboquant::DecodeUnpack::kLloydMaxLut)) {
-            turboquant_mm_fused_decode_opt_kv4fp8_bf16_lm<<<blockDim, nullptr, stream>>>(
-                AsGmAddr(queryRot), AsGmAddr(keyCache), AsGmAddr(valueCache), AsGmAddr(scaleCache),
-                AsGmAddr(blockTables), AsGmAddr(contextLens), AsGmAddr(modeTables), AsGmAddr(workspace),
-                AsGmAddr(output), AsGmAddr(tiling), numTokens, numHeads, numKvHeads, headSize, blockSize,
-                maxBlocksPerSeq, numSplits, headsPerTask, tasksPerBlock, reduceTasksPerBlock,
-                fusedContextLimit, scale, invSqrtLen, numBlocks);
-        } else {
-            turboquant_mm_fused_decode_opt_kv4fp8_bf16<<<blockDim, nullptr, stream>>>(
-                AsGmAddr(queryRot), AsGmAddr(keyCache), AsGmAddr(valueCache), AsGmAddr(scaleCache),
-                AsGmAddr(blockTables), AsGmAddr(contextLens), AsGmAddr(modeTables), AsGmAddr(workspace),
-                AsGmAddr(output), AsGmAddr(tiling), numTokens, numHeads, numKvHeads, headSize, blockSize,
-                maxBlocksPerSeq, numSplits, headsPerTask, tasksPerBlock, reduceTasksPerBlock,
-                fusedContextLimit, scale, invSqrtLen, numBlocks);
-        }
+        turboquant_mm_fused_decode_opt_kv4fp8_bf16_lm<<<blockDim, nullptr, stream>>>(
+            AsGmAddr(queryRot), AsGmAddr(keyCache), AsGmAddr(valueCache), AsGmAddr(scaleCache),
+            AsGmAddr(blockTables), AsGmAddr(contextLens), AsGmAddr(modeTables), AsGmAddr(workspace),
+            AsGmAddr(output), AsGmAddr(tiling), numTokens, numHeads, numKvHeads, headSize, blockSize,
+            maxBlocksPerSeq, numSplits, headsPerTask, tasksPerBlock, reduceTasksPerBlock,
+            fusedContextLimit, scale, invSqrtLen, numBlocks);
     }
 }
 
@@ -1072,30 +950,18 @@ void turboquant_mm_fused_decode_opt_raw_query_impl(
         return;
     }
 
-    if (decodeUnpack != static_cast<uint32_t>(turboquant::DecodeUnpack::kNative) &&
-        decodeUnpack != static_cast<uint32_t>(turboquant::DecodeUnpack::kLloydMaxLut))
+    if (decodeUnpack != static_cast<uint32_t>(turboquant::DecodeUnpack::kLloydMaxLut))
         throw std::invalid_argument("fused decode launch with an unpack variant no kernel declares");
 
     if (type == AscendType::BF16) {
-        if (decodeUnpack == static_cast<uint32_t>(turboquant::DecodeUnpack::kLloydMaxLut)) {
-            turboquant_mm_fused_decode_opt_raw_query_kv4fp8_bf16_lm<<<blockDim, nullptr, stream>>>(
-                AsGmAddr(query), AsGmAddr(piSigns), AsGmAddr(rotTables), AsGmAddr(h16), AsGmAddr(gate),
-                AsGmAddr(queryRot), AsGmAddr(keyCache), AsGmAddr(valueCache), AsGmAddr(scaleCache),
-                AsGmAddr(blockTables), AsGmAddr(contextLens), AsGmAddr(modeTables), AsGmAddr(workspace),
-                AsGmAddr(output), AsGmAddr(tiling), numTokens, numHeads, numKvHeads, headSize,
-                blockSize, maxBlocksPerSeq, numSplits, headsPerTask, tasksPerBlock, reduceTasksPerBlock,
-                prologueVectorsPerBlock, prologueCubeChunkVectors, outputStage, fusedContextLimit, scale,
-                invSqrtLen, numBlocks);
-        } else {
-            turboquant_mm_fused_decode_opt_raw_query_kv4fp8_bf16<<<blockDim, nullptr, stream>>>(
-                AsGmAddr(query), AsGmAddr(piSigns), AsGmAddr(rotTables), AsGmAddr(h16), AsGmAddr(gate),
-                AsGmAddr(queryRot), AsGmAddr(keyCache), AsGmAddr(valueCache), AsGmAddr(scaleCache),
-                AsGmAddr(blockTables), AsGmAddr(contextLens), AsGmAddr(modeTables), AsGmAddr(workspace),
-                AsGmAddr(output), AsGmAddr(tiling), numTokens, numHeads, numKvHeads, headSize,
-                blockSize, maxBlocksPerSeq, numSplits, headsPerTask, tasksPerBlock, reduceTasksPerBlock,
-                prologueVectorsPerBlock, prologueCubeChunkVectors, outputStage, fusedContextLimit, scale,
-                invSqrtLen, numBlocks);
-        }
+        turboquant_mm_fused_decode_opt_raw_query_kv4fp8_bf16_lm<<<blockDim, nullptr, stream>>>(
+            AsGmAddr(query), AsGmAddr(piSigns), AsGmAddr(rotTables), AsGmAddr(h16), AsGmAddr(gate),
+            AsGmAddr(queryRot), AsGmAddr(keyCache), AsGmAddr(valueCache), AsGmAddr(scaleCache),
+            AsGmAddr(blockTables), AsGmAddr(contextLens), AsGmAddr(modeTables), AsGmAddr(workspace),
+            AsGmAddr(output), AsGmAddr(tiling), numTokens, numHeads, numKvHeads, headSize,
+            blockSize, maxBlocksPerSeq, numSplits, headsPerTask, tasksPerBlock, reduceTasksPerBlock,
+            prologueVectorsPerBlock, prologueCubeChunkVectors, outputStage, fusedContextLimit, scale,
+            invSqrtLen, numBlocks);
     }
 }
 
