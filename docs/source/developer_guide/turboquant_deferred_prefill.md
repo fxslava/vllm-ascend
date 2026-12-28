@@ -46,8 +46,10 @@ before translating the profiled or explicitly configured KV budget to scheduler 
 The temporary backing has a fixed address and never contributes to a scheduler block's stride.
 For full-retention LM4 and E8 on a single pipeline stage, local layer- and block-compact layouts can store
 only the compressed planes, including scales. Scheduler padding and kernel page numbering stay unchanged.
-Compatible recurrent groups with identical state specs share storage by layer ordinal and global block ID.
-Their storage is always separate from attention. This policy also applies when deferred prefill is disabled.
+Eligible GDN layers have a private state row per configured request and a null row.
+Other compatible recurrent groups with identical specs share storage by layer ordinal and global block ID.
+See [TurboQuant recurrent storage](turboquant_recurrent_storage.md) for sizing and limitations.
+Recurrent storage stays separate from attention. This policy also applies when deferred prefill is disabled.
 It preserves the existing E8 precision rings and does not enable KV transfer or BNSD attention.
 
 A larger prefill pool reduces available persistent
