@@ -9,6 +9,7 @@ import msgspec
 
 from vllm_ascend import envs
 
+TURBOQUANT_LM4_QUANT_MODE = 1
 TURBOQUANT_CACHE_DTYPE = "turboquant_4bit_nc"
 TURBOQUANT_KV_CACHE_DTYPE = "int4_per_token_head"
 
@@ -25,16 +26,20 @@ def is_turboquant(vllm_config: Any) -> bool:
 @dataclass(frozen=True)
 class LaunchConfig:
     enabled: bool
-    quant_mode: int
+    requested_mode: int | None
     kernel_stages: str
     ops_namespace: str
     fia_version: str
+
+    @property
+    def quant_mode(self) -> int:
+        return self.requested_mode if self.requested_mode is not None else TURBOQUANT_LM4_QUANT_MODE
 
     @classmethod
     def from_env(cls) -> "LaunchConfig":
         return cls(
             envs.ENABLE_TURBOQUANT,
-            envs.TURBOQUANT_QUANT_MODE,
+            envs.VLLM_ASCEND_TURBOQUANT_QUANT_MODE,
             envs.TURBOQUANT_KERNEL_STAGES,
             envs.TURBOQUANT_OPS_NAMESPACE,
             envs.TURBOQUANT_FIA_VERSION.strip().lower(),
@@ -126,5 +131,4 @@ def turboquant_enabled(vllm_config: Any = None) -> bool:
 
 
 def turboquant_quant_mode(config: Any = None) -> int:
-    launch = _launch(config)
-    return launch.quant_mode if launch is not None else envs.TURBOQUANT_QUANT_MODE
+    return resolve_launch(config).quant_mode

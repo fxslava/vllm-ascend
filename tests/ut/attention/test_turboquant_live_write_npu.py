@@ -123,7 +123,7 @@ def _activations(tokens, seed):
 
 
 def _compare(actual, expected, *, writer_reference=False, poison_mask=None):
-    budget = int(writer_reference and _backend().TURBOQUANT_QUANT_MODE == 1)
+    budget = int(writer_reference and _backend().TurboQuantOpsConfig().quant_mode == 1)
     _helpers().assert_cache_equal(actual, expected, scale_max_ulps=budget, poison_mask=poison_mask)
 
 

@@ -353,8 +353,7 @@ def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch, token
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
     worker.get_kv_cache_spec = lambda: {g.layer_names[0]: g.kv_cache_spec for g in groups}
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     deferred_bytes = 20 * 2**20 if tokens else 0
     worker.vllm_config = SimpleNamespace(
         additional_config={"turboquant_deferred_prefill_tokens": tokens},

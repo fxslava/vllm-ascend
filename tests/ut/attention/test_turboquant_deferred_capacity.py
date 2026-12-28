@@ -13,8 +13,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import bind_plan,
 @pytest.fixture
 def engine(monkeypatch):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
     return SimpleNamespace(
         additional_config={},
@@ -81,7 +80,7 @@ def test_deferred_requires_supported_policy(engine, monkeypatch):
     with pytest.raises(ValueError, match="sliding precision"):
         validate_gqa(engine)
     engine.additional_config.pop("swa_sink_prefill")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "UNIFORM")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "UNIFORM")
     with pytest.raises(ValueError, match="LM4 or E8"):
         validate_gqa(engine)
 

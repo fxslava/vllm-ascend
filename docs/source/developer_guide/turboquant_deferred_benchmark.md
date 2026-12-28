@@ -17,9 +17,9 @@ Run this setup in the shell that will launch the probe or server.
 ```bash
 set -eo pipefail
 export ENABLE_TURBOQUANT=1
-unset VLLM_ASCEND_TURBOQUANT_QUANT_MODE TURBOQUANT_OPS_NAMESPACE
+unset TURBOQUANT_OPS_NAMESPACE
 select_codec() {
-    export TURBOQUANT_QUANT_MODE="$1"
+    export VLLM_ASCEND_TURBOQUANT_QUANT_MODE="$1"
     case "$1" in
         LM4) export TURBOQUANT_KERNEL_STAGES=reshape_and_cache,scatter,decode ;;
         E8) export TURBOQUANT_KERNEL_STAGES=scatter,decode ;;

@@ -36,8 +36,7 @@ NUM_BLOCKS = 3
 
 def _setup(monkeypatch, codec, window, kv_heads=1):
     monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", codec)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", codec)
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
     monkeypatch.setattr(turboquant_v1, "_stream_is_capturing", lambda: False)
     monkeypatch.setattr(turboquant_ops, "_stream_is_capturing", lambda: False)

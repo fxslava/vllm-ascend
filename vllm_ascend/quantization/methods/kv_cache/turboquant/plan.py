@@ -25,6 +25,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_PACK_FACTOR,
 )
 from vllm_ascend.quantization.turboquant_launch import (
+    TURBOQUANT_LM4_QUANT_MODE,
     LaunchConfig,
     bound_plan,
     current_engine,
@@ -37,8 +38,7 @@ from vllm_ascend.quantization.turboquant_launch import (
 
 
 class GQACodec(IntEnum):
-    UNIFORM = 0
-    LM4 = 1
+    LM4 = TURBOQUANT_LM4_QUANT_MODE
     E8 = TURBOQUANT_E8_QUANT_MODE
 
 
@@ -118,8 +118,10 @@ class TurboQuantPlan:
         if type(self.deferred_prefill_tokens) is not int or self.deferred_prefill_tokens < 0:
             raise ValueError("additional_config.turboquant_deferred_prefill_tokens must be a nonnegative integer")
         if self.deferred_prefill_tokens:
-            if not self.gqa.enabled or self.gqa.codec not in (GQACodec.LM4, GQACodec.E8):
-                raise ValueError("Deferred prefill requires ENABLE_TURBOQUANT=1 and TURBOQUANT_QUANT_MODE=LM4 or E8")
+            if not self.gqa.enabled:
+                raise ValueError(
+                    "Deferred prefill requires ENABLE_TURBOQUANT=1 and VLLM_ASCEND_TURBOQUANT_QUANT_MODE=LM4 or E8"
+                )
             if self.gqa.retention not in (Retention.FULL, Retention.PRECISION):
                 raise ValueError("Deferred prefill supports full attention or a sliding precision window only")
 
@@ -237,8 +239,10 @@ def validate_gqa(vllm_config: Any) -> None:
     if not policy.enabled:
         if hybrid:
             raise ValueError("additional_config.turboquant_hybrid requires TurboQuant attention to be enabled")
-        if mode != 0:
-            raise ValueError("TURBOQUANT_QUANT_MODE selects a TurboQuant codebook; also export ENABLE_TURBOQUANT=1")
+        if resolve_launch(vllm_config).requested_mode is not None:
+            raise ValueError(
+                "VLLM_ASCEND_TURBOQUANT_QUANT_MODE selects a TurboQuant codebook; also export ENABLE_TURBOQUANT=1"
+            )
         return
 
     validate_speculation(vllm_config)
@@ -268,7 +272,7 @@ def validate_gqa(vllm_config: Any) -> None:
     if cache_dtype != "auto":
         raise ValueError(
             f"TurboQuant selects its own {turboquant_mode_name(mode)} cache representation; "
-            "pass --kv-cache-dtype auto and select the codebook with TURBOQUANT_QUANT_MODE. "
+            "pass --kv-cache-dtype auto and select the codebook with VLLM_ASCEND_TURBOQUANT_QUANT_MODE. "
             f"Got --kv-cache-dtype {cache_dtype}."
         )
 

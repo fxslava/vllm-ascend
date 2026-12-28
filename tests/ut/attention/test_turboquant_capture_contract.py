@@ -27,8 +27,8 @@ from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
+    LM4_DECODE_UNPACK,
     TURBOQUANT_DECODE_SPLITS,
-    TURBOQUANT_DECODE_UNPACK,
     TURBOQUANT_FUSED_CONTEXT_LIMIT,
     TURBOQUANT_OP_AIC_CAPACITY,
     TURBOQUANT_STAGE_UNROTATED,
@@ -1221,7 +1221,7 @@ _LAUNCH_ABI: tuple[tuple[str, str, Any], ...] = (
     ("output_stage", "int", TURBOQUANT_STAGE_UNROTATED),
     ("scale", "float", 0.125),
     ("inv_sqrt_len", "float", None),
-    ("decode_unpack", "int", TURBOQUANT_DECODE_UNPACK),
+    ("decode_unpack", "int", LM4_DECODE_UNPACK),
     ("fused_context_limit", "int", TURBOQUANT_FUSED_CONTEXT_LIMIT),
 )
 

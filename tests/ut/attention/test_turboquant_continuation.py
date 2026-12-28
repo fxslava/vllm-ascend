@@ -72,8 +72,7 @@ def _seed_cache(backend, rng):
 @pytest.mark.parametrize("codec,count", [("LM4", 129), ("E8", 3)])
 def test_mixed_continuation_cache_and_attention(monkeypatch, window, codec, count, mode):
     monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", codec)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", codec)
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
     monkeypatch.setattr("vllm_ascend.attention.turboquant_v1._stream_is_capturing", lambda: False)
     notify = Mock()

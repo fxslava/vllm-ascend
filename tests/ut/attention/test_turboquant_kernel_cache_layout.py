@@ -552,10 +552,8 @@ def test_reported_scale_index_60254_is_a_batch_owned_value_scale():
     assert int(mapped_slot) * 8 + lane == index
 
 
-@pytest.mark.parametrize("mode", [0, 1])
-def test_finite_spike_fixture_is_query_aligned_and_zero_live_is_exact(monkeypatch, mode):
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", str(mode))
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+def test_finite_spike_fixture_is_query_aligned_and_zero_live_is_exact(monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     emulator = TurboQuantEmulator(head_size=256, device=CPU)
     golden = make_adapter(value_layout=TurboQuantValueLayout.NZ_TILED)
     cache = make_finite_spike_cache(2, 128, 4, 256, emulator=emulator)
@@ -569,4 +567,4 @@ def test_finite_spike_fixture_is_query_aligned_and_zero_live_is_exact(monkeypatc
     assert ((probability[:, None] * value).abs().amax(dim=-1) > 1).all()
     zeros = torch.zeros_like(scales_v)
     live = golden.dequantize_cache(packed_v, zeros, emulator, torch.float32)
-    assert (live == 0).all(), "zero live scales must give exact zero in both codebooks"
+    assert (live == 0).all(), "zero live scales must give exact zero"

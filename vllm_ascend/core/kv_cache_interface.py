@@ -4,10 +4,9 @@
 import inspect
 from collections.abc import Iterable
 from dataclasses import dataclass, fields, replace
-from typing import Any
+from typing import Any, Self
 
 import torch
-from typing_extensions import Self
 from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
@@ -39,6 +38,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     FixedReserve,
     turboquant_packed_bytes,
 )
+from vllm_ascend.quantization.turboquant_launch import TURBOQUANT_LM4_QUANT_MODE
 
 
 @dataclass(kw_only=True)
@@ -565,7 +565,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
     pack_factor: int = TURBOQUANT_PACK_FACTOR
     num_planes: int = TURBOQUANT_PLANES
     scale_dtype: torch.dtype = TURBOQUANT_SCALE_DTYPE
-    quant_mode: int = 0
+    quant_mode: int = TURBOQUANT_LM4_QUANT_MODE
     uses_swa_sink: bool = False
     swa_sink_checkpoint_pages: int = 0
     precision_window: int = 0
@@ -576,7 +576,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.quant_mode not in (0, 1, TURBOQUANT_E8_QUANT_MODE):
+        if self.quant_mode not in (TURBOQUANT_LM4_QUANT_MODE, TURBOQUANT_E8_QUANT_MODE):
             raise ValueError(f"Invalid TurboQuant quant_mode={self.quant_mode!r}")
         pack_factor = E8_PACK_FACTOR if self.uses_e8 else TURBOQUANT_PACK_FACTOR
         if not isinstance(self.pack_factor, int) or self.pack_factor != pack_factor:
@@ -694,7 +694,7 @@ def turboquant_cache_spec(
     spec: FullAttentionSpec,
     *,
     page_size_padded: int | None = None,
-    quant_mode: int = 0,
+    quant_mode: int = TURBOQUANT_LM4_QUANT_MODE,
     uses_swa_sink: bool = False,
     swa_sink_checkpoint_pages: int = 0,
     precision_window: int = 0,

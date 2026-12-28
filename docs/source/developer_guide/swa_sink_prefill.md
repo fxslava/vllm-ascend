@@ -8,12 +8,24 @@ the attention context.
 
 ## Configuration
 
+Set `ENABLE_TURBOQUANT=1` to enable packed GQA attention. Select the codebook
+with `VLLM_ASCEND_TURBOQUANT_QUANT_MODE`. The accepted values are `LM4` or `1`
+(the default) and `E8` or `2`. Leave the selector unset when compression
+is disabled. Uniform quantization and the INT4 alias have been retired.
+
+Dense attention uses `TURBOQUANT_FIA_VERSION=auto` by default. It tries
+the original fused inference attention API when available and switches to
+v2 after a runtime refusal when retry is permitted. Select `v2` explicitly
+when the runtime exposes the original API but rejects it on Ascend 950,
+especially on paths that cannot retry. Select `v1` to try the original API
+first on a runtime that supports it.
+
 For a compatible hybrid model, select E8 and leave the cache dtype at its
 default of `auto`. Start with the reference implementation.
 
 ```bash
 export ENABLE_TURBOQUANT=1
-export TURBOQUANT_QUANT_MODE=E8
+export VLLM_ASCEND_TURBOQUANT_QUANT_MODE=E8
 export TURBOQUANT_KERNEL_STAGES=none
 vllm serve "$MODEL" --dtype bfloat16 --kv-cache-dtype auto \
     --enforce-eager --no-enable-prefix-caching \

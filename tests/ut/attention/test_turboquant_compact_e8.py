@@ -34,8 +34,7 @@ def register_specs():
 @pytest.mark.parametrize("initial,expected", [(64, 64), (128, 128), (896, 1024), (1024, 1024), (1664, 1024)])
 def test_e8_scheduler_geometry(monkeypatch, initial, expected):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     config = _engine_config()
     config.model_config.get_num_kv_heads = lambda _: 4
     config.additional_config = {"swa_sink_prefill": {"enabled": True, "swa_window": 73}}
@@ -56,8 +55,7 @@ def test_e8_scheduler_geometry(monkeypatch, initial, expected):
 @pytest.mark.parametrize("tokens", [0, 257])
 def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, requests, tokens):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     budget = 20 * 2**20 if tokens else 0
     page = 4 * 2**20
     dense = FullAttentionSpec(block_size=block, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
@@ -232,8 +230,7 @@ def test_qwen_e8_hybrid_planner_bytes(block, pad, required_mib, capacity):
 
 def test_e8_prefill_crosses_scheduler_page_and_reuses_ring(monkeypatch):
     monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
     window, block, history, count = 67, 1024, 1023, 5
     pages = torch.tensor([[2, 0]], dtype=torch.int32)

@@ -1,16 +1,4 @@
-"""CPU tests for the TurboQuant codec and its backend descriptor.
-
-Two properties are pinned here, both of which an innocent-looking edit can
-break without failing anything else:
-
-* the quantiser reads the fp32 exponent field with integer ops only. ``frexp``
-  and ``ldexp`` say the same thing, but neither has an NPU kernel: they fall
-  back to the CPU, a fallback is a device-to-host copy, and that copy aborts an
-  ACL graph capture (``aclrtMemcpy`` 107030). So the test both compares against
-  the ``frexp``/``ldexp`` spelling and forbids calling it.
-* the backend's ``get_name`` is an ``AttentionBackendEnum`` member name that
-  resolves back to this class. vLLM looks a backend up both ways.
-"""
+"""CPU tests for the TurboQuant codec and its backend descriptor."""
 
 import struct
 from unittest.mock import patch
@@ -21,12 +9,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend
 from vllm_ascend.quantization.methods.kv_cache.turboquant import codec as turboquant_codec
-from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator, _exp2_fp32
-from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
-    TURBOQUANT_HEADROOM_BITS,
-    TURBOQUANT_NIBBLE_MAX,
-    TURBOQUANT_NIBBLE_MIN,
-)
+from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 
 HEAD_SIZE = 64
 CPU = torch.device("cpu")
@@ -57,47 +40,6 @@ def emulator() -> TurboQuantEmulator:
     return TurboQuantEmulator(head_size=HEAD_SIZE, device=CPU)
 
 
-def _reference_quantize(emulator: TurboQuantEmulator, rotated: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """The previous spelling of :meth:`TurboQuantEmulator.quantize`, verbatim."""
-    rotated_fp32 = rotated.to(torch.float32)
-    absmax = rotated_fp32.abs().amax(dim=-1, keepdim=True)
-    zero_row = absmax == 0.0
-    _, frexp_exponent = torch.frexp(absmax)
-    exponent = frexp_exponent.to(torch.int32) - 1
-    ones = torch.ones_like(absmax)
-    pow_scale = torch.ldexp(ones, exponent - TURBOQUANT_HEADROOM_BITS)
-    inv_scale = torch.ldexp(ones, TURBOQUANT_HEADROOM_BITS - exponent)
-    codes = torch.round(rotated_fp32 * inv_scale)
-    codes = torch.clamp(codes, TURBOQUANT_NIBBLE_MIN, TURBOQUANT_NIBBLE_MAX)
-    codes = torch.where(zero_row, torch.zeros_like(codes), codes)
-    scales = torch.where(zero_row, ones, pow_scale * emulator.inv_sqrt_len)
-    return codes.to(torch.int8), scales.squeeze(-1)
-
-
-def _panels() -> dict[str, torch.Tensor]:
-    """Rows spanning the normal exponent range, plus every documented branch."""
-    torch.manual_seed(0)
-    return {
-        "randn": torch.randn(97, HEAD_SIZE),
-        "zero_rows": torch.zeros(3, HEAD_SIZE),
-        "powers_of_two": torch.stack([torch.full((HEAD_SIZE,), float(2.0**k)) for k in range(-100, 101, 7)]),
-        "mixed_magnitudes": (torch.randn(64, HEAD_SIZE) * torch.tensor([2.0**k for k in range(-32, 32)]).unsqueeze(1)),
-        "exact_halves": torch.full((5, HEAD_SIZE), 0.5),
-        "smallest_normal": torch.full((2, HEAD_SIZE), float(2.0**-126)),
-        "one_zero_row_among_others": torch.cat([torch.randn(4, HEAD_SIZE), torch.zeros(1, HEAD_SIZE)]),
-    }
-
-
-@pytest.mark.parametrize("name", sorted(_panels()))
-def test_quantize_is_bit_identical_to_the_frexp_spelling(emulator, name):
-    rotated = emulator.rotate(_panels()[name])
-    codes, scales = emulator.quantize_uniform(rotated)
-    expected_codes, expected_scales = _reference_quantize(emulator, rotated)
-    assert torch.equal(codes, expected_codes)
-    assert torch.equal(scales, expected_scales)
-    assert torch.isfinite(scales).all()
-
-
 def test_quantize_calls_neither_frexp_nor_ldexp(emulator):
     """The capture-safety property, not a style preference."""
 
@@ -106,42 +48,9 @@ def test_quantize_calls_neither_frexp_nor_ldexp(emulator):
 
     rotated = emulator.rotate(torch.randn(32, HEAD_SIZE))
     with patch.object(torch, "frexp", refuse), patch.object(torch, "ldexp", refuse):
-        codes, scales = emulator.quantize_uniform(rotated)
+        codes, scales = emulator.quantize(rotated)
     assert codes.dtype == torch.int8
     assert scales.dtype == torch.float32
-
-
-def test_quantize_survives_a_rotation_that_overflows_fp32(emulator):
-    """Garbage in: the scale plane must still hold finite numbers."""
-    overflowed = emulator.rotate(torch.full((2, HEAD_SIZE), float(2.0**125)))
-    assert not torch.isfinite(overflowed).all(), "this case is about the overflow"
-    codes, scales = emulator.quantize_uniform(overflowed)
-    assert torch.isfinite(scales).all()
-    assert bool((codes.to(torch.int32).abs() <= -TURBOQUANT_NIBBLE_MIN).all())
-
-
-def test_quantize_of_a_denormal_row_saturates_instead_of_underflowing(emulator):
-    """A row that small quantises to zero codes; its scale must stay normal."""
-    codes, scales = emulator.quantize_uniform(torch.full((2, HEAD_SIZE), float(2.0**-140)))
-    assert int(codes.abs().sum()) == 0
-    assert torch.isfinite(scales).all()
-    assert bool((scales > 0).all())
-
-
-@pytest.mark.parametrize("exponent", [-126, -64, -1, 0, 1, 23, 64, 127])
-def test_exp2_fp32_is_exact(exponent):
-    built = _exp2_fp32(torch.tensor([exponent], dtype=torch.int32))
-    assert built.dtype == torch.float32
-    assert float(built) == 2.0**exponent
-
-
-def test_exp2_fp32_clamps_to_the_normal_range():
-    """Out of range is clamped, never an infinity, a NaN or a denormal."""
-    built = _exp2_fp32(torch.tensor([-400, -130, 130, 400], dtype=torch.int32))
-    assert torch.isfinite(built).all()
-    assert bool((built > 0).all())
-    assert float(built[0]) == float(built[1]) == 2.0**-126
-    assert float(built[2]) == float(built[3]) == 2.0**127
 
 
 def test_round_trip_reconstructs_the_activation():
@@ -243,18 +152,13 @@ def test_lloyd_max_empty_prefill_keeps_output_shapes():
     assert scales.shape == (0, 4)
 
 
-@pytest.mark.parametrize("mode", [0, 1])
 @pytest.mark.parametrize("fold", ["key", "value"])
-def test_codec_helpers_select_the_active_writer_codebook(mode, fold):
-    emulator = TurboQuantEmulator(head_size=256, device=CPU, quant_mode=mode)
+def test_codec_helpers_select_the_lm4_writer_codebook(fold):
+    emulator = TurboQuantEmulator(head_size=256, device=CPU, quant_mode=1)
     x = torch.randn(3, 4, 256, generator=torch.Generator().manual_seed(18))
     rotated = emulator.rotate(x)
-    if mode == 1:
-        codes, scales = emulator.quantize_lloyd_max(rotated, fold)
-        reconstructed = emulator.dequantize_lloyd_max(codes, scales)
-    else:
-        codes, scales = emulator.quantize_uniform(rotated)
-        reconstructed = emulator.dequantize_uniform(codes, scales)
+    codes, scales = emulator.quantize_lloyd_max(rotated, fold)
+    reconstructed = emulator.dequantize_lloyd_max(codes, scales)
     packed, actual_scales = emulator.encode(x, fold=fold)
     assert torch.equal(packed, emulator.pack(codes))
     assert torch.equal(actual_scales, scales)

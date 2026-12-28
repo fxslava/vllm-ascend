@@ -156,7 +156,7 @@ def turboquant_e8_standalone_supported(config: TurboQuantOpsConfig | None = None
         if required:
             selected = ",".join(sorted(stage.value for stage in config.kernel_stages)) or "none"
             raise ValueError(
-                "Standalone TurboQuant E8 requires TURBOQUANT_QUANT_MODE=E8 and "
+                "Standalone TurboQuant E8 requires VLLM_ASCEND_TURBOQUANT_QUANT_MODE=E8 and "
                 f"TURBOQUANT_KERNEL_STAGES=scatter,decode. Resolved mode={config.quant_mode}, stages={selected}."
             )
         return False

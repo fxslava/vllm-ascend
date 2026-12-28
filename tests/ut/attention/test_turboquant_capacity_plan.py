@@ -139,7 +139,7 @@ def test_non_native_metadata_needs_no_capacity_operator(monkeypatch, stages, hea
     from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
 
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", stages)
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     monkeypatch.setattr(
         AscendAttentionMetadataBuilder, "__init__", lambda self, *args: setattr(self, "max_num_blocks_per_req", 2)
     )

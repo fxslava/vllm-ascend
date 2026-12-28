@@ -40,8 +40,8 @@ from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter, _is_op_re
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
+    LM4_DECODE_UNPACK,
     TURBOQUANT_DECODE_SPLITS,
-    TURBOQUANT_DECODE_UNPACK,
     TURBOQUANT_KERNEL_OPS,
     TURBOQUANT_OP_BUILD_DECODE_TILING,
     TURBOQUANT_OP_FUSED_DECODE,
@@ -51,7 +51,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_OP_RESHAPE_SCATTER,
     TURBOQUANT_OP_ROTATE,
     TURBOQUANT_OP_UNPACK_DEQUANT,
-    TURBOQUANT_QUANT_MODE,
     TURBOQUANT_REGISTERED_OPS,
     TURBOQUANT_STAGE_ROTATED_BASIS,
     TURBOQUANT_STAGE_UNROTATED,
@@ -333,7 +332,7 @@ def test_the_prefill_entry_point_takes_the_batch_writer_abi(
     assert args[7].numel() * args[7].element_size() == 2 * 2 * (HEAD_SIZE // 32) * 32 * 32
     assert torch.equal(args[7].abs().to(torch.float32), torch.ones_like(args[7], dtype=torch.float32))
     assert args[8] == pytest.approx(emulator.inv_sqrt_len)
-    assert args[9] == TURBOQUANT_QUANT_MODE
+    assert args[9] == emulator.quant_mode == 1
     assert torch.equal(caches[0], torch.zeros_like(caches[0]))
 
 
@@ -354,7 +353,7 @@ def test_the_decode_entry_point_takes_the_scatter_writer_abi(
     assert (args[2], args[3], args[4], args[5]) == (*caches, slot_mapping)
     assert torch.equal(args[6], emulator.pi_signs)
     assert args[7] == pytest.approx(emulator.inv_sqrt_len)
-    assert args[8] == TURBOQUANT_QUANT_MODE
+    assert args[8] == emulator.quant_mode == 1
     assert torch.equal(caches[0], torch.zeros_like(caches[0]))
 
 
@@ -831,7 +830,7 @@ def test_fused_decode_passes_the_schema_the_binding_declares(
     assert args[14:19] == (12, NUM_KV_HEADS, TURBOQUANT_DECODE_SPLITS, 6, TURBOQUANT_STAGE_UNROTATED)
     assert args[19] == pytest.approx(0.125)
     assert args[20] == pytest.approx(emulator.inv_sqrt_len)
-    assert args[21] == TURBOQUANT_DECODE_UNPACK
+    assert args[21] == LM4_DECODE_UNPACK
     assert args[22] == fused_context_limit
 
 

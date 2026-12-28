@@ -88,7 +88,7 @@ def make_layer(args, length, device):
     )
     plan = resolve_plan(config)
     if not plan.gqa.enabled or plan.gqa.codec not in (GQACodec.LM4, GQACodec.E8):
-        raise ValueError("Set ENABLE_TURBOQUANT=1 and TURBOQUANT_QUANT_MODE=LM4 or E8")
+        raise ValueError("Set ENABLE_TURBOQUANT=1 and VLLM_ASCEND_TURBOQUANT_QUANT_MODE=LM4 or E8")
     spec = turboquant_cache_spec(
         FullAttentionSpec(block_size=BLOCK, num_kv_heads=KV_HEADS, head_size=HEAD_SIZE, dtype=torch.bfloat16),
         quant_mode=plan.ops.quant_mode,

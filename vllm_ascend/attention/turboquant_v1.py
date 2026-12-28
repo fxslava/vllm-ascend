@@ -48,7 +48,6 @@ from vllm_ascend.attention.turboquant.precision import (
 )
 from vllm_ascend.attention.utils import notify_kv_cache_written
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
-from vllm_ascend.quantization.methods.kv_cache.turboquant import gqa as turboquant_config
 from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import (
     TurboQuantEmulator,
@@ -64,9 +63,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_TILING_WORDS,
     TURBOQUANT_DEFAULT_NAMESPACE,
     TURBOQUANT_FIA_DUMMY_KV_LEN,
-    TURBOQUANT_FIA_VERSION_ENV,
     TURBOQUANT_H16_ORDER,
-    TURBOQUANT_HEADROOM_BITS,
     TURBOQUANT_KERNEL_BLOCK_SIZE,
     TURBOQUANT_KERNEL_DTYPE,
     TURBOQUANT_KERNEL_HEAD_SIZE,
@@ -79,8 +76,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_NAMESPACE_ENV,
     TURBOQUANT_NIBBLE_LEVELS,
     TURBOQUANT_NIBBLE_MASK,
-    TURBOQUANT_NIBBLE_MAX,
-    TURBOQUANT_NIBBLE_MIN,
     TURBOQUANT_NZ_FP32_PER_BLOCK,
     TURBOQUANT_NZ_OPERAND_C0,
     TURBOQUANT_NZ_TILE_ROWS,
@@ -136,8 +131,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuant
 from vllm_ascend.quantization.methods.kv_cache.turboquant.workspace import PREFILL_STAGING_MAX_ROWS
 
 if TYPE_CHECKING:
-    TURBOQUANT_QUANT_MODE: int
-    TURBOQUANT_DECODE_UNPACK: int
     from vllm_ascend.attention.turboquant.hybrid import TurboQuantHybridChunk
 
 __all__ = [
@@ -152,12 +145,9 @@ __all__ = [
     "TURBOQUANT_DECODE_MAX_SPLITS",
     "TURBOQUANT_DECODE_SPLITS",
     "TURBOQUANT_DECODE_TILING_WORDS",
-    "TURBOQUANT_DECODE_UNPACK",
     "TURBOQUANT_DEFAULT_NAMESPACE",
     "TURBOQUANT_FIA_DUMMY_KV_LEN",
-    "TURBOQUANT_FIA_VERSION_ENV",
     "TURBOQUANT_H16_ORDER",
-    "TURBOQUANT_HEADROOM_BITS",
     "TURBOQUANT_KERNEL_BLOCK_SIZE",
     "TURBOQUANT_KERNEL_DTYPE",
     "TURBOQUANT_KERNEL_HEAD_SIZE",
@@ -170,8 +160,6 @@ __all__ = [
     "TURBOQUANT_NAMESPACE_ENV",
     "TURBOQUANT_NIBBLE_LEVELS",
     "TURBOQUANT_NIBBLE_MASK",
-    "TURBOQUANT_NIBBLE_MAX",
-    "TURBOQUANT_NIBBLE_MIN",
     "TURBOQUANT_NZ_FP32_PER_BLOCK",
     "TURBOQUANT_NZ_OPERAND_C0",
     "TURBOQUANT_NZ_TILE_ROWS",
@@ -188,7 +176,6 @@ __all__ = [
     "TURBOQUANT_KEY_PLANE",
     "TURBOQUANT_VALUE_PLANE",
     "TURBOQUANT_PI_SEED",
-    "TURBOQUANT_QUANT_MODE",
     "TURBOQUANT_REGISTERED_OPS",
     "TURBOQUANT_STAGES_ENV",
     "TURBOQUANT_STAGE_GATED",
@@ -216,12 +203,6 @@ __all__ = [
     "turboquant_plan_strip_ingestion",
     "turboquant_tiling_upper_bound_words",
 ]
-
-
-def __getattr__(name: str) -> int:
-    if name in ("TURBOQUANT_QUANT_MODE", "TURBOQUANT_DECODE_UNPACK"):
-        return getattr(turboquant_config, name)
-    raise AttributeError(name)
 
 
 @register_backend(AttentionBackendEnum.TURBOQUANT)

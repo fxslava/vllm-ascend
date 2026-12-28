@@ -12,7 +12,13 @@ from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_E8_QUANT_MODE as TURBOQUANT_E8_QUANT_MODE,
 )
-from vllm_ascend.quantization.turboquant_launch import LaunchConfig, bound_plan, resolve_launch, turboquant_quant_mode
+from vllm_ascend.quantization.turboquant_launch import (
+    TURBOQUANT_LM4_QUANT_MODE,
+    LaunchConfig,
+    bound_plan,
+    resolve_launch,
+    turboquant_quant_mode,
+)
 
 TURBOQUANT_PI_SEED: Final[int] = 0x5F3759DF
 
@@ -23,10 +29,6 @@ _LCG_INCREMENT: Final[int] = 1013904223
 _LCG_MODULUS_MASK: Final[int] = 0xFFFFFFFF
 
 _LCG_SIGN_BIT: Final[int] = 16
-
-TURBOQUANT_NIBBLE_MIN: Final[int] = -8
-
-TURBOQUANT_NIBBLE_MAX: Final[int] = 7
 
 TURBOQUANT_NIBBLE_MASK: Final[int] = 0xF
 
@@ -41,8 +43,6 @@ TURBOQUANT_FUSED_CONTEXT_LIMIT: Final[int] = 4096
 TURBOQUANT_NZ_OPERAND_C0: Final[int] = 32
 
 TURBOQUANT_NZ_FP32_PER_BLOCK: Final[int] = 8
-
-TURBOQUANT_HEADROOM_BITS: Final[int] = 2
 
 TURBOQUANT_LM_CENTROIDS: Final[tuple[float, ...]] = (
     -2.75,
@@ -86,14 +86,6 @@ TURBOQUANT_LM_EPS: Final[float] = 1e-20
 TURBOQUANT_LM_REDUCTION_LANES: Final[int] = 64
 
 LM4_DECODE_UNPACK: Final[int] = 3
-
-_FP32_MANTISSA_BITS: Final[int] = 23
-
-_FP32_EXPONENT_MASK: Final[int] = 0xFF
-
-_FP32_EXPONENT_BIAS: Final[int] = 127
-
-_FP32_MAX_BIASED_EXPONENT: Final[int] = 254
 
 TURBOQUANT_STAGES_ENV: Final[str] = "TURBOQUANT_KERNEL_STAGES"
 
@@ -166,9 +158,13 @@ class TurboQuantOpsConfig:
     value_layout: TurboQuantValueLayout = TurboQuantValueLayout.TOKEN_MAJOR
     quant_mode: int = field(default_factory=turboquant_quant_mode)
 
+    def __post_init__(self) -> None:
+        if self.quant_mode not in (TURBOQUANT_LM4_QUANT_MODE, TURBOQUANT_E8_QUANT_MODE):
+            raise ValueError(f"Invalid TurboQuant quant_mode={self.quant_mode!r}")
+
     @property
     def decode_unpack(self) -> int:
-        return LM4_DECODE_UNPACK if self.quant_mode == 1 else 0
+        return LM4_DECODE_UNPACK if self.quant_mode == TURBOQUANT_LM4_QUANT_MODE else 0
 
     @property
     def uses_e8(self) -> bool:
@@ -213,18 +209,9 @@ class TurboQuantOpsConfig:
         return stage in self.kernel_stages
 
 
-def __getattr__(name: str) -> int:
-    """Legacy diagnostic attributes. Serving uses the adapter's bound config."""
-    if name == "TURBOQUANT_QUANT_MODE":
-        return turboquant_quant_mode()
-    if name == "TURBOQUANT_DECODE_UNPACK":
-        return TurboQuantOpsConfig().decode_unpack
-    raise AttributeError(name)
-
-
 def turboquant_mode_name(mode: int) -> str:
     """Name the actual cache codebook in startup diagnostics."""
-    return {0: "INT4 (uniform)", 1: "INT4 (LM4/Lloyd-Max)", TURBOQUANT_E8_QUANT_MODE: "E8 packets"}[mode]
+    return {TURBOQUANT_LM4_QUANT_MODE: "LM4 (Lloyd-Max)", TURBOQUANT_E8_QUANT_MODE: "E8 packets"}[mode]
 
 
 TURBOQUANT_STAGE_ROTATED_BASIS: Final[int] = 0
@@ -361,5 +348,3 @@ TURBOQUANT_REGISTERED_OPS: Final[tuple[str, ...]] = (
     TURBOQUANT_OP_FUSED_DECODE,
     TURBOQUANT_OP_BUILD_DECODE_TILING,
 )
-
-TURBOQUANT_FIA_VERSION_ENV: Final[str] = "TURBOQUANT_FIA_VERSION"

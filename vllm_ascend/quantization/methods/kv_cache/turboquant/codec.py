@@ -8,24 +8,17 @@ from typing import Final
 import torch
 
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
-    _FP32_EXPONENT_BIAS,
-    _FP32_EXPONENT_MASK,
-    _FP32_MANTISSA_BITS,
-    _FP32_MAX_BIASED_EXPONENT,
     _LCG_INCREMENT,
     _LCG_MODULUS_MASK,
     _LCG_MULTIPLIER,
     _LCG_SIGN_BIT,
     TURBOQUANT_H16_ORDER,
-    TURBOQUANT_HEADROOM_BITS,
     TURBOQUANT_LM_CENTROIDS,
     TURBOQUANT_LM_EPS,
     TURBOQUANT_LM_REDUCTION_LANES,
     TURBOQUANT_LM_THRESHOLDS,
     TURBOQUANT_NIBBLE_LEVELS,
     TURBOQUANT_NIBBLE_MASK,
-    TURBOQUANT_NIBBLE_MAX,
-    TURBOQUANT_NIBBLE_MIN,
     TURBOQUANT_PI_SEED,
     TURBOQUANT_TABLE_DTYPE,
     TurboQuantOpsConfig,
@@ -38,11 +31,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, TurboQuantPlan, resolve_plan
 
 TURBOQUANT_LM_ROWS_PER_CHUNK: Final[int] = 128
-
-
-def _exp2_fp32(exponent: torch.Tensor) -> torch.Tensor:
-    biased = torch.clamp(exponent.to(torch.int32) + _FP32_EXPONENT_BIAS, 1, _FP32_MAX_BIASED_EXPONENT)
-    return (biased << _FP32_MANTISSA_BITS).contiguous().view(torch.float32)
 
 
 def _sylvester_hadamard(order: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -66,7 +54,7 @@ def turboquant_pi_signs(head_size: int, device: torch.device) -> torch.Tensor:
 
 
 class TurboQuantEmulator:
-    """Reference codec for the configured uniform or Lloyd-Max cache codebook."""
+    """Shared rotation and the LM4 cache codec. E8 uses a separate packet codec."""
 
     def __init__(
         self,
@@ -156,24 +144,6 @@ class TurboQuantEmulator:
         panel = self._hadamard_last_dim(panel * self.pi_signs.reshape(self.groups, self.group))
         return panel.reshape(rotated.shape) * self.inv_sqrt_len
 
-    def quantize_uniform(self, rotated: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        rotated_fp32 = rotated.to(torch.float32)
-        absmax = rotated_fp32.abs().amax(dim=-1, keepdim=True).contiguous()
-        zero_row = absmax == 0.0
-        biased_exponent = (absmax.view(torch.int32) >> _FP32_MANTISSA_BITS) & _FP32_EXPONENT_MASK
-        exponent = biased_exponent - _FP32_EXPONENT_BIAS
-        ones = torch.ones_like(absmax)
-        pow_scale = _exp2_fp32(exponent - TURBOQUANT_HEADROOM_BITS)
-        inv_scale = _exp2_fp32(TURBOQUANT_HEADROOM_BITS - exponent)
-        codes = torch.round(rotated_fp32 * inv_scale)
-        codes = torch.clamp(codes, TURBOQUANT_NIBBLE_MIN, TURBOQUANT_NIBBLE_MAX)
-        codes = torch.where(zero_row, torch.zeros_like(codes), codes)
-        scales = torch.where(zero_row, ones, pow_scale * self.inv_sqrt_len)
-        return codes.to(torch.int8), scales.squeeze(-1)
-
-    def dequantize_uniform(self, codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-        return codes.to(torch.float32) * scales.to(torch.float32).unsqueeze(-1)
-
     @staticmethod
     def _lloyd_max_sumsq(row: torch.Tensor, fold: str) -> torch.Tensor:
         """Match FP32 writer rounding along the last axis, including batched rows."""
@@ -235,17 +205,13 @@ class TurboQuantEmulator:
         """Encode cache rows using the same quantizer as the active writers."""
         if self.quant_mode == GQACodec.LM4:
             return self.quantize_lloyd_max(rotated, fold)
-        if self.quant_mode == GQACodec.UNIFORM:
-            return self.quantize_uniform(rotated)
-        raise ValueError("E8 requires the packet encoder, not INT4 quantization")
+        raise ValueError("E8 requires the packet encoder, not LM4 quantization")
 
     def dequantize(self, codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
         """Reconstruct the active cache codebook in fp32."""
         if self.quant_mode == GQACodec.LM4:
             return self.dequantize_lloyd_max(codes, scales)
-        if self.quant_mode == GQACodec.UNIFORM:
-            return self.dequantize_uniform(codes, scales)
-        raise ValueError("E8 requires the packet decoder, not INT4 dequantization")
+        raise ValueError("E8 requires the packet decoder, not LM4 dequantization")
 
     @staticmethod
     def pack(codes: torch.Tensor) -> torch.Tensor:

@@ -48,24 +48,16 @@ def _bool_env(name: str, default: bool) -> bool:
 # begin-env-vars-definition
 
 
-def _turboquant_quant_mode() -> int:
-    """Resolve the serving spelling and its legacy alias without hiding conflicts."""
-    modes = {"0": 0, "UNIFORM": 0, "1": 1, "INT4": 1, "LM4": 1, "2": 2, "E8": 2}
-    selected = None
-    for name in ("TURBOQUANT_QUANT_MODE", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"):
-        raw = os.getenv(name)
-        if raw is None:
-            continue
-        mode = modes.get(raw.strip().upper())
-        if mode is None:
-            raise ValueError(f"{name} must be 0/UNIFORM, 1/INT4/LM4, or 2/E8, got {raw!r}")
-        if selected is not None and mode != selected:
-            raise ValueError(
-                "TURBOQUANT_QUANT_MODE conflicts with VLLM_ASCEND_TURBOQUANT_QUANT_MODE; "
-                "unset the legacy variable and select one codebook"
-            )
-        selected = mode
-    return 0 if selected is None else selected
+def _turboquant_quant_mode() -> int | None:
+    """Distinguish the default codec from an explicit request on a disabled engine."""
+    raw = os.getenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE")
+    if raw is None:
+        return None
+    modes = {"1": 1, "LM4": 1, "2": 2, "E8": 2}
+    try:
+        return modes[raw.strip().upper()]
+    except KeyError:
+        raise ValueError(f"VLLM_ASCEND_TURBOQUANT_QUANT_MODE must be LM4 or E8 (1 or 2), got {raw!r}") from None
 
 
 env_variables: dict[str, Callable[[], Any]] = {
@@ -112,8 +104,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
     # TurboQuant settings are non-sensitive. Set 1 to enable GQA compression (default 0).
     "ENABLE_TURBOQUANT": lambda: os.getenv("ENABLE_TURBOQUANT", "0") == "1",
-    # Select 0/UNIFORM (default), 1/INT4/LM4 or 2/E8. The legacy alias must agree if set.
-    "TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
+    # Non-sensitive GQA codec, LM4/1 (default) or E8/2. Leave unset when disabled.
     "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
     # Choose native stages as a comma-separated list or none (default) for reference execution.
     "TURBOQUANT_KERNEL_STAGES": lambda: os.getenv("TURBOQUANT_KERNEL_STAGES", "none"),

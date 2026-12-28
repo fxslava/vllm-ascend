@@ -21,8 +21,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import e8_cache
 @pytest.mark.parametrize("stages", ["none", "scatter", "decode", "scatter,decode"])
 @pytest.mark.parametrize("missing", [None, "scatter", "decode", "scratch_bytes", "npu_turboquant_aic_capacity"])
 def test_standalone_graph_requires_registered_packet_ops(monkeypatch, stages, missing):
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", stages)
     monkeypatch.setattr(turboquant_ops, "load_turboquant_extension", lambda: True)
     monkeypatch.setattr(turboquant_ops, "_is_op_registered", lambda namespace, name: name != missing)
@@ -30,8 +29,7 @@ def test_standalone_graph_requires_registered_packet_ops(monkeypatch, stages, mi
 
 
 def test_persistent_scratch_bounds_every_padded_split_plan_and_masks_dummy(monkeypatch):
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
     monkeypatch.setattr(turboquant_metadata, "turboquant_e8_standalone_supported", lambda config: True)
     queried = []
@@ -181,8 +179,7 @@ def test_warmed_raw_encoder_cpu_fullgraph_has_no_host_tensor_reads(monkeypatch):
 
 @pytest.mark.parametrize("block_size", [64, 128, 256, 512, 1024])
 def test_standalone_e8_bounds_padded_table_by_packet_block_size(monkeypatch, block_size):
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
     monkeypatch.setattr(turboquant_metadata, "turboquant_e8_standalone_supported", lambda config: True)
     monkeypatch.setattr(turboquant_metadata, "turboquant_aic_capacity", lambda *args: 28)

@@ -32,7 +32,12 @@ def _native_swa_sink_spec(quant_mode):
     )
 
 
-@pytest.mark.parametrize("quant_mode", [0, turboquant_layout.TURBOQUANT_E8_QUANT_MODE])
+def test_retired_mode_rejected_before_cache_allocation():
+    with pytest.raises(ValueError, match="Invalid TurboQuant quant_mode"):
+        _native_swa_sink_spec(0)
+
+
+@pytest.mark.parametrize("quant_mode", [1, turboquant_layout.TURBOQUANT_E8_QUANT_MODE])
 def test_native_cache_spec_separates_exact_reserve_from_scheduler_page_size(quant_mode):
     spec = _native_swa_sink_spec(quant_mode)
     dense_page = 2 * SWA_SINK_BLOCK_SIZE * spec.num_kv_heads * spec.head_size * torch.bfloat16.itemsize

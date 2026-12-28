@@ -14,8 +14,7 @@ from vllm_ascend.quantization.turboquant_launch import freeze_launch, resolve_la
 
 @pytest.fixture(autouse=True)
 def clean_launch(monkeypatch):
-    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
 
 

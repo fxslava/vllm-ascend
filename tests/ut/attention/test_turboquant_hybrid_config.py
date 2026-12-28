@@ -19,37 +19,30 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import validate_g
 
 @pytest.fixture
 def clean_mode_env(monkeypatch):
-    monkeypatch.delenv("TURBOQUANT_QUANT_MODE", raising=False)
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
 
 
-@pytest.mark.usefixtures("clean_mode_env")
-@pytest.mark.parametrize("name", ["TURBOQUANT_QUANT_MODE", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"])
-@pytest.mark.parametrize(
-    "value,expected", [("0", 0), ("uniform", 0), ("1", 1), ("INT4", 1), (" lm4 ", 1), ("2", 2), ("e8", 2)]
-)
-def test_quant_mode_aliases(monkeypatch, name, value, expected):
-    monkeypatch.setenv(name, value)
+@pytest.mark.parametrize("value,expected", [("1", 1), (" lm4 ", 1), ("2", 2), ("e8", 2)])
+def test_quant_mode_aliases(monkeypatch, value, expected):
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", value)
     assert turboquant_quant_mode() == expected
     assert TurboQuantOpsConfig.from_env().quant_mode == expected
 
 
 @pytest.mark.usefixtures("clean_mode_env")
-def test_quant_mode_default_and_conflicts(monkeypatch):
-    assert turboquant_quant_mode() == 0
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
-    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "1")
+def test_default_lm4_does_not_enable_turboquant(monkeypatch):
+    monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
     assert turboquant_quant_mode() == 1
-    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
-    with pytest.raises(ValueError, match="conflicts.*unset the legacy"):
-        turboquant_quant_mode()
+    assert envs.VLLM_ASCEND_TURBOQUANT_QUANT_MODE is None
+    config = _engine_config()
+    config.additional_config = {}
+    validate_gqa(config)
 
 
-@pytest.mark.usefixtures("clean_mode_env")
-@pytest.mark.parametrize("value", ["", "INT8", "3", "-1", "false"])
-def test_quant_mode_typos_fail_instead_of_using_int4(monkeypatch, value):
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", value)
-    with pytest.raises(ValueError, match="TURBOQUANT_QUANT_MODE must be"):
+@pytest.mark.parametrize("value", ["", "INT8", "3", "-1", "false", "0", "uniform", "INT4"])
+def test_invalid_or_retired_codec_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", value)
+    with pytest.raises(ValueError, match="VLLM_ASCEND_TURBOQUANT_QUANT_MODE must be"):
         TurboQuantOpsConfig.from_env()
 
 
@@ -62,14 +55,13 @@ def test_plugin_registration_recognizes_prefixed_mode(monkeypatch):
     assert set(registry) == {"VLLM_ASCEND_TURBOQUANT_QUANT_MODE"}
     assert registry["VLLM_ASCEND_TURBOQUANT_QUANT_MODE"]() == 2
     assert "VLLM_ASCEND_TURBOQUANT_QUANT_MOD" not in registry
-    assert not "TURBOQUANT_QUANT_MODE".startswith("VLLM_")
 
 
 @pytest.mark.usefixtures("clean_mode_env")
 @pytest.mark.parametrize("mode", ["LM4", "E8"])
 def test_mode_selection_cannot_silently_leave_backend_disabled(monkeypatch, mode):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "0")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", mode)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", mode)
     config = _engine_config()
     config.additional_config = {}
     with pytest.raises(ValueError, match="also export ENABLE_TURBOQUANT=1"):
@@ -80,7 +72,7 @@ def test_mode_selection_cannot_silently_leave_backend_disabled(monkeypatch, mode
 @pytest.mark.parametrize("mode,hybrid", [("LM4", False), ("LM4", True), ("E8", True)])
 def test_startup_logs_codebook_and_precision_activation(monkeypatch, caplog, mode, hybrid):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", mode)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", mode)
     config = _engine_config()
     config.additional_config["turboquant_hybrid"] = hybrid
     config.model_config.is_hybrid = True
@@ -95,7 +87,7 @@ def test_startup_logs_codebook_and_precision_activation(monkeypatch, caplog, mod
 @pytest.mark.usefixtures("clean_mode_env")
 def test_e8_live_serving_requires_packet_native_stages(monkeypatch):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter")
     monkeypatch.setattr(turboquant_ops, "load_turboquant_extension", lambda **kw: pytest.fail("unexpected import"))
     config = _engine_config()
@@ -107,7 +99,7 @@ def test_e8_live_serving_requires_packet_native_stages(monkeypatch):
 @pytest.fixture
 def standalone_e8(monkeypatch, clean_mode_env):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
     monkeypatch.delenv("TURBOQUANT_OPS_NAMESPACE", raising=False)
     monkeypatch.setattr(turboquant_ops, "_TURBOQUANT_EXTENSION_LOADED", None)
@@ -177,7 +169,7 @@ def test_e8_explains_wrong_capacity_namespace(monkeypatch, standalone_e8):
 )
 def test_e8_rejects_incompatible_serving_flags(monkeypatch, field, value, match):
     monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
-    monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     config = _engine_config()
     if field == "head_size":
         config.model_config.get_head_size = lambda: value
