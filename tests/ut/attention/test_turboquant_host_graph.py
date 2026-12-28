@@ -45,6 +45,7 @@ def kernels(monkeypatch):
     namespace = f"turboquant_host_{uuid4().hex}"
     monkeypatch.setenv(TURBOQUANT_NAMESPACE_ENV, namespace)
     monkeypatch.setenv(TURBOQUANT_STAGES_ENV, "reshape_and_cache,scatter,decode")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS", "0")
     monkeypatch.setattr(turboquant_metadata, "load_turboquant_extension", lambda: False)
     monkeypatch.setattr(turboquant_ops, "load_turboquant_extension", lambda: False)
     monkeypatch.setattr(turboquant_metadata, "_stream_is_capturing", lambda: False)

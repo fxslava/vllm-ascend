@@ -240,12 +240,14 @@ def test_bound_runtime_survives_engine_switch(monkeypatch, codec, block):
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", codec)
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
     monkeypatch.setenv("TURBOQUANT_FIA_VERSION", "V2")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS", "1")
     config = engine(swa_sink_prefill={"enabled": True})
     config.model_config.get_num_attention_heads = lambda _: 8
     config.scheduler_config = SimpleNamespace(max_num_seqs=2)
     plan = bind_plan(config)
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE")
     monkeypatch.setenv("TURBOQUANT_FIA_VERSION", "auto")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS", "0")
     config.additional_config.pop("swa_sink_prefill")
     other = GQACodec.LM4 if codec == "E8" else GQACodec.E8
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", other.name)
@@ -286,7 +288,7 @@ def test_bound_runtime_survives_engine_switch(monkeypatch, codec, block):
         precision_window=plan.gqa.precision_window,
     )
     builder = turboquant_metadata.AscendTurboQuantMetadataBuilder(spec, ["attn"], config, device)
-    assert builder.plan is builder._precision.plan
+    assert builder._validate_slots and builder.plan is builder._precision.plan
     assert builder.plan.gqa == plan.gqa and builder._precision.block_size == block
     assert builder._precision.window == 96
     monkeypatch.setattr(

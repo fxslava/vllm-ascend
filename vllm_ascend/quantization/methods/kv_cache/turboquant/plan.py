@@ -103,6 +103,7 @@ class TurboQuantPlan:
     gqa: GQAPolicy
     latent_cache: bool
     ops: TurboQuantOpsConfig
+    validate_slots: bool
     fia_version: str
     prefill: SwaSinkPrefillConfig
     block_size: int = TURBOQUANT_KERNEL_BLOCK_SIZE
@@ -128,7 +129,7 @@ class TurboQuantPlan:
     @classmethod
     def from_ops(cls, ops: TurboQuantOpsConfig) -> "TurboQuantPlan":
         policy = GQAPolicy(True, GQACodec(ops.quant_mode), Retention.FULL, 0, 0, 0)
-        return cls(policy, False, ops, "auto", SwaSinkPrefillConfig(_gqa=True))
+        return cls(policy, False, ops, False, "auto", SwaSinkPrefillConfig(_gqa=True))
 
     def for_spec(self, spec: Any) -> "TurboQuantPlan":
         """Specialize execution geometry to the actual packed cache."""
@@ -185,6 +186,7 @@ def resolve_plan(config: Any) -> TurboQuantPlan:
         gqa=_gqa_policy(config, launch, prefill),
         latent_cache=is_turboquant(config),
         ops=TurboQuantOpsConfig.from_launch(launch),
+        validate_slots=launch.validate_slots,
         fia_version=launch.fia_version,
         prefill=prefill,
         continuation_mode=additional.get("turboquant_continuation", "tnd"),

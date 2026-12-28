@@ -29,6 +29,7 @@ class LaunchConfig:
     requested_mode: int | None
     kernel_stages: str
     ops_namespace: str
+    validate_slots: bool
     fia_version: str
 
     @property
@@ -42,6 +43,7 @@ class LaunchConfig:
             envs.VLLM_ASCEND_TURBOQUANT_QUANT_MODE,
             envs.TURBOQUANT_KERNEL_STAGES,
             envs.TURBOQUANT_OPS_NAMESPACE,
+            envs.VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS,
             envs.TURBOQUANT_FIA_VERSION.strip().lower(),
         )
 

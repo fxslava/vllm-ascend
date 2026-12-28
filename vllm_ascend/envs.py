@@ -113,6 +113,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     "ENABLE_TURBOQUANT": lambda: os.getenv("ENABLE_TURBOQUANT", "0") == "1",
     # Non-sensitive GQA codec, LM4/1 (default) or E8/2. Leave unset when disabled.
     "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
+    # Set 1 to check cache slot bounds during debugging (default 0).
+    "VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS": lambda: bool(int(os.getenv("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS", "0"))),
     # Enable diagnostic tracing with 1 (default 0).
     "VLLM_ASCEND_TURBOQUANT_TRACE": lambda: _strict_binary_env("VLLM_ASCEND_TURBOQUANT_TRACE"),
     # Enable profiling with 1, true, yes or on (default 0).

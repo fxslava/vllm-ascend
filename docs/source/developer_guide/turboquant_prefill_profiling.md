@@ -1,5 +1,15 @@
 # Profile baseline and TurboQuant prefill on v0.34.0
 
+This branch includes the release backend with the original optional diagnostics.
+Use one profiler per worker process. Set environment variables before startup.
+
+| Variable | Default | Scope |
+| --- | --- | --- |
+| `TURBOQUANT_PROFILE` | `0` | Profile eager LM4 attention forwards. Traces are written to `./turboquant_traces`. |
+| `VLLM_ASCEND_TURBOQUANT_TRACE` | `0` | Trace dispatch choices, tensor metadata and host phase timings. |
+| `VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS` | `0` | Compare live slots with the block table and inspect native batch strip alignment. This copies device metadata to the host. |
+
+
 ## Compare the same prompt on Ascend 950PR
 
 Run inside `vllm_ascend_v034_test` with CANN 9.3.0.P031, this checkout installed,

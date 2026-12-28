@@ -55,6 +55,7 @@ def test_plugin_registration_recognizes_prefixed_mode(monkeypatch):
     assert set(registry) == {
         "VLLM_ASCEND_TURBOQUANT_QUANT_MODE",
         "VLLM_ASCEND_TURBOQUANT_TRACE",
+        "VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS",
         "VLLM_ASCEND_TURBOQUANT_PROFILE_PREFILL",
         "VLLM_ASCEND_TURBOQUANT_PROFILE_DIR",
         "VLLM_ASCEND_TURBOQUANT_PROFILE_MIN_TOKENS",

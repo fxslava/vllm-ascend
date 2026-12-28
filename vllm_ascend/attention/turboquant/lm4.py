@@ -378,7 +378,9 @@ class LM4AttentionImpl(AscendTurboQuantBackendImpl):
         block_tables = attn_metadata.block_tables[row : row + batch_size, :live_pages]
         if block_tables.shape != (batch_size, live_pages):
             raise ValueError("TurboQuant block table does not cover the cached context")
-        trusted = getattr(attn_metadata, "turboquant_trusted_prefill_slots", False)
+        trusted = (
+            getattr(attn_metadata, "turboquant_trusted_prefill_slots", False) and not self.adapter.plan.validate_slots
+        )
         workspace = getattr(attn_metadata, "turboquant_prefill_workspace", None)
         if (
             batch_size == 1

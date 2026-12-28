@@ -31,6 +31,7 @@ def test_standalone_graph_requires_registered_packet_ops(monkeypatch, stages, mi
 def test_persistent_scratch_bounds_every_padded_split_plan_and_masks_dummy(monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS", "0")
     monkeypatch.setattr(turboquant_metadata, "turboquant_e8_standalone_supported", lambda config: True)
     queried = []
 
