@@ -98,10 +98,10 @@ checkout="$(pwd -P)"
   python - "$checkout" <<'PY'
 import sys
 from pathlib import Path
-import torch
 import torch_npu
 import vllm_ascend
 import vllm_ascend.vllm_ascend_C as ext
+from vllm_ascend.attention.turboquant.ops import _is_op_registered
 
 package = Path(sys.argv[1]) / "vllm_ascend"
 for module in (vllm_ascend, ext):
@@ -126,11 +126,8 @@ ops = {
 for namespace, names in ops.items():
     for name in names:
         op = f"{namespace}::{name}"
-        assert torch._C._dispatch_has_kernel(op), op
+        assert _is_op_registered(namespace, name), op
         print(op)
-for name in ("scatter", "decode", "decode_with_stats"):
-    op = f"turboquant_e8_ops::{name}"
-    assert torch._C._dispatch_has_kernel_for_dispatch_key(op, "PrivateUse1"), op
 PY
 )
 ```

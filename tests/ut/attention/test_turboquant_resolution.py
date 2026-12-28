@@ -2,10 +2,10 @@
 
 import json
 import os
-import pickle
 import subprocess
 import sys
 from functools import cache
+from multiprocessing import Pipe
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -380,9 +380,12 @@ def test_serialized_engine_snapshot_preserves_plan(monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     config = engine(turboquant_hybrid=True)
     plan = bind_plan(config)
-    payload = pickle.dumps(config)
-    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
-    restored = pickle.loads(payload)
+    receiver, sender = Pipe(duplex=False)
+    with receiver, sender:
+        sender.send(config)
+        monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
+        restored = receiver.recv()
+    assert restored is not config
     assert resolve_plan(restored) == plan
     assert resolve_plan(restored) is resolve_plan(restored)
     assert resolve_plan(restored).ops.uses_e8
