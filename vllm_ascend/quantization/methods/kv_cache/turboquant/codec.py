@@ -7,6 +7,7 @@ from typing import Final
 
 import torch
 
+from vllm_ascend.attention.turboquant_telemetry import prefill_range, trace_turboquant_phase
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     _LCG_INCREMENT,
     _LCG_MODULUS_MASK,
@@ -177,6 +178,8 @@ class TurboQuantEmulator:
             raise ValueError(f"unknown Lloyd-Max fold {fold!r}")
         return squared_values[..., 0]
 
+    @trace_turboquant_phase
+    @prefill_range()
     def quantize_lloyd_max(self, rotated: torch.Tensor, fold: str = "key") -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize rotated rows with the selected writer's Lloyd-Max reduction."""
         rotated_fp32 = rotated.to(torch.float32)
@@ -207,6 +210,7 @@ class TurboQuantEmulator:
             return self.quantize_lloyd_max(rotated, fold)
         raise ValueError("E8 requires the packet encoder, not LM4 quantization")
 
+    @prefill_range()
     def dequantize(self, codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
         """Reconstruct the active cache codebook in fp32."""
         if self.quant_mode == GQACodec.LM4:
@@ -214,6 +218,7 @@ class TurboQuantEmulator:
         raise ValueError("E8 requires the packet decoder, not LM4 dequantization")
 
     @staticmethod
+    @prefill_range()
     def pack(codes: torch.Tensor) -> torch.Tensor:
         if codes.shape[-1] % TURBOQUANT_PACK_FACTOR:
             raise ValueError(f"cannot pack an odd channel count {codes.shape[-1]}")
@@ -223,6 +228,7 @@ class TurboQuantEmulator:
         return packed.to(torch.uint8).view(torch.int8)
 
     @staticmethod
+    @prefill_range()
     def unpack(packed: torch.Tensor) -> torch.Tensor:
         raw = packed.view(torch.uint8).to(torch.int16)
         low = raw & TURBOQUANT_NIBBLE_MASK

@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from benchmarks.scripts import benchmark_turboquant_continuation as bench
+from benchmarks.scripts.summarize_turboquant_fia import fia_tasks
 from tests.helpers.turboquant_attention import _attention
 from vllm_ascend.attention.turboquant.continuation import run_continuation
 
@@ -61,3 +62,16 @@ def test_benchmark_identical_inputs_and_counts(monkeypatch, capsys, version):
         assert row["peak_temporary_bytes"] == 512
         assert row["query_tokens_per_s"] == 64500
         assert row["max_abs_error"] == 0 and row["cosine"] > 0.99999
+
+
+def test_isolated_profiler_shape_and_missing_counters():
+    with pytest.raises(SystemExit):
+        bench.parse_args(["--profile-dir", "unused"])
+    rows = [
+        {"Name": "aten::copy_"},
+        {"Name": "aclnnFusedInferAttentionScoreV5", "Stream ID": "7", "Block Dim": "64"},
+        {"OP Type": "FusedInferAttentionScore", "aic_mac_ratio": "0.53", "aiv_vec_ratio": "0.22"},
+    ]
+    first, second = fia_tasks(rows)
+    assert first["stream_id"] == "7" and first["block_dim"] == "64" and first["pipeline_counters"] is None
+    assert second["pipeline_counters"] == {"aic_mac_ratio": "0.53", "aiv_vec_ratio": "0.22"}

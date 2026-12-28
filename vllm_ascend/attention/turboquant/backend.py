@@ -32,6 +32,13 @@ from vllm_ascend.attention.turboquant.precision import (
     chronological,
     commit_ring,
 )
+from vllm_ascend.attention.turboquant_telemetry import (
+    InferenceTelemetry,
+    prefill_range,
+    record_prefill_fia,
+    trace_turboquant_phase,
+    turboquant_profile_enabled,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
@@ -65,6 +72,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         kv_sharing_target_layer_name: str | None,
         sinks: torch.Tensor = None,
         adapter: TurboQuantOpsAdapter | None = None,
+        telemetry: InferenceTelemetry | None = None,
         plan: TurboQuantPlan | None = None,
         **kwargs: Any,
     ) -> None:
@@ -123,6 +131,9 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         self.scale_cache: torch.Tensor | None = None
         self._use_fia_v2: bool | None = None
         self._warned_scale_carve = False
+        self.telemetry = (
+            telemetry if telemetry is not None else InferenceTelemetry(enabled=turboquant_profile_enabled())
+        )
         staged = ", ".join(sorted(stage.value for stage in self.adapter.config.kernel_stages))
         logger.info_once(
             "TurboQuant backend active: %s KV cache, kernel stages=%s, ops namespace=%s",
@@ -149,6 +160,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         """Physical page views for the runner's cache copy and zeroing paths."""
         return self.adapter.block_major_cache_views(kv_cache)
 
+    @prefill_range()
     def _finalize_deferred(self, step, key, value, cache, metadata, ring_slot):
         """Publish the compressed prefix and exact suffix on the attention stream."""
         slots = step.slots
@@ -304,6 +316,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         weight = torch.sigmoid(history[1].float() - recent[1].float()).unsqueeze(-1)
         return torch.lerp(recent[0].float(), history[0].float(), weight)
 
+    @prefill_range()
     def _prefill_rows(self, query, key, value, output, positions=None, causal=True, *, attn_mask=None):
         """Only widen continuations. Preserve fresh SPW, mixed decode and ring-only decode."""
         mode = "bsnd128"
@@ -456,6 +469,9 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             )
             output[rows].copy_(context.view(-1, self.num_heads, self.head_size))
 
+    @trace_turboquant_phase
+    @prefill_range()
+    @record_prefill_fia
     def _run_dense_attention(
         self,
         query: torch.Tensor,
@@ -537,6 +553,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
             )
         return context_lens[:batch_size]
 
+    @prefill_range()
     def _forward_prefill_no_cache(
         self,
         query: torch.Tensor,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
@@ -15,6 +17,7 @@ from vllm_ascend.attention.attention_v1 import (
 from vllm_ascend.attention.turboquant import ops
 from vllm_ascend.attention.turboquant.backend import AscendTurboQuantBackendImpl
 from vllm_ascend.attention.turboquant.metadata import TurboQuantQueryLayout
+from vllm_ascend.attention.turboquant_telemetry import prefill_range
 from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_MAX_KV_HEADS,
@@ -42,6 +45,26 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     turboquant_scale_cache_shape,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.workspace import PREFILL_STAGING_MAX_ROWS
+
+
+def _ingestion_label(backend, attn_metadata, num_actual_tokens, phase):
+    config = backend.adapter.config
+    stages = ",".join(sorted(stage.value for stage in config.kernel_stages)) or "none"
+    lengths = getattr(attn_metadata, "seq_lens_list", None)
+    requests = len(lengths) if lengths is not None else 0
+    return (
+        f"ingestion kernel_stages={stages} quant_mode={int(config.quant_mode)} phase={phase.name} "
+        f"num_actual_tokens={num_actual_tokens} num_requests={requests} "
+        f"trusted_prefill_slots={getattr(attn_metadata, 'turboquant_trusted_prefill_slots', False)}"
+    )
+
+
+def _history_label(backend, attn_metadata, batch_size, dtype, *, row=0, prefix=None):
+    rows = prefix if prefix is not None else max(attn_metadata.seq_lens_list[:batch_size])
+    workspace = getattr(attn_metadata, "turboquant_prefill_workspace", None)
+    capacity = workspace.dense.shape[1] if workspace is not None else 0
+    overflow = workspace is not None and rows > capacity
+    return f"_gather_dense_kv rows={rows} workspace_rows={capacity} overflow={overflow}"
 
 
 class LM4AttentionImpl(AscendTurboQuantBackendImpl):
@@ -241,6 +264,7 @@ class LM4AttentionImpl(AscendTurboQuantBackendImpl):
         plan.log_execution(block_size=key_cache.shape[1] if key_cache is not None else None)
         return output
 
+    @prefill_range()
     def reshape_and_cache(
         self,
         query: torch.Tensor,
@@ -304,6 +328,7 @@ class LM4AttentionImpl(AscendTurboQuantBackendImpl):
         attention_utils.notify_kv_cache_written()
         return query, key, value, output
 
+    @prefill_range(_ingestion_label)
     def _ingestion_inputs(
         self,
         attn_metadata: AscendMetadata,
@@ -329,6 +354,7 @@ class LM4AttentionImpl(AscendTurboQuantBackendImpl):
             return TurboQuantIngestionPhase.PREFILL
         return TurboQuantIngestionPhase.DECODE
 
+    @prefill_range(_history_label)
     def _gather_dense_kv(
         self,
         attn_metadata: AscendMetadata,
@@ -638,8 +664,7 @@ class LM4AttentionImpl(AscendTurboQuantBackendImpl):
                 if getattr(attn_metadata, "turboquant_slot_mapping", None) is None:
                     raise RuntimeError("TurboQuant decode slot mapping must be prepared before graph capture")
             self._bind_codec_constants(layer, query.device)
-        return AscendAttentionBackendImpl.forward(
-            self,
+        arguments = dict(
             layer=layer,
             query=query,
             key=key,
@@ -650,3 +675,7 @@ class LM4AttentionImpl(AscendTurboQuantBackendImpl):
             output_scale=output_scale,
             output_block_scale=output_block_scale,
         )
+        forward = partial(AscendAttentionBackendImpl.forward, self)
+        if attn_metadata is None or ops._stream_is_capturing():
+            return forward(**arguments)
+        return self.telemetry.run(forward, query.device.type, **arguments)

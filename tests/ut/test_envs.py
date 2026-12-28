@@ -54,7 +54,7 @@ class TestEnvVariables(TestBase):
                     handler_source = inspect.getsource(var_handler)
                     if var_name == TURBOQUANT_MODE_VAR:
                         test_vals = ["LM4", "E8"]
-                    elif var_name in self.boolean_vars:
+                    elif var_name in self.boolean_vars or "_strict_binary_env(" in handler_source:
                         test_vals = ["1", "0"]
                     elif "int(" in handler_source or "_positive_int_env(" in handler_source:
                         test_vals = ["123", "456"]

@@ -11,6 +11,13 @@ from typing import Any
 import torch
 from vllm.logger import logger
 
+from vllm_ascend.attention.turboquant_telemetry import (
+    DispatchImplementation,
+    DispatchObserver,
+    create_dispatch_observer,
+    prefill_range,
+    trace_turboquant_phase,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import (
@@ -208,12 +215,14 @@ class TurboQuantOpsAdapter:
         self,
         config: TurboQuantOpsConfig | None = None,
         *,
+        dispatch_observer: DispatchObserver | None = None,
         plan: TurboQuantPlan | None = None,
     ) -> None:
         if config is not None and plan is not None and config != plan.ops:
             raise ValueError("TurboQuant adapter config disagrees with plan")
         self.plan = plan or (TurboQuantPlan.from_ops(config) if config is not None else resolve_plan(None))
         self.config = self.plan.ops
+        self.dispatch_observer = dispatch_observer if dispatch_observer is not None else create_dispatch_observer()
         self._emulators: dict[tuple[int, str], TurboQuantEmulator] = {}
         self._e8_encoder_codebook: tuple[torch.Tensor, torch.Tensor] | None = None
         self._aic_capacity: int | None = None
@@ -446,6 +455,9 @@ class TurboQuantOpsAdapter:
 
     def rotate(self, activations: torch.Tensor, emulator: TurboQuantEmulator) -> torch.Tensor:
         if self.has_kernel(TURBOQUANT_OP_ROTATE):
+            self.dispatch_observer.record(
+                TURBOQUANT_OP_ROTATE, DispatchImplementation.CUSTOM_OP, activations=activations
+            )
             return self._kernel_rotate(
                 activations=activations,
                 pi_signs=emulator.pi_signs,
@@ -454,10 +466,13 @@ class TurboQuantOpsAdapter:
                 output_stage=TURBOQUANT_STAGE_ROTATED_BASIS,
                 inv_sqrt_len=1.0,
             )
+        self.dispatch_observer.record(TURBOQUANT_OP_ROTATE, DispatchImplementation.PYTORCH, activations=activations)
         return emulator.rotate(activations)
 
+    @prefill_range()
     def inverse_rotate(self, rotated: torch.Tensor, emulator: TurboQuantEmulator) -> torch.Tensor:
         if self.has_kernel(TURBOQUANT_OP_ROTATE):
+            self.dispatch_observer.record(TURBOQUANT_OP_ROTATE, DispatchImplementation.CUSTOM_OP, rotated=rotated)
             return self._kernel_rotate(
                 activations=rotated,
                 pi_signs=emulator.pi_signs,
@@ -466,6 +481,7 @@ class TurboQuantOpsAdapter:
                 output_stage=TURBOQUANT_STAGE_UNROTATED,
                 inv_sqrt_len=emulator.inv_sqrt_len,
             )
+        self.dispatch_observer.record(TURBOQUANT_OP_ROTATE, DispatchImplementation.PYTORCH, rotated=rotated)
         return emulator.inverse_rotate(rotated)
 
     def _kernel_rotate(
@@ -485,15 +501,26 @@ class TurboQuantOpsAdapter:
         self, rotated: torch.Tensor, emulator: TurboQuantEmulator
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.has_kernel(TURBOQUANT_OP_QUANTIZE_PACK):
+            self.dispatch_observer.record(
+                TURBOQUANT_OP_QUANTIZE_PACK, DispatchImplementation.CUSTOM_OP, rotated=rotated
+            )
             return self._kernel_quantize_and_pack(rotated=rotated, inv_sqrt_len=emulator.inv_sqrt_len)
+        self.dispatch_observer.record(TURBOQUANT_OP_QUANTIZE_PACK, DispatchImplementation.PYTORCH, rotated=rotated)
         codes, scales = emulator.quantize(rotated)
         return emulator.pack(codes), scales
 
+    @prefill_range()
     def unpack_and_dequantize(
         self, packed: torch.Tensor, scales: torch.Tensor, emulator: TurboQuantEmulator
     ) -> torch.Tensor:
         if self.has_kernel(TURBOQUANT_OP_UNPACK_DEQUANT):
+            self.dispatch_observer.record(
+                TURBOQUANT_OP_UNPACK_DEQUANT, DispatchImplementation.CUSTOM_OP, packed=packed, scales=scales
+            )
             return self._kernel_unpack_and_dequantize(packed=packed, scales=scales)
+        self.dispatch_observer.record(
+            TURBOQUANT_OP_UNPACK_DEQUANT, DispatchImplementation.PYTORCH, packed=packed, scales=scales
+        )
         return emulator.dequantize(emulator.unpack(packed), scales)
 
     def _kernel_quantize_and_pack(
@@ -504,6 +531,8 @@ class TurboQuantOpsAdapter:
     def _kernel_unpack_and_dequantize(self, packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
         return self._require_kernel(TURBOQUANT_OP_UNPACK_DEQUANT)(packed, scales)
 
+    @trace_turboquant_phase
+    @prefill_range()
     def reshape_and_cache_prefill(
         self,
         key: torch.Tensor,
@@ -530,10 +559,21 @@ class TurboQuantOpsAdapter:
                 validate_slots=validate_slots,
             )
             return
+        self.dispatch_observer.record(
+            TURBOQUANT_OP_RESHAPE_AND_CACHE,
+            DispatchImplementation.PYTORCH,
+            key=key,
+            value=value,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            scale_cache=scale_cache,
+            slot_mapping=slot_mapping,
+        )
         self._write_slots(
             key, value, key_cache, value_cache, scale_cache, slot_mapping, emulator, validate_slots=validate_slots
         )
 
+    @prefill_range()
     def _ingest_prefill_with_kernels(
         self,
         key: torch.Tensor,
@@ -593,6 +633,7 @@ class TurboQuantOpsAdapter:
                 validate_slots=validate_slots,
             )
 
+    @prefill_range()
     def _kernel_cache_prefill(
         self,
         key: torch.Tensor,
@@ -606,6 +647,18 @@ class TurboQuantOpsAdapter:
         inv_sqrt_len: float,
         quant_mode: int | None = None,
     ) -> None:
+        self.dispatch_observer.record(
+            TURBOQUANT_OP_RESHAPE_AND_CACHE,
+            DispatchImplementation.CUSTOM_OP,
+            key=key,
+            value=value,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            scale_cache=scale_cache,
+            slot_mapping=slot_mapping,
+            pi_signs=pi_signs,
+            tables=tables,
+        )
         self._require_kernel(TURBOQUANT_OP_RESHAPE_AND_CACHE)(
             key,
             value,
@@ -619,6 +672,8 @@ class TurboQuantOpsAdapter:
             self.config.quant_mode if quant_mode is None else quant_mode,
         )
 
+    @trace_turboquant_phase
+    @prefill_range()
     def reshape_scatter_decode(
         self,
         key: torch.Tensor,
@@ -632,6 +687,17 @@ class TurboQuantOpsAdapter:
         validate_slots: bool = True,
     ) -> None:
         if self.has_kernel(TURBOQUANT_OP_RESHAPE_SCATTER):
+            self.dispatch_observer.record(
+                TURBOQUANT_OP_RESHAPE_SCATTER,
+                DispatchImplementation.CUSTOM_OP,
+                key=key,
+                value=value,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                scale_cache=scale_cache,
+                slot_mapping=slot_mapping,
+                pi_signs=emulator.pi_signs,
+            )
             self._kernel_cache_decode(
                 key=key,
                 value=value,
@@ -644,6 +710,16 @@ class TurboQuantOpsAdapter:
                 quant_mode=self.config.quant_mode,
             )
             return
+        self.dispatch_observer.record(
+            TURBOQUANT_OP_RESHAPE_SCATTER,
+            DispatchImplementation.PYTORCH,
+            key=key,
+            value=value,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            scale_cache=scale_cache,
+            slot_mapping=slot_mapping,
+        )
         # The scatter kernel uses the key reduction order for both planes.
         self._write_slots(
             key,
@@ -681,6 +757,7 @@ class TurboQuantOpsAdapter:
             self.config.quant_mode if quant_mode is None else quant_mode,
         )
 
+    @prefill_range()
     def _write_slots(
         self,
         key: torch.Tensor,
@@ -711,6 +788,8 @@ class TurboQuantOpsAdapter:
     _nz_byte_offsets = staticmethod(turboquant_reference_cache.nz_byte_offsets)
     _nz_scale_slot_floats = staticmethod(turboquant_reference_cache.nz_scale_slot_floats)
 
+    @trace_turboquant_phase
+    @prefill_range()
     def gather(
         self,
         key_cache: torch.Tensor,
@@ -723,12 +802,28 @@ class TurboQuantOpsAdapter:
         if validate:
             self._validate_block_tables(block_tables, int(key_cache.shape[0]))
         if self.has_kernel(TURBOQUANT_OP_GATHER_PAGES):
+            self.dispatch_observer.record(
+                TURBOQUANT_OP_GATHER_PAGES,
+                DispatchImplementation.CUSTOM_OP,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                scale_cache=scale_cache,
+                block_tables=block_tables,
+            )
             return self._kernel_gather_pages(
                 key_cache=key_cache,
                 value_cache=value_cache,
                 scale_cache=scale_cache,
                 block_tables=block_tables,
             )
+        self.dispatch_observer.record(
+            TURBOQUANT_OP_GATHER_PAGES,
+            DispatchImplementation.PYTORCH,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            scale_cache=scale_cache,
+            block_tables=block_tables,
+        )
         layout = self.value_layout()
         if layout is TurboQuantValueLayout.CHANNEL_MAJOR:
             return turboquant_reference_cache.gather_pages_strip(key_cache, value_cache, scale_cache, block_tables)
@@ -760,6 +855,7 @@ class TurboQuantOpsAdapter:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         return self._require_kernel(TURBOQUANT_OP_GATHER_PAGES)(key_cache, value_cache, scale_cache, block_tables)
 
+    @prefill_range()
     def dequantize_cache(
         self,
         packed: torch.Tensor,
@@ -770,6 +866,7 @@ class TurboQuantOpsAdapter:
         rotated = self.unpack_and_dequantize(packed, scales, emulator)
         return self.inverse_rotate(rotated, emulator).to(dtype)
 
+    @trace_turboquant_phase
     def fused_decode(
         self,
         query: torch.Tensor,
@@ -791,8 +888,39 @@ class TurboQuantOpsAdapter:
     ) -> torch.Tensor | None:
         """Launch decode with the split count and threshold used by the tiling builder."""
         if not self.has_kernel(TURBOQUANT_OP_FUSED_DECODE):
+            self.dispatch_observer.record(
+                TURBOQUANT_OP_FUSED_DECODE,
+                DispatchImplementation.PYTORCH,
+                query=query,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                scale_cache=scale_cache,
+                block_tables=block_tables,
+                context_lens=context_lens,
+                output=output,
+                tiling=tiling,
+                workspace=workspace,
+                query_rot=query_rot,
+            )
             return None
         self._validate_fused_decode_geometry(query, key_cache, scale_cache, output, num_kv_heads)
+        self.dispatch_observer.record(
+            TURBOQUANT_OP_FUSED_DECODE,
+            DispatchImplementation.CUSTOM_OP,
+            query=query,
+            pi_signs=emulator.pi_signs,
+            rot_tables=emulator.codec_tables,
+            h16=emulator.h16,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            scale_cache=scale_cache,
+            block_tables=block_tables,
+            context_lens=context_lens,
+            tiling=tiling,
+            workspace=workspace,
+            query_rot=query_rot,
+            output=output,
+        )
         return self._kernel_fused_decode(
             query=query,
             pi_signs=emulator.pi_signs,
@@ -862,6 +990,12 @@ class TurboQuantOpsAdapter:
         )
         query_rot = torch.empty(
             turboquant_decode_query_rot_floats(tokens, heads, head_size), dtype=torch.float32, device=query.device
+        )
+        self.dispatch_observer.record(
+            TURBOQUANT_OP_BUILD_DECODE_TILING,
+            DispatchImplementation.CUSTOM_OP,
+            context_lens=host_lengths,
+            tiling=tiling,
         )
         build_tiling(
             host_lengths,

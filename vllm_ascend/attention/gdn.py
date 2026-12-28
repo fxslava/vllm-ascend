@@ -41,6 +41,7 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
+from vllm_ascend.attention.turboquant_telemetry import prefill_range
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -63,6 +64,10 @@ from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_veri
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 
+causal_conv1d_fn = prefill_range("gdn.causal_conv1d_fn")(causal_conv1d_fn)
+chunk_gated_delta_rule = prefill_range("gdn.triton.chunk_gated_delta_rule")(chunk_gated_delta_rule)
+run_gdn_checkpoint_prefill = prefill_range("gdn.checkpoint")(run_gdn_checkpoint_prefill)
+
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 
 
@@ -73,7 +78,7 @@ def _get_fla_gdn_prefill_op():
         from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd  # type: ignore[import-not-found]
     except ImportError:
         return None
-    return chunk_gated_delta_rule_fwd
+    return prefill_range("gdn.fla.chunk_gated_delta_rule_fwd")(chunk_gated_delta_rule_fwd)
 
 
 def _get_base_conv1d(layer: nn.Module) -> nn.Module:
@@ -435,6 +440,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         return cls._probe_fused_chunk()
 
     @staticmethod
+    @prefill_range("gdn.npu_chunk_gated_delta_rule")
     def _chunk_gated_delta_rule_fused(
         q: torch.Tensor,
         k: torch.Tensor,

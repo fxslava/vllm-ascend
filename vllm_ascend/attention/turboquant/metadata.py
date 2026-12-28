@@ -24,6 +24,13 @@ from vllm_ascend.attention.turboquant.ops import (
     turboquant_e8_standalone_supported,
 )
 from vllm_ascend.attention.turboquant.precision import PrecisionPlanner, PrecisionRequest
+from vllm_ascend.attention.turboquant_telemetry import (
+    DispatchImplementation,
+    DispatchObserver,
+    create_dispatch_observer,
+    prefill_host_time,
+    trace_turboquant_phase,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capabilities import supports_decode_capture
 from vllm_ascend.quantization.methods.kv_cache.turboquant.deferred import DeferredStep
@@ -122,9 +129,11 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         device: torch.device,
         *,
         block_table_width: int | None = None,
+        dispatch_observer: DispatchObserver | None = None,
         plan: TurboQuantPlan | None = None,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.dispatch_observer = dispatch_observer if dispatch_observer is not None else create_dispatch_observer()
         self._max_num_reqs = int(vllm_config.scheduler_config.max_num_seqs)
         self._num_kv_heads = int(kv_cache_spec.num_kv_heads)
         self._head_size = int(kv_cache_spec.head_size)
@@ -360,6 +369,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             raise RuntimeError("TurboQuant hybrid attention requires eager execution")
         return super().build_for_graph_capture(common_attn_metadata, attn_state)
 
+    @trace_turboquant_phase
     def _build_backend_metadata(
         self,
         common_attn_metadata: Any,
@@ -506,6 +516,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             turboquant_decode_plan=self._decode_plans[tokens],
         )
 
+    @prefill_host_time
     def _prefill_slots_from_host(
         self, pages: torch.Tensor, query_lens: torch.Tensor, seq_lens: torch.Tensor, live_tokens: int
     ) -> list[int]:
@@ -661,6 +672,12 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 f"Mamba/kpool page alignment in vllm_ascend.patch.platform.patch_mamba_config; "
                 f"otherwise it is the --block-size the engine was started with."
             )
+        self.dispatch_observer.record(
+            TURBOQUANT_OP_BUILD_DECODE_TILING,
+            DispatchImplementation.CUSTOM_OP,
+            context_lens=host_context_lens[:tokens],
+            tiling=self._tiling,
+        )
         build_tiling(
             host_context_lens[:tokens],
             self._tiling,

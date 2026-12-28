@@ -24,6 +24,12 @@ from vllm_ascend.attention.turboquant.ops import (
     load_turboquant_extension,
     turboquant_decode_graph_supported,
 )
+from vllm_ascend.attention.turboquant_telemetry import (
+    TURBOQUANT_PROFILE_ENV,
+    TURBOQUANT_PROFILE_NOTICE,
+    TURBOQUANT_PROFILE_TRACE_DIR,
+    turboquant_profile_enabled,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import (
     TurboQuantEmulator,
     turboquant_pi_signs,
@@ -100,6 +106,10 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan
 
 __all__ = [
+    "TURBOQUANT_PROFILE_ENV",
+    "TURBOQUANT_PROFILE_TRACE_DIR",
+    "TURBOQUANT_PROFILE_NOTICE",
+    "turboquant_profile_enabled",
     "E8AttentionImpl",
     "LM4AttentionImpl",
     "AscendTurboQuantBackend",
