@@ -9,6 +9,8 @@ from vllm.model_executor.models.config import MambaModelConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
 
+from vllm_ascend.quantization.quant_type import QuantType
+
 
 def _get_sparse_index_kpool(model_config) -> int | None:
     """Return the active sparse index-kpool ratio, if configured."""
@@ -80,13 +82,13 @@ def verify_and_update_config(cls, vllm_config) -> None:
         hybrid_page_bytes,
         validate_kpool_alignment,
     )
-    from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, resolve_gqa
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import resolve_gqa
     from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
 
     turboquant_active = turboquant_enabled(vllm_config)
     policy = resolve_gqa(vllm_config) if turboquant_active else None
     hybrid_turboquant = policy is not None and policy.uses_exact_cache
-    uses_e8 = policy is not None and policy.codec is GQACodec.E8
+    uses_e8 = policy is not None and policy.codec is QuantType.TURBOQUANT_E8
     if policy is not None and policy.requires_exact_block_size:
         cache_config.block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
     index_kpool = _get_sparse_index_kpool(model_config)

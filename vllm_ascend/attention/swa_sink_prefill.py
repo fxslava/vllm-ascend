@@ -7,8 +7,8 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import TURBOQUANT_E8_QUANT_MODE
-from vllm_ascend.quantization.turboquant_launch import TURBOQUANT_LM4_QUANT_MODE, bound_plan, turboquant_enabled
+from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.turboquant_launch import bound_plan, turboquant_enabled
 
 SWA_SINK_PREFILL_CONFIG_KEY = "swa_sink_prefill"
 SWA_SINK_PREFILL_TILE_ROWS = 128
@@ -136,9 +136,9 @@ class SwaSinkPrefillBuffers:
         config = SwaSinkPrefillConfig.from_vllm_config(vllm_config)
         if not config.enabled or config.precision or getattr(kv_cache_spec, "precision_window", 0):
             return None
-        quant_mode = getattr(kv_cache_spec, "quant_mode", None)
+        codec = getattr(kv_cache_spec, "codec", None)
         floating_backend = "FP16" if getattr(kv_cache_spec, "dtype", None) == torch.float16 else "BF16"
-        backend = {TURBOQUANT_LM4_QUANT_MODE: "LM4", TURBOQUANT_E8_QUANT_MODE: "E8"}.get(quant_mode, floating_backend)
+        backend = {QuantType.TURBOQUANT_LM4: "LM4", QuantType.TURBOQUANT_E8: "E8"}.get(codec, floating_backend)
         block_size = kv_cache_spec.block_size
         buffers = cls(config, vllm_config.model_config.max_model_len, device, backend=backend, block_size=block_size)
         mask_bytes = sum(

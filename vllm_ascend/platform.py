@@ -254,10 +254,11 @@ def _round_block_size_for_turboquant_decode(vllm_config: VllmConfig) -> None:
         hybrid_page_bytes,
         validate_kpool_alignment,
     )
-    from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, resolve_gqa
+    from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import resolve_gqa
+    from vllm_ascend.quantization.quant_type import QuantType
 
     policy = resolve_gqa(vllm_config)
-    uses_e8 = policy.codec is GQACodec.E8
+    uses_e8 = policy.codec is QuantType.TURBOQUANT_E8
     if policy.requires_exact_block_size:
         cache_config.block_size = TURBOQUANT_KERNEL_BLOCK_SIZE
         if cache_config.mamba_cache_mode == "align":
@@ -1640,6 +1641,9 @@ def _apply_turboquant_graph_mode(vllm_config: VllmConfig) -> None:
     compilation_config = vllm_config.compilation_config
     swa_sink = SwaSinkPrefillConfig.from_vllm_config(vllm_config).enabled
     turboquant = turboquant_enabled(vllm_config)
+    if turboquant and getattr(getattr(vllm_config, "model_config", None), "enforce_eager", False) is True:
+        compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        return
     pass_config = getattr(compilation_config, "pass_config", None)
     if (
         (swa_sink or turboquant)
@@ -1692,8 +1696,8 @@ def _apply_turboquant_graph_mode(vllm_config: VllmConfig) -> None:
         compilation_config.cudagraph_mode = downgraded
         return
     logger.warning(
-        "TurboQuant full graph capture requires the scatter and decode kernel stages and registered "
-        "scatter, fused decode and decode tiling operators. Falling back from %s to %s.%s",
+        "TurboQuant full graph capture requires native scatter and decode with registered operators. "
+        "Falling back from %s to %s.%s",
         compilation_config.cudagraph_mode.name,
         downgraded.name,
         " Attention is split out of the graph there; the rest of the model is still captured."

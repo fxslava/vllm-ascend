@@ -261,7 +261,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             spec = turboquant_cache_spec(
                 spec,
                 page_size_padded=padding,
-                quant_mode=policy.codec.value,
+                codec=policy.codec,
                 uses_swa_sink=policy.uses_exact_cache,
                 precision_window=policy.precision_window,
                 swa_sink_checkpoint_pages=vllm_config.scheduler_config.max_num_seqs if checkpoints else 0,

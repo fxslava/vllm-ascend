@@ -28,7 +28,8 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_PLANES,
 )
-from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, TurboQuantPlan, resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan
+from vllm_ascend.quantization.quant_type import QuantType
 
 TURBOQUANT_LM_ROWS_PER_CHUNK: Final[int] = 128
 
@@ -62,7 +63,7 @@ class TurboQuantEmulator:
         device: torch.device,
         pi_signs: torch.Tensor | None = None,
         group: int = TURBOQUANT_GROUP,
-        quant_mode: int | None = None,
+        codec: QuantType | None = None,
         *,
         plan: TurboQuantPlan | None = None,
     ) -> None:
@@ -72,15 +73,11 @@ class TurboQuantEmulator:
         if groups & (groups - 1):
             raise ValueError(f"head_size / group = {groups} must be a power of two: the outer factor is H_{groups}")
         if plan is None:
-            plan = (
-                resolve_plan(None)
-                if quant_mode is None
-                else TurboQuantPlan.from_ops(TurboQuantOpsConfig(quant_mode=quant_mode))
-            )
-        elif quant_mode is not None and quant_mode != plan.ops.quant_mode:
-            raise ValueError("TurboQuant emulator mode disagrees with plan")
+            plan = resolve_plan(None) if codec is None else TurboQuantPlan.from_ops(TurboQuantOpsConfig(codec=codec))
+        elif codec is not None and codec is not plan.ops.codec:
+            raise ValueError("TurboQuant emulator codec disagrees with plan")
         self.plan = plan
-        self.quant_mode = plan.ops.quant_mode
+        self.codec = plan.ops.codec
         self.head_size: Final[int] = head_size
         self.group: Final[int] = group
         self.groups: Final[int] = groups
@@ -203,13 +200,13 @@ class TurboQuantEmulator:
 
     def quantize(self, rotated: torch.Tensor, fold: str = "key") -> tuple[torch.Tensor, torch.Tensor]:
         """Encode cache rows using the same quantizer as the active writers."""
-        if self.quant_mode == GQACodec.LM4:
+        if self.codec is QuantType.TURBOQUANT_LM4:
             return self.quantize_lloyd_max(rotated, fold)
         raise ValueError("E8 requires the packet encoder, not LM4 quantization")
 
     def dequantize(self, codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
         """Reconstruct the active cache codebook in fp32."""
-        if self.quant_mode == GQACodec.LM4:
+        if self.codec is QuantType.TURBOQUANT_LM4:
             return self.dequantize_lloyd_max(codes, scales)
         raise ValueError("E8 requires the packet decoder, not LM4 dequantization")
 

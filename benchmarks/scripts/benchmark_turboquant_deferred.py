@@ -35,7 +35,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_OP_RESHAPE_AND_CACHE,
     TURBOQUANT_OP_RESHAPE_SCATTER,
 )
-from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import GQACodec, resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import resolve_plan
 from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import TurboQuantRuntime
 
 LAYER = "attention"
@@ -87,11 +87,11 @@ def make_layer(args, length, device):
         additional_config=additional,
     )
     plan = resolve_plan(config)
-    if not plan.gqa.enabled or plan.gqa.codec not in (GQACodec.LM4, GQACodec.E8):
-        raise ValueError("Set ENABLE_TURBOQUANT=1 and VLLM_ASCEND_TURBOQUANT_QUANT_MODE=LM4 or E8")
+    if not plan.gqa.enabled:
+        raise ValueError("Set VLLM_ASCEND_TURBOQUANT_QUANT_MODE=LM4 or E8")
     spec = turboquant_cache_spec(
         FullAttentionSpec(block_size=BLOCK, num_kv_heads=KV_HEADS, head_size=HEAD_SIZE, dtype=torch.bfloat16),
-        quant_mode=plan.ops.quant_mode,
+        codec=plan.ops.codec,
         uses_swa_sink=bool(args.window),
         precision_window=plan.gqa.precision_window,
     )

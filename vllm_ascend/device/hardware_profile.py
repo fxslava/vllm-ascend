@@ -223,6 +223,8 @@ class HardwareCapability(Enum):
     GLM_DSA_PACKED_INT8_QSFA = auto()
     # Enable the AttnRes expert-add path for DP-local rows with fine-grained shared TP.
     ATTN_RES_EXPERT_ADD_WITH_FINE_GRAINED_TP = auto()
+    # Ascend 950 native LM4 and compact E8 GQA cache operators.
+    TURBOQUANT_GQA_NATIVE = auto()
 
 
 class WeightFormat(Enum):
@@ -591,6 +593,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.STANDARD_WORKER_PATCHES,
                     HardwareCapability.SWIGLU_OAI_MX_QUANT,
                     HardwareCapability.TRITON_BATCH_MEMCPY,
+                    HardwareCapability.TURBOQUANT_GQA_NATIVE,
                     HardwareCapability.UNRESTRICTED_MLAPO,
                     HardwareCapability.NPU_TOP_K_TOP_P,
                 }

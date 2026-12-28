@@ -213,8 +213,18 @@ def write_e8_device_slots(
     slots: torch.Tensor,
     emulator: TurboQuantEmulator,
     codebook: tuple[torch.Tensor, torch.Tensor],
+    *,
+    trusted: bool = False,
 ) -> None:
-    """Scatter scheduler-validated evictions without a host read or packet read-modify-write."""
+    """Scatter live packet rows. Scheduler-prepared live extents bypass compaction."""
+    if not trusted:
+        # The eager fallback may receive padded -1 slots. Never index the last packet with them.
+        rows = torch.nonzero(slots >= 0, as_tuple=True)[0]
+        if rows.numel() == 0:
+            return
+        slots = slots.index_select(0, rows)
+        key = key.index_select(0, rows)
+        value = value.index_select(0, rows)
     labels, scales = encode_e8_rotated_device(emulator.rotate(torch.stack((key, value))), codebook)
     heads = key_cache.shape[2]
     slots = slots.long()

@@ -19,9 +19,10 @@ from vllm_ascend.attention.turboquant.ops import (
     _is_op_registered,
     _stream_is_capturing,
     load_turboquant_extension,
+    native_e8_decode,
     turboquant_aic_capacity,
     turboquant_decode_graph_supported,
-    turboquant_e8_standalone_supported,
+    validate_native_ops,
 )
 from vllm_ascend.attention.turboquant.precision import PrecisionPlanner, PrecisionRequest
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
@@ -38,8 +39,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_FUSED_CONTEXT_LIMIT,
     TURBOQUANT_KERNEL_BLOCK_SIZE,
     TURBOQUANT_OP_BUILD_DECODE_TILING,
-    TURBOQUANT_OP_FUSED_DECODE,
-    TURBOQUANT_OP_RESHAPE_AND_CACHE,
     TURBOQUANT_STAGING_SLOTS,
     TurboQuantDecodePlan,
     TurboQuantKernelStage,
@@ -134,10 +133,13 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         self._num_heads = int(vllm_config.model_config.get_num_attention_heads(vllm_config.parallel_config))
         self._heads_per_task = turboquant_decode_heads_per_task(self._num_heads, self._num_kv_heads)
         ops_config = self.plan.ops
+        if device.type == "npu":
+            validate_native_ops(self.plan)
         self._ops_namespace = ops_config.ops_namespace
         self._prefill_kernel_enabled = ops_config.enables(TurboQuantKernelStage.RESHAPE_AND_CACHE)
         self._uses_e8 = ops_config.uses_e8
-        self._standalone_e8 = self.plan.native_e8(turboquant_e8_standalone_supported)
+        self._standalone_e8 = native_e8_decode(self.plan)
+        self._e8_reference_scatter = self._standalone_e8 and not ops_config.enables(TurboQuantKernelStage.SCATTER)
         self._uses_swa_sink = self.plan.gqa.uses_exact_cache
         max_model_len = getattr(vllm_config.model_config, "max_model_len", 0)
         if self._uses_e8 or self.plan.gqa.precision_window:
@@ -145,7 +147,9 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 self.max_num_blocks_per_req = -(-max_model_len // self._block_size)
             if block_table_width and not self._uses_swa_sink:
                 self.max_num_blocks_per_req = max(block_table_width, self.max_num_blocks_per_req)
-        self._e8_reader_enabled = self._uses_e8 and ops_config.enables(TurboQuantKernelStage.DECODE)
+        self._e8_reader_enabled = (
+            self._uses_e8 and ops_config.enables(TurboQuantKernelStage.DECODE) and not self.plan.gqa.precision_window
+        )
         if self._uses_swa_sink:
             window = self.plan.gqa.precision_window
             if self.plan.gqa.requires_exact_block_size and self.plan.block_size != TURBOQUANT_KERNEL_BLOCK_SIZE:
@@ -155,11 +159,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                     window, self._max_num_reqs, max_model_len, device, plan=self.plan, native_decode=self._standalone_e8
                 )
                 if not self._standalone_e8:
-                    if self._uses_e8:
-                        logger.warning(
-                            "TurboQuant precision E8 reference decode selected. "
-                            "Native scatter/decode unavailable or disabled."
-                        )
                     return
                 if not _is_op_registered(E8_OPS_NAMESPACE, "decode_with_stats"):
                     raise RuntimeError("TurboQuant precision E8 needs decode_with_stats. Rebuild the native extension.")
@@ -182,21 +181,18 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         if (
             max_model_len
             and not self._uses_swa_sink
-            and (not self._uses_e8 or self._standalone_e8)
+            and (not self._uses_e8 or ops_config.kernel_stages)
             and not getattr(vllm_config.parallel_config, "enable_dbo", False)
         ):
             self._prefill_workspace = TurboQuantPrefillWorkspace.allocate(
-                max_model_len, self._block_size, self._num_kv_heads, self._head_size, device, e8=self._standalone_e8
+                max_model_len, self._block_size, self._num_kv_heads, self._head_size, device, e8=self._uses_e8
             )
         if self._uses_e8 and not self._standalone_e8:
             return
 
-        if ops_config.enables(TurboQuantKernelStage.DECODE):
+        self._native_decode_enabled = ops_config.enables(TurboQuantKernelStage.DECODE)
+        if self._native_decode_enabled:
             load_turboquant_extension()
-        self._native_decode_enabled = self._standalone_e8 or (
-            ops_config.enables(TurboQuantKernelStage.DECODE)
-            and _is_op_registered(self._ops_namespace, TURBOQUANT_OP_FUSED_DECODE)
-        )
         self._aic_core_count = (
             turboquant_aic_capacity(device, self._ops_namespace) if self._native_decode_enabled else 0
         )
@@ -394,12 +390,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 if self._standalone_e8:
                     self._prepare_precision_decode(fields, common_attn_metadata, block_table, seq_lens)
                 return fields
-            use_e8_reader = (
-                self._e8_reader_enabled
-                and not dummy
-                and load_turboquant_extension()
-                and _is_op_registered(E8_OPS_NAMESPACE, "reader")
-            )
             return self._hybrid_metadata.build(
                 block_table=common_attn_metadata.turboquant_block_table_cpu,
                 request_slots=common_attn_metadata.turboquant_bf16_slots_cpu,
@@ -410,7 +400,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 num_blocks=common_attn_metadata.turboquant_num_blocks,
                 num_kv_heads=self._num_kv_heads,
                 uses_e8=self._uses_e8,
-                use_e8_reader=use_e8_reader,
+                use_e8_reader=self._e8_reader_enabled and not dummy,
             )
         if getattr(self, "_uses_e8", False) and not (
             getattr(self, "_standalone_e8", False)
@@ -427,26 +417,32 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         context_lens, host_context_lens = self._refresh_context_lens(common_attn_metadata, seq_lens)
         tokens = int(context_lens.numel())
         self._reject_multi_token_steps(common_attn_metadata, tokens)
-        self._refresh_tiling(host_context_lens, tokens)
-        slot_mapping = None
-        ingestion_slot_mapping = None
-        strip_plan = None
-        trusted_prefill_slots = False
-        if getattr(common_attn_metadata, "attn_state", None) == AscendAttentionState.DecodeOnly:
+        decode = getattr(common_attn_metadata, "attn_state", None) == AscendAttentionState.DecodeOnly
+        if decode:
             source = common_attn_metadata.slot_mapping
             if source.numel() < tokens:
                 raise RuntimeError("TurboQuant decode slot mapping does not cover the padded capture extent")
             live_tokens = int(common_attn_metadata.num_actual_tokens)
             if not 0 <= live_tokens <= tokens:
                 raise RuntimeError("TurboQuant live decode token count exceeds the padded capture extent")
+        self._refresh_tiling(host_context_lens, tokens)
+        slot_mapping = None
+        ingestion_slot_mapping = None
+        strip_plan = None
+        trusted_prefill_slots = False
+        if decode:
             slot_mapping = self._decode_slot_mapping[:tokens]
             slot_mapping.copy_(source[:tokens])
             slot_mapping[live_tokens:].fill_(-1)
+            if getattr(self, "_e8_reference_scatter", False):
+                # Slice the live extent once. Device-side mask compaction would synchronize every layer.
+                slot_mapping = (
+                    slot_mapping[:0]
+                    if getattr(common_attn_metadata, "offload_dummy", False)
+                    else slot_mapping[:live_tokens]
+                )
         elif (live_tokens := getattr(common_attn_metadata, "num_actual_tokens", 0)) > 0:
-            prepare_strip_plan = False
-            if live_tokens > tokens and self._prefill_kernel_enabled:
-                load_turboquant_extension()
-                prepare_strip_plan = _is_op_registered(self._ops_namespace, TURBOQUANT_OP_RESHAPE_AND_CACHE)
+            prepare_strip_plan = live_tokens > tokens and self._prefill_kernel_enabled
             if prepare_strip_plan and _stream_is_capturing():
                 raise RuntimeError("TurboQuant prefill ingestion planning requires metadata outside graph capture")
             source = common_attn_metadata.slot_mapping[:live_tokens]
@@ -533,9 +529,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         host_blocks = common.turboquant_block_table_cpu
         if host_blocks is None:
             raise RuntimeError("TurboQuant E8 requires the scheduler's CPU block-table mirror")
-        use_reader = (
-            self._e8_reader_enabled and load_turboquant_extension() and _is_op_registered(E8_OPS_NAMESPACE, "reader")
-        )
         is_prefilling = getattr(common, "is_prefilling", None)
         return prepare_batch(
             host_blocks,
@@ -546,7 +539,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             block_size=self._block_size,
             num_kv_heads=self._num_kv_heads,
             device=self._e8_device,
-            use_reader=use_reader,
+            use_reader=self._e8_reader_enabled,
             is_prefilling=is_prefilling.tolist() if is_prefilling is not None else None,
         )
 
@@ -652,7 +645,7 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         namespace = getattr(torch.ops, self._ops_namespace, None)
         build_tiling = getattr(namespace, TURBOQUANT_OP_BUILD_DECODE_TILING, None) if namespace else None
         if build_tiling is None:
-            return
+            raise RuntimeError(f"torch.ops.{self._ops_namespace}.{TURBOQUANT_OP_BUILD_DECODE_TILING} is not registered")
         if self._block_size % 64 or self._block_size & (self._block_size - 1):
             raise RuntimeError(
                 f"the TurboQuant fused decode's closed-form tile cursor needs block_size to be a "

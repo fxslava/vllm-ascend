@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
@@ -30,7 +31,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import SW
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_LABEL_ROW_BYTES,
     E8_PACK_FACTOR,
-    TURBOQUANT_E8_QUANT_MODE,
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_PLANES,
     TURBOQUANT_SCALE_DTYPE,
@@ -38,7 +38,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     FixedReserve,
     turboquant_packed_bytes,
 )
-from vllm_ascend.quantization.turboquant_launch import TURBOQUANT_LM4_QUANT_MODE
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 @dataclass(kw_only=True)
@@ -535,14 +535,7 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
 class AscendTurboQuantAttentionSpec(FullAttentionSpec):
     """Full-attention cache spec for the TurboQuant KV cache.
 
-    The stock :class:`FullAttentionSpec` sizes a page from the *unpacked* head
-    size and the model dtype, which over-allocates this layout roughly fourfold
-    and leaves the 4-bit cache with no capacity gain at all. It also has no
-    concept of the fp32 scale plane, so the scales ended up in a side allocation
-    that the block allocator could not see (the backend's own fallback, see
-    ``AscendTurboQuantBackendImpl._ensure_scale_cache``).
-
-    A native INT4 page holds three things:
+    An LM4 page holds three things:
 
     * the packed key plane, ``block_size * num_kv_heads * head_size/2`` INT8,
     * the packed value plane, the same again,
@@ -565,19 +558,19 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
     pack_factor: int = TURBOQUANT_PACK_FACTOR
     num_planes: int = TURBOQUANT_PLANES
     scale_dtype: torch.dtype = TURBOQUANT_SCALE_DTYPE
-    quant_mode: int = TURBOQUANT_LM4_QUANT_MODE
+    codec: QuantType = QuantType.TURBOQUANT_LM4
     uses_swa_sink: bool = False
     swa_sink_checkpoint_pages: int = 0
     precision_window: int = 0
 
     @property
     def uses_e8(self) -> bool:
-        return self.quant_mode == TURBOQUANT_E8_QUANT_MODE
+        return self.codec is QuantType.TURBOQUANT_E8
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.quant_mode not in (TURBOQUANT_LM4_QUANT_MODE, TURBOQUANT_E8_QUANT_MODE):
-            raise ValueError(f"Invalid TurboQuant quant_mode={self.quant_mode!r}")
+        if self.codec not in (QuantType.TURBOQUANT_LM4, QuantType.TURBOQUANT_E8):
+            raise ValueError(f"Invalid TurboQuant codec={self.codec!r}")
         pack_factor = E8_PACK_FACTOR if self.uses_e8 else TURBOQUANT_PACK_FACTOR
         if not isinstance(self.pack_factor, int) or self.pack_factor != pack_factor:
             raise ValueError(f"TurboQuant requires pack_factor={pack_factor}, got {self.pack_factor!r}")
@@ -656,7 +649,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
                 spec.pack_factor,
                 spec.num_planes,
                 spec.scale_dtype,
-                spec.quant_mode,
+                spec.codec,
                 spec.uses_swa_sink,
                 spec.swa_sink_checkpoint_pages,
                 spec.precision_window,
@@ -665,7 +658,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
                 first.pack_factor,
                 first.num_planes,
                 first.scale_dtype,
-                first.quant_mode,
+                first.codec,
                 first.uses_swa_sink,
                 first.swa_sink_checkpoint_pages,
                 first.precision_window,
@@ -678,7 +671,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
             pack_factor=first.pack_factor,
             num_planes=first.num_planes,
             scale_dtype=first.scale_dtype,
-            quant_mode=first.quant_mode,
+            codec=first.codec,
             uses_swa_sink=first.uses_swa_sink,
             swa_sink_checkpoint_pages=first.swa_sink_checkpoint_pages,
             precision_window=first.precision_window,
@@ -694,7 +687,7 @@ def turboquant_cache_spec(
     spec: FullAttentionSpec,
     *,
     page_size_padded: int | None = None,
-    quant_mode: int = TURBOQUANT_LM4_QUANT_MODE,
+    codec: QuantType = QuantType.TURBOQUANT_LM4,
     uses_swa_sink: bool = False,
     swa_sink_checkpoint_pages: int = 0,
     precision_window: int = 0,
@@ -705,9 +698,11 @@ def turboquant_cache_spec(
     size, head counts, dtype and scheduler-visible attributes. Hybrid groups
     use page_size_padded to match the recurrent layers during scheduling.
     """
+    if spec.kv_quant_mode != KVQuantMode.NONE:
+        raise ValueError("TurboQuant GQA requires an unquantized source KV cache. Disable per-layer KV quantization.")
     spec_fields = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
-    spec_fields["quant_mode"] = quant_mode
-    spec_fields["pack_factor"] = E8_PACK_FACTOR if quant_mode == TURBOQUANT_E8_QUANT_MODE else TURBOQUANT_PACK_FACTOR
+    spec_fields["codec"] = codec
+    spec_fields["pack_factor"] = E8_PACK_FACTOR if codec is QuantType.TURBOQUANT_E8 else TURBOQUANT_PACK_FACTOR
     spec_fields["precision_window"] = precision_window
     spec_fields["uses_swa_sink"] = uses_swa_sink
     spec_fields["swa_sink_checkpoint_pages"] = swa_sink_checkpoint_pages

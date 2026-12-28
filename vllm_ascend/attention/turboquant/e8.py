@@ -40,7 +40,7 @@ class E8AttentionImpl(AscendTurboQuantBackendImpl):
             cache,
             slots,
             workspace=getattr(metadata, "turboquant_prefill_workspace", None),
-            trusted=has_ring and key.device.type != "cpu",
+            trusted=key.device.type != "cpu",
         )
 
     def _evict(self, key, value, cache, slots, *, workspace=None, trusted=True):
@@ -77,6 +77,7 @@ class E8AttentionImpl(AscendTurboQuantBackendImpl):
             metadata.fallback_e8_slots[index],
             self.emulator,
             workspace=workspace,
+            trusted_evictions=key.device.type != "cpu",
         )
         if not prefix:
             return key, value
@@ -185,6 +186,7 @@ class E8AttentionImpl(AscendTurboQuantBackendImpl):
                 attn_metadata.slot_mapping[:num_tokens],
                 emulator,
                 workspace=workspace,
+                trusted_evictions=key.device.type != "cpu",
             )
             attention_utils.notify_kv_cache_written()
         if direct:
@@ -295,9 +297,17 @@ class E8AttentionImpl(AscendTurboQuantBackendImpl):
         if (key is None) != (value is None):
             raise ValueError("Standalone E8 needs both K/V inputs or both prepacked cache planes")
         if key is not None and self.kv_sharing_target_layer_name is None:
-            self.adapter.write_e8_slots(
-                key[:tokens], value[:tokens], *kv_cache, slots[:tokens], emulator, plan.aic_capacity
-            )
+            writes = slots.numel()
+            if writes:
+                self.adapter.write_e8_slots(
+                    key[:writes],
+                    value[:writes],
+                    *kv_cache,
+                    slots,
+                    emulator,
+                    plan.aic_capacity,
+                    trusted_evictions=True,
+                )
             attention_utils.notify_kv_cache_written()
         rotated_query = emulator.rotate(query[:tokens]) * emulator.inv_sqrt_len
         turboquant_e8.decode(
@@ -373,7 +383,10 @@ class E8AttentionImpl(AscendTurboQuantBackendImpl):
             getattr(self, "_standalone_e8", False) and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
         )
         if ops._stream_is_capturing() and (
-            not standalone_decode or self.emulator is None or self.adapter._e8_encoder_codebook is None
+            not standalone_decode
+            or not self.adapter.native_e8_scatter
+            or self.emulator is None
+            or self.adapter._e8_encoder_codebook is None
         ):
             raise RuntimeError("TurboQuant E8 capture requires warmed standalone scatter and decode")
         self._bind_codec_constants(layer, query.device)

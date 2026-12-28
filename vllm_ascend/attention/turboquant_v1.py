@@ -48,7 +48,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_LM_EPS,
     TURBOQUANT_LM_REDUCTION_LANES,
     TURBOQUANT_LM_THRESHOLDS,
-    TURBOQUANT_NAMESPACE_ENV,
     TURBOQUANT_NIBBLE_LEVELS,
     TURBOQUANT_NIBBLE_MASK,
     TURBOQUANT_NZ_FP32_PER_BLOCK,
@@ -125,7 +124,6 @@ __all__ = [
     "TURBOQUANT_LM_EPS",
     "TURBOQUANT_LM_REDUCTION_LANES",
     "TURBOQUANT_LM_THRESHOLDS",
-    "TURBOQUANT_NAMESPACE_ENV",
     "TURBOQUANT_NIBBLE_LEVELS",
     "TURBOQUANT_NIBBLE_MASK",
     "TURBOQUANT_NZ_FP32_PER_BLOCK",
@@ -192,9 +190,10 @@ class AscendTurboQuantBackend(AscendAttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None, *, plan: TurboQuantPlan | None = None) -> list[int]:
-        if getattr(kv_cache_spec, "uses_e8", None) is True or (plan or resolve_plan(None)).ops.uses_e8:
-            return list(E8_BLOCK_SIZES)
-        return [TURBOQUANT_KERNEL_BLOCK_SIZE]
+        uses_e8 = getattr(kv_cache_spec, "uses_e8", None)
+        if uses_e8 is None:
+            uses_e8 = (plan or resolve_plan(None)).ops.uses_e8
+        return list(E8_BLOCK_SIZES) if uses_e8 else [TURBOQUANT_KERNEL_BLOCK_SIZE]
 
     @classmethod
     def supports_pcp(cls) -> bool:

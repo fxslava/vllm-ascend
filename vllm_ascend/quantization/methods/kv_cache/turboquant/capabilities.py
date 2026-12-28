@@ -1,4 +1,4 @@
-"""Selector and capture gates. Operator availability remains a live probe."""
+"""Compatibility checks for TurboQuant backend selection and graph capture."""
 
 from collections.abc import Callable
 from functools import wraps
@@ -7,17 +7,39 @@ from typing import Any
 from vllm_ascend.quantization.turboquant_launch import turboquant_enabled
 
 
+def validate_weight_config(vllm_config: Any) -> None:
+    """Reject attention recipes that would replace the selected GQA cache implementation."""
+    quant_config = getattr(vllm_config, "quant_config", None)
+    if quant_config is None:
+        return
+
+    # ModelSlim resolves these recipes from the checkpoint even with --kv-cache-dtype auto.
+    # Projection and MoE quantization remain independent of the attention cache.
+    for flag, recipe in (
+        ("enable_c8_quant", "C8"),
+        ("enable_qfa_int8_quant", "QFA INT8"),
+        ("enable_fa_quant", "FA quantization"),
+        ("enable_indexer_quant", "indexer quantization"),
+        ("enable_hif8_c8_quant", "HIF8"),
+    ):
+        if getattr(quant_config, flag, False) is True:
+            raise ValueError(
+                f"TurboQuant GQA cannot use a checkpoint with an active {recipe} attention recipe. "
+                "Use a checkpoint without attention quantization or disable TurboQuant."
+            )
+
+
 def selects_gqa(backend_key: tuple[bool, bool, bool], selector: Any) -> bool:
     """Apply the strict GQA switch before normal platform dispatch."""
     if not turboquant_enabled():
         return False
     if backend_key != (False, False, False):
         raise NotImplementedError(
-            "ENABLE_TURBOQUANT=1 selects the TurboQuant GQA backend, which has no MLA, "
+            "VLLM_ASCEND_ENABLE_TURBOQUANT=1 selects the TurboQuant GQA backend, which has no MLA, "
             f"sparse or compressed variant (use_mla, use_sparse, use_compress) = {backend_key}."
         )
     if selector.use_pcp:
-        raise NotImplementedError("ENABLE_TURBOQUANT=1 is incompatible with prefill context parallel.")
+        raise NotImplementedError("VLLM_ASCEND_ENABLE_TURBOQUANT=1 is incompatible with prefill context parallel.")
     return True
 
 

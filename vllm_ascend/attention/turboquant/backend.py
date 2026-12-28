@@ -126,7 +126,7 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
         staged = ", ".join(sorted(stage.value for stage in self.adapter.config.kernel_stages))
         logger.info_once(
             "TurboQuant backend active: %s KV cache, kernel stages=%s, ops namespace=%s",
-            turboquant_mode_name(self.adapter.config.quant_mode),
+            turboquant_mode_name(self.adapter.config.codec),
             staged or "none (all golden)",
             turboquant_e8.E8_OPS_NAMESPACE if self._uses_e8 else self.adapter.config.ops_namespace,
         )

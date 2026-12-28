@@ -24,7 +24,7 @@ from enum import Enum
 
 
 class QuantType(Enum):
-    """Quantization type enum for MoE schemes."""
+    """Quantization schemes for weights and independently selected KV caches."""
 
     NONE = 0  # No quantization
     W8A8 = 1  # W and A are INT8
@@ -36,6 +36,10 @@ class QuantType(Enum):
     W8A8FP = 7  # W and A are FP8
     W4A16MXFP = 8  # W is MXFP4, A is BF16 or FP16
     W8A8FP8_BLOCK = 9  # W and A are FP8 with 128x128 block-wise weight scales
+
+    # GQA cache codecs. Their enum values are independent of native operator arguments.
+    TURBOQUANT_LM4 = 10
+    TURBOQUANT_E8 = 11
 
 
 # Quant types whose weight layouts the A5 MegaMoe (FUSED_MC2) operator supports.

@@ -68,8 +68,8 @@ class LM4AttentionImpl(AscendTurboQuantBackendImpl):
             raise ValueError(
                 f"TurboQuant kernel stages {stage_names} are switched on, but all three kernels are "
                 f"specialised to head_size {TURBOQUANT_KERNEL_HEAD_SIZE} and this model's is "
-                f"{self.head_size}. The golden model has no such constraint: unset "
-                f"{TURBOQUANT_STAGES_ENV} to run this shape."
+                f"{self.head_size}. Set "
+                f"{TURBOQUANT_STAGES_ENV}=all to run this shape."
             )
 
         if enabled_writers and self.num_kv_heads != TURBOQUANT_KERNEL_KV_HEADS:
@@ -85,7 +85,7 @@ class LM4AttentionImpl(AscendTurboQuantBackendImpl):
                 f"the TurboQuant fused decode refuses num_kv_heads outside 1.."
                 f"{TURBOQUANT_DECODE_MAX_KV_HEADS} (valid_launch), and this model has "
                 f"{self.num_kv_heads}. This is the constraint a GQA model is most likely to hit; "
-                f"unset {TURBOQUANT_STAGES_ENV} or drop the 'decode' stage to run golden."
+                f"set {TURBOQUANT_STAGES_ENV}=decode to run reference decode."
             )
         if decode_enabled and self.num_heads % max(self.num_kv_heads, 1):
             raise ValueError(

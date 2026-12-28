@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Final
 
 import torch
 
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
-from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
-    TURBOQUANT_E8_QUANT_MODE as TURBOQUANT_E8_QUANT_MODE,
+from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.turboquant_launch import (
+    TURBOQUANT_STAGES_ENV as TURBOQUANT_STAGES_ENV,
 )
 from vllm_ascend.quantization.turboquant_launch import (
-    TURBOQUANT_LM4_QUANT_MODE,
     LaunchConfig,
     bound_plan,
     resolve_launch,
-    turboquant_quant_mode,
+)
+from vllm_ascend.quantization.turboquant_launch import (
+    TurboQuantKernelStage as TurboQuantKernelStage,
 )
 
 TURBOQUANT_PI_SEED: Final[int] = 0x5F3759DF
@@ -87,10 +89,6 @@ TURBOQUANT_LM_REDUCTION_LANES: Final[int] = 64
 
 LM4_DECODE_UNPACK: Final[int] = 3
 
-TURBOQUANT_STAGES_ENV: Final[str] = "TURBOQUANT_KERNEL_STAGES"
-
-TURBOQUANT_NAMESPACE_ENV: Final[str] = "TURBOQUANT_OPS_NAMESPACE"
-
 TURBOQUANT_DEFAULT_NAMESPACE: Final[str] = "turboquant_ops"
 
 TURBOQUANT_HYBRID_CONFIG_KEY: Final[str] = "turboquant_hybrid"
@@ -130,16 +128,6 @@ def precision_window(vllm_config: Any, prefill: SwaSinkPrefillConfig) -> int:
     return min(window, getattr(vllm_config.model_config, "max_model_len", window))
 
 
-class TurboQuantKernelStage(str, Enum):
-    ROTATE = "rotate"
-    QUANTIZE = "quantize"
-    SCATTER = "scatter"
-    GATHER = "gather"
-    DEQUANTIZE = "dequantize"
-    RESHAPE_AND_CACHE = "reshape_and_cache"
-    DECODE = "decode"
-
-
 class TurboQuantValueLayout(str, Enum):
     TOKEN_MAJOR = "token_major"
     CHANNEL_MAJOR = "channel_major"
@@ -156,11 +144,11 @@ class TurboQuantOpsConfig:
     ops_namespace: str = TURBOQUANT_DEFAULT_NAMESPACE
     kernel_stages: frozenset[TurboQuantKernelStage] = frozenset()
     value_layout: TurboQuantValueLayout = TurboQuantValueLayout.TOKEN_MAJOR
-    quant_mode: int = field(default_factory=turboquant_quant_mode)
+    codec: QuantType = QuantType.TURBOQUANT_LM4
 
     def __post_init__(self) -> None:
-        if self.quant_mode not in (TURBOQUANT_LM4_QUANT_MODE, TURBOQUANT_E8_QUANT_MODE):
-            raise ValueError(f"Invalid TurboQuant quant_mode={self.quant_mode!r}")
+        if self.codec not in (QuantType.TURBOQUANT_LM4, QuantType.TURBOQUANT_E8):
+            raise ValueError(f"Invalid TurboQuant codec={self.codec!r}")
 
     @property
     def decode_unpack(self) -> int:
@@ -170,7 +158,7 @@ class TurboQuantOpsConfig:
 
     @property
     def uses_e8(self) -> bool:
-        return self.quant_mode == TURBOQUANT_E8_QUANT_MODE
+        return self.codec == QuantType.TURBOQUANT_E8
 
     @classmethod
     def from_env(cls, vllm_config: Any = None) -> TurboQuantOpsConfig:
@@ -178,42 +166,15 @@ class TurboQuantOpsConfig:
 
     @classmethod
     def from_launch(cls, launch: LaunchConfig) -> TurboQuantOpsConfig:
-        stage_selection = launch.kernel_stages.strip().lower()
-        if stage_selection in ("", "none", "0", "off"):
-            kernel_stages: frozenset[TurboQuantKernelStage] = frozenset()
-        elif stage_selection in ("all", "1", "on"):
-            kernel_stages = frozenset(TurboQuantKernelStage)
-        else:
-            kernel_stages = cls._parse_stages(stage_selection)
-        return cls(
-            ops_namespace=launch.ops_namespace,
-            kernel_stages=kernel_stages,
-            quant_mode=launch.quant_mode,
-        )
-
-    @staticmethod
-    def _parse_stages(raw: str) -> frozenset[TurboQuantKernelStage]:
-        known = {stage.value: stage for stage in TurboQuantKernelStage}
-        selected: set[TurboQuantKernelStage] = set()
-        for name in (part.strip() for part in raw.split(",")):
-            if not name:
-                continue
-            stage = known.get(name)
-            if stage is None:
-                raise ValueError(
-                    f"{TURBOQUANT_STAGES_ENV} names an unknown stage {name!r}; "
-                    f"known stages are {sorted(known)} plus 'all' and 'none'"
-                )
-            selected.add(stage)
-        return frozenset(selected)
+        return cls(kernel_stages=launch.kernel_stages, codec=launch.codec or QuantType.TURBOQUANT_LM4)
 
     def enables(self, stage: TurboQuantKernelStage) -> bool:
         return stage in self.kernel_stages
 
 
-def turboquant_mode_name(mode: int) -> str:
+def turboquant_mode_name(mode: QuantType) -> str:
     """Name the actual cache codebook in startup diagnostics."""
-    return {TURBOQUANT_LM4_QUANT_MODE: "LM4 (Lloyd-Max)", TURBOQUANT_E8_QUANT_MODE: "E8 packets"}[mode]
+    return {QuantType.TURBOQUANT_LM4: "LM4 (Lloyd-Max)", QuantType.TURBOQUANT_E8: "E8 packets"}[mode]
 
 
 TURBOQUANT_STAGE_ROTATED_BASIS: Final[int] = 0

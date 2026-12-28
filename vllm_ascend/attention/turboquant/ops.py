@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -18,7 +18,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_SPLITS,
-    TURBOQUANT_DEFAULT_NAMESPACE,
     TURBOQUANT_FUSED_CONTEXT_LIMIT,
     TURBOQUANT_KERNEL_DTYPE,
     TURBOQUANT_KERNEL_OPS,
@@ -31,9 +30,9 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_OP_RESHAPE_SCATTER,
     TURBOQUANT_OP_ROTATE,
     TURBOQUANT_OP_UNPACK_DEQUANT,
-    TURBOQUANT_REGISTERED_OPS,
     TURBOQUANT_STAGE_ROTATED_BASIS,
     TURBOQUANT_STAGE_UNROTATED,
+    TURBOQUANT_STAGES_ENV,
     TurboQuantKernelStage,
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
@@ -61,6 +60,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.workspace import E8_PA
 _EXTENSION = "vllm_ascend.vllm_ascend_C"
 _TURBOQUANT_EXTENSION_LOADED: bool | None = None
 _SPLIT_K_ONLY_CONTEXT_LIMIT = 0
+LM4_INGRESS_MODE = 1
 
 
 TURBOQUANT_PARTIAL_SUM_LANE = 8
@@ -76,14 +76,19 @@ def split_k_lse(workspace: torch.Tensor, tokens: int, heads: int, splits: int, h
 
 
 def _is_op_registered(namespace: str, op_name: str) -> bool:
+    """Check executable dispatch keys. A schema or Meta implementation alone cannot serve requests."""
+    name = f"{namespace}::{op_name}"
     try:
-        return bool(torch._C._dispatch_has_kernel(f"{namespace}::{op_name}"))
-    except (AttributeError, RuntimeError):
-        try:
-            getattr(getattr(torch.ops, namespace), op_name)
-        except (AttributeError, RuntimeError):
+        if op_name in (TURBOQUANT_OP_AIC_CAPACITY, "scratch_bytes"):
+            # Scalar-only helpers are registered without a dispatch key.
+            return torch._C._dispatch_has_kernel_for_dispatch_key(name, "CompositeImplicitAutograd")
+        if op_name == TURBOQUANT_OP_BUILD_DECODE_TILING and not torch._C._dispatch_has_kernel_for_dispatch_key(
+            name, "CPU"
+        ):
             return False
-        return True
+        return torch._C._dispatch_has_kernel_for_dispatch_key(name, "PrivateUse1")
+    except RuntimeError:
+        return False
 
 
 def load_turboquant_extension(*, required: bool = False) -> bool:
@@ -115,27 +120,69 @@ def load_turboquant_extension(*, required: bool = False) -> bool:
             else:
                 reason = "native extension import failed"
             raise ValueError(
-                f"Standalone TurboQuant E8 {reason} ({_EXTENSION}, plugin code {__file__}): {exc}"
+                f"TurboQuant {reason} ({_EXTENSION}, plugin code {__file__}): {exc}. "
+                f"Install the Ascend 950 extension or set {TURBOQUANT_STAGES_ENV}=all for reference execution."
             ) from exc
         logger.debug("TurboQuant: vllm_ascend.vllm_ascend_C did not import (%s).", exc)
     return _TURBOQUANT_EXTENSION_LOADED
 
 
-def turboquant_decode_graph_supported(vllm_config=None, *, plan: TurboQuantPlan | None = None) -> bool:
-    """Full decode capture requires kernel ingress, decode and host tiling.
+def _native_ops(
+    config: TurboQuantOpsConfig, *, precision: bool = False, sink_tail: bool = False
+) -> Iterator[tuple[str, str]]:
+    """Yield the operator contracts for the selected stages and cache policy."""
+    namespace = config.ops_namespace
+    decode = config.enables(TurboQuantKernelStage.DECODE)
+    if not config.uses_e8:
+        for name, stage in TURBOQUANT_KERNEL_OPS.items():
+            if config.enables(stage):
+                yield namespace, name
+        if decode:
+            yield namespace, TURBOQUANT_OP_BUILD_DECODE_TILING
+            yield namespace, TURBOQUANT_OP_AIC_CAPACITY
+        return
 
-    Prefill and mixed batches still use host metadata and must remain outside
-    the full graph. Check registrations as well as stage selection: a missing
-    kernel otherwise silently selects the uncapturable emulator.
-    """
+    e8 = turboquant_e8.E8_OPS_NAMESPACE
+    scatter = config.enables(TurboQuantKernelStage.SCATTER)
+    if config.enables(TurboQuantKernelStage.DEQUANTIZE):
+        yield e8, "dequant_packet"
+    if scatter and not sink_tail:
+        yield e8, "scatter"
+    if decode and not precision:
+        yield e8, "reader"
+    if decode and not sink_tail:
+        yield e8, "decode_with_stats" if precision else "decode"
+        yield e8, "scratch_bytes"
+    if (scatter or decode) and not sink_tail:
+        yield namespace, TURBOQUANT_OP_AIC_CAPACITY
+
+
+def validate_native_ops(plan: TurboQuantPlan) -> None:
+    """Check all requested registrations in the current process before execution."""
+    precision = bool(plan.gqa.precision_window)
+    operators = tuple(_native_ops(plan.ops, precision=precision, sink_tail=plan.gqa.uses_exact_cache and not precision))
+    if not operators:
+        return
+    load_turboquant_extension(required=True)
+    missing = [f"{ns}::{name}" for ns, name in operators if not _is_op_registered(ns, name)]
+    if missing:
+        origin = getattr(sys.modules.get(_EXTENSION), "__file__", _EXTENSION)
+        raise ValueError(
+            f"TurboQuant missing operators in {origin}: {', '.join(missing)}. "
+            f"Check the Ascend 950 extension or set {TURBOQUANT_STAGES_ENV}=all for reference execution."
+        )
+
+
+def turboquant_decode_graph_supported(vllm_config=None, *, plan: TurboQuantPlan | None = None) -> bool:
+    """Only padded, kernel-only single-token decode can run inside FULL graphs."""
     plan = plan or resolve_plan(vllm_config)
-    if plan.gqa.uses_exact_cache:
-        return False
     config = plan.ops
-    if config.uses_e8:
-        return plan.native_e8(turboquant_e8_standalone_supported)
-    if not all(config.enables(stage) for stage in (TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)):
+    if plan.gqa.uses_exact_cache or not all(
+        config.enables(stage) for stage in (TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)
+    ):
         return False
+    if config.uses_e8:
+        return turboquant_e8_standalone_supported(config)
     load_turboquant_extension()
     return all(
         _is_op_registered(config.ops_namespace, name)
@@ -148,41 +195,27 @@ def turboquant_decode_graph_supported(vllm_config=None, *, plan: TurboQuantPlan 
     )
 
 
-def turboquant_e8_standalone_supported(config: TurboQuantOpsConfig | None = None, *, required: bool = False) -> bool:
-    """Probe graph support quietly, or diagnose a required standalone serving path."""
-    config = resolve_plan(None).ops if config is None else config
-    stages = (TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)
-    if not config.uses_e8 or not all(config.enables(stage) for stage in stages):
-        if required:
-            selected = ",".join(sorted(stage.value for stage in config.kernel_stages)) or "none"
-            raise ValueError(
-                "Standalone TurboQuant E8 requires VLLM_ASCEND_TURBOQUANT_QUANT_MODE=E8 and "
-                f"TURBOQUANT_KERNEL_STAGES=scatter,decode. Resolved mode={config.quant_mode}, stages={selected}."
-            )
-        return False
+def native_e8_decode(plan: TurboQuantPlan) -> bool:
+    """Legacy sink/tail attention uses the packet reader instead of batched decode."""
+    return (
+        plan.ops.uses_e8
+        and plan.ops.enables(TurboQuantKernelStage.DECODE)
+        and (not plan.gqa.uses_exact_cache or bool(plan.gqa.precision_window))
+    )
 
-    if required:
-        load_turboquant_extension(required=True)
-    else:
-        load_turboquant_extension()
-    operators = [
-        (turboquant_e8.E8_OPS_NAMESPACE, "scatter"),
-        (turboquant_e8.E8_OPS_NAMESPACE, "decode"),
-        (turboquant_e8.E8_OPS_NAMESPACE, "scratch_bytes"),
-        (config.ops_namespace, TURBOQUANT_OP_AIC_CAPACITY),
-    ]
-    missing = [(ns, name) for ns, name in operators if not _is_op_registered(ns, name)]
-    if required and missing:
-        origin = getattr(sys.modules.get(_EXTENSION), "__file__", _EXTENSION)
-        hint = "Check that the active editable install and its Ascend950 extension come from the same checkout."
-        if (
-            config.ops_namespace != TURBOQUANT_DEFAULT_NAMESPACE
-            and (config.ops_namespace, TURBOQUANT_OP_AIC_CAPACITY) in missing
-        ):
-            hint = f"Unset TURBOQUANT_OPS_NAMESPACE to use {TURBOQUANT_DEFAULT_NAMESPACE} for AIC capacity."
-        names = ", ".join(f"{ns}::{name}" for ns, name in missing)
-        raise ValueError(f"Standalone TurboQuant E8 missing operators in {origin}: {names}. {hint}")
-    return not missing
+
+def turboquant_e8_standalone_supported(config: TurboQuantOpsConfig) -> bool:
+    """Probe batched E8 decode independently of prefill and reconstruction."""
+    if not config.uses_e8 or not config.enables(TurboQuantKernelStage.DECODE):
+        return False
+    load_turboquant_extension()
+    e8 = turboquant_e8.E8_OPS_NAMESPACE
+    return (
+        _is_op_registered(e8, "decode")
+        and _is_op_registered(e8, "scratch_bytes")
+        and _is_op_registered(config.ops_namespace, TURBOQUANT_OP_AIC_CAPACITY)
+        and (not config.enables(TurboQuantKernelStage.SCATTER) or _is_op_registered(e8, "scatter"))
+    )
 
 
 def turboquant_aic_capacity(device: torch.device, namespace: str) -> int:
@@ -217,38 +250,13 @@ class TurboQuantOpsAdapter:
         self._emulators: dict[tuple[int, str], TurboQuantEmulator] = {}
         self._e8_encoder_codebook: tuple[torch.Tensor, torch.Tensor] | None = None
         self._aic_capacity: int | None = None
-        self._missing_kernels: set[str] = set()
-        self.standalone_e8 = self.plan.native_e8(turboquant_e8_standalone_supported)
         if self.config.kernel_stages:
-            load_turboquant_extension()
-            if not self.config.uses_e8:
-                self._report_namespace()
-
-    def _report_namespace(self) -> None:
-        stages = sorted(stage.value for stage in self.config.kernel_stages)
-        namespace = self.config.ops_namespace
-        missing = [op for op in TURBOQUANT_REGISTERED_OPS if not _is_op_registered(namespace, op)]
-        if not missing:
-            logger.debug(
-                "TurboQuant: torch.ops.%s carries %s for stages %s.",
-                namespace,
-                list(TURBOQUANT_REGISTERED_OPS),
-                stages,
-            )
-            return
-        logger.warning(
-            "TurboQuant stages %s are switched on but torch.ops.%s is missing %s, which will "
-            "run the PyTorch golden model instead. These registrations are static initialisers "
-            "of vllm_ascend.vllm_ascend_C (import of it %s here), and CMakeLists.txt compiles "
-            "csrc/attention/turboquant/bindings/torch_bindings.cpp only when SOC_VERSION matches "
-            "ascend950 -- so on any other part they are absent by construction. Operators the "
-            "dispatcher does have under this namespace: %s",
-            stages,
-            namespace,
-            missing,
-            "succeeded" if _TURBOQUANT_EXTENSION_LOADED else "failed",
-            [op for op in TURBOQUANT_REGISTERED_OPS if op not in missing] or "none",
-        )
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                validate_native_ops(self.plan)
+            else:
+                load_turboquant_extension()
+        self.native_e8_scatter = self.config.uses_e8 and self.config.enables(TurboQuantKernelStage.SCATTER)
+        self.standalone_e8 = native_e8_decode(self.plan)
 
     def get_or_create_emulator(self, head_size: int, device: torch.device) -> TurboQuantEmulator:
         key = (head_size, str(device))
@@ -264,16 +272,7 @@ class TurboQuantOpsAdapter:
         namespace = getattr(torch.ops, self.config.ops_namespace, None)
         kernel = getattr(namespace, op_name, None) if namespace is not None else None
         if kernel is None:
-            if op_name not in self._missing_kernels:
-                self._missing_kernels.add(op_name)
-                logger.warning(
-                    "TurboQuant stage %s is switched on but torch.ops.%s.%s is not registered; "
-                    "falling back to the PyTorch golden model.",
-                    TURBOQUANT_KERNEL_OPS[op_name].value,
-                    self.config.ops_namespace,
-                    op_name,
-                )
-            return None
+            raise RuntimeError(f"torch.ops.{self.config.ops_namespace}.{op_name} is not registered")
         return kernel
 
     def has_kernel(self, op_name: str) -> bool:
@@ -351,11 +350,7 @@ class TurboQuantOpsAdapter:
             dense = workspace.dense[plane, :rows].view(tiles, E8_PACKET_ROWS, heads, E8_HEAD_SIZE)
         else:
             dense = torch.empty((tiles, E8_PACKET_ROWS, heads, E8_HEAD_SIZE), dtype=torch.bfloat16, device=cache.device)
-        use_kernel = (
-            cache.device.type != "cpu"
-            and self.config.enables(TurboQuantKernelStage.DEQUANTIZE)
-            and _is_op_registered(turboquant_e8.E8_OPS_NAMESPACE, "dequant_packet")
-        )
+        use_kernel = cache.device.type != "cpu" and self.config.enables(TurboQuantKernelStage.DEQUANTIZE)
         for start in range(0, tiles, tiles_per_chunk):
             batch_ids = packet_ids[start : start + tiles_per_chunk]
             ids = batch_ids.flatten()
@@ -416,14 +411,21 @@ class TurboQuantOpsAdapter:
         workspace: TurboQuantPrefillWorkspace | None = None,
         trusted_evictions: bool = False,
     ) -> None:
-        """Scatter packet rows. Only the precision planner guarantees unique, live evictions."""
-        if not self.standalone_e8 and not trusted_evictions:
+        """Scatter packet rows. Reference device writes receive live rows from the scheduler or precision planner."""
+        if not self.native_e8_scatter and key.device.type == "cpu" and not trusted_evictions:
             turboquant_reference_cache.write_e8_slots(key, value, key_cache, value_cache, slot_mapping, emulator)
             return
         self.prepare_e8_encoder(key.device)
-        if not self.standalone_e8:
+        if not self.native_e8_scatter:
             turboquant_reference_cache.write_e8_device_slots(
-                key, value, key_cache, value_cache, slot_mapping, emulator, self._e8_encoder_codebook
+                key,
+                value,
+                key_cache,
+                value_cache,
+                slot_mapping,
+                emulator,
+                self._e8_encoder_codebook,
+                trusted=trusted_evictions,
             )
             return
         if aic_capacity is None:
@@ -604,7 +606,7 @@ class TurboQuantOpsAdapter:
         pi_signs: torch.Tensor,
         tables: torch.Tensor,
         inv_sqrt_len: float,
-        quant_mode: int | None = None,
+        quant_mode: int = LM4_INGRESS_MODE,
     ) -> None:
         self._require_kernel(TURBOQUANT_OP_RESHAPE_AND_CACHE)(
             key,
@@ -616,7 +618,7 @@ class TurboQuantOpsAdapter:
             pi_signs,
             tables,
             inv_sqrt_len,
-            self.config.quant_mode if quant_mode is None else quant_mode,
+            quant_mode,
         )
 
     def reshape_scatter_decode(
@@ -641,7 +643,6 @@ class TurboQuantOpsAdapter:
                 slot_mapping=slot_mapping,
                 pi_signs=emulator.pi_signs,
                 inv_sqrt_len=emulator.inv_sqrt_len,
-                quant_mode=self.config.quant_mode,
             )
             return
         # The scatter kernel uses the key reduction order for both planes.
@@ -667,7 +668,7 @@ class TurboQuantOpsAdapter:
         slot_mapping: torch.Tensor,
         pi_signs: torch.Tensor,
         inv_sqrt_len: float,
-        quant_mode: int | None = None,
+        quant_mode: int = LM4_INGRESS_MODE,
     ) -> None:
         self._require_kernel(TURBOQUANT_OP_RESHAPE_SCATTER)(
             key,
@@ -678,7 +679,7 @@ class TurboQuantOpsAdapter:
             slot_mapping,
             pi_signs,
             inv_sqrt_len,
-            self.config.quant_mode if quant_mode is None else quant_mode,
+            quant_mode,
         )
 
     def _write_slots(
@@ -839,7 +840,9 @@ class TurboQuantOpsAdapter:
         namespace = getattr(torch.ops, self.config.ops_namespace)
         build_tiling = getattr(namespace, TURBOQUANT_OP_BUILD_DECODE_TILING, None)
         if build_tiling is None:
-            return None
+            raise RuntimeError(
+                f"torch.ops.{self.config.ops_namespace}.{TURBOQUANT_OP_BUILD_DECODE_TILING} is not registered"
+            )
 
         query = query.contiguous()
         tokens, heads, head_size = query.shape

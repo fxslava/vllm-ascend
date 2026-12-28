@@ -23,7 +23,7 @@ from collections.abc import Callable
 from typing import Any
 
 
-def _bool_env(name: str, default: bool) -> bool:
+def _bool_env(name: str, default: bool | None) -> bool | None:
     """Parse a boolean environment variable as ``1`` or ``0``.
 
     Only ``1`` and ``0`` are accepted (surrounding whitespace is ignored).
@@ -46,18 +46,6 @@ def _bool_env(name: str, default: bool) -> bool:
 # to extract the used env vars.
 
 # begin-env-vars-definition
-
-
-def _turboquant_quant_mode() -> int | None:
-    """Distinguish the default codec from an explicit request on a disabled engine."""
-    raw = os.getenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE")
-    if raw is None:
-        return None
-    modes = {"1": 1, "LM4": 1, "2": 2, "E8": 2}
-    try:
-        return modes[raw.strip().upper()]
-    except KeyError:
-        raise ValueError(f"VLLM_ASCEND_TURBOQUANT_QUANT_MODE must be LM4 or E8 (1 or 2), got {raw!r}") from None
 
 
 env_variables: dict[str, Callable[[], Any]] = {
@@ -102,25 +90,25 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
-    # TurboQuant settings are non-sensitive. Set 1 to enable GQA compression (default 0).
-    "ENABLE_TURBOQUANT": lambda: os.getenv("ENABLE_TURBOQUANT", "0") == "1",
-    # Non-sensitive GQA codec, LM4/1 (default) or E8/2. Leave unset when disabled.
-    "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": _turboquant_quant_mode,
-    # Choose native stages as a comma-separated list or none (default) for reference execution.
-    "TURBOQUANT_KERNEL_STAGES": lambda: os.getenv("TURBOQUANT_KERNEL_STAGES", "none"),
-    # Registered torch.ops namespace for native kernels (default turboquant_ops).
-    "TURBOQUANT_OPS_NAMESPACE": lambda: os.getenv("TURBOQUANT_OPS_NAMESPACE", "turboquant_ops"),
-    # Select fused attention API v1 or v2, or auto (default) for runtime detection.
-    "TURBOQUANT_FIA_VERSION": lambda: os.getenv("TURBOQUANT_FIA_VERSION", "auto"),
+    # Non-sensitive GQA settings. Unset both to disable. Enable alone selects LM4.
+    # An explicit 0 conflicts with a codec selection.
+    "VLLM_ASCEND_ENABLE_TURBOQUANT": lambda: _bool_env("VLLM_ASCEND_ENABLE_TURBOQUANT", None),
+    # LM4/1 or E8/2, default unset. A codec also enables TurboQuant.
+    "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": lambda: os.getenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE"),
+    # Comma-separated reference stages or all. Empty (default) selects native execution.
+    "VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES": lambda: os.getenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", ""),
+    # Fused attention API v1, v2 or auto (default).
+    "VLLM_ASCEND_TURBOQUANT_FIA_VERSION": lambda: os.getenv("VLLM_ASCEND_TURBOQUANT_FIA_VERSION", "auto"),
 }
 
 # end-env-vars-definition
 
 
 def register_turboquant_envs(environment_variables: dict[str, Callable[[], Any]]) -> None:
-    """Register the prefixed mode selector with vLLM."""
-    name = "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"
-    environment_variables.setdefault(name, env_variables[name])
+    """Expose the plugin's TurboQuant controls to vLLM's environment validator."""
+    for name, handler in env_variables.items():
+        if name == "VLLM_ASCEND_ENABLE_TURBOQUANT" or name.startswith("VLLM_ASCEND_TURBOQUANT_"):
+            environment_variables.setdefault(name, handler)
 
 
 def __getattr__(name: str):
