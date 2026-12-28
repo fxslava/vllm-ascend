@@ -454,7 +454,7 @@ class TurboQuantOpsAdapter:
                 output_stage=TURBOQUANT_STAGE_ROTATED_BASIS,
                 inv_sqrt_len=1.0,
             )
-        return self._reference_rotate(activations, emulator)
+        return emulator.rotate(activations)
 
     def inverse_rotate(self, rotated: torch.Tensor, emulator: TurboQuantEmulator) -> torch.Tensor:
         if self.has_kernel(TURBOQUANT_OP_ROTATE):
@@ -466,7 +466,7 @@ class TurboQuantOpsAdapter:
                 output_stage=TURBOQUANT_STAGE_UNROTATED,
                 inv_sqrt_len=emulator.inv_sqrt_len,
             )
-        return self._reference_inverse_rotate(rotated, emulator)
+        return emulator.inverse_rotate(rotated)
 
     def _kernel_rotate(
         self,
@@ -481,25 +481,20 @@ class TurboQuantOpsAdapter:
             activations, pi_signs, rot_tables, h16, output_stage, inv_sqrt_len
         )
 
-    def _reference_rotate(self, activations: torch.Tensor, emulator: TurboQuantEmulator) -> torch.Tensor:
-        return emulator.rotate(activations)
-
-    def _reference_inverse_rotate(self, rotated: torch.Tensor, emulator: TurboQuantEmulator) -> torch.Tensor:
-        return emulator.inverse_rotate(rotated)
-
     def quantize_and_pack(
         self, rotated: torch.Tensor, emulator: TurboQuantEmulator
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.has_kernel(TURBOQUANT_OP_QUANTIZE_PACK):
             return self._kernel_quantize_and_pack(rotated=rotated, inv_sqrt_len=emulator.inv_sqrt_len)
-        return self._reference_quantize_and_pack(rotated, emulator)
+        codes, scales = emulator.quantize(rotated)
+        return emulator.pack(codes), scales
 
     def unpack_and_dequantize(
         self, packed: torch.Tensor, scales: torch.Tensor, emulator: TurboQuantEmulator
     ) -> torch.Tensor:
         if self.has_kernel(TURBOQUANT_OP_UNPACK_DEQUANT):
             return self._kernel_unpack_and_dequantize(packed=packed, scales=scales)
-        return self._reference_unpack_and_dequantize(packed, scales, emulator)
+        return emulator.dequantize(emulator.unpack(packed), scales)
 
     def _kernel_quantize_and_pack(
         self, rotated: torch.Tensor, inv_sqrt_len: float
@@ -508,17 +503,6 @@ class TurboQuantOpsAdapter:
 
     def _kernel_unpack_and_dequantize(self, packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
         return self._require_kernel(TURBOQUANT_OP_UNPACK_DEQUANT)(packed, scales)
-
-    def _reference_quantize_and_pack(
-        self, rotated: torch.Tensor, emulator: TurboQuantEmulator
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        codes, scales = emulator.quantize(rotated)
-        return emulator.pack(codes), scales
-
-    def _reference_unpack_and_dequantize(
-        self, packed: torch.Tensor, scales: torch.Tensor, emulator: TurboQuantEmulator
-    ) -> torch.Tensor:
-        return emulator.dequantize(emulator.unpack(packed), scales)
 
     def reshape_and_cache_prefill(
         self,
@@ -546,7 +530,7 @@ class TurboQuantOpsAdapter:
                 validate_slots=validate_slots,
             )
             return
-        self._reference_reshape_and_cache_prefill(
+        self._write_slots(
             key, value, key_cache, value_cache, scale_cache, slot_mapping, emulator, validate_slots=validate_slots
         )
 
@@ -635,30 +619,6 @@ class TurboQuantOpsAdapter:
             self.config.quant_mode if quant_mode is None else quant_mode,
         )
 
-    def _reference_reshape_and_cache_prefill(
-        self,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        key_cache: torch.Tensor,
-        value_cache: torch.Tensor,
-        scale_cache: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        emulator: TurboQuantEmulator,
-        *,
-        validate_slots: bool = True,
-    ) -> None:
-        self._write_slots(
-            key,
-            value,
-            key_cache,
-            value_cache,
-            scale_cache,
-            slot_mapping,
-            emulator,
-            lloyd_max_folds=("key", "value"),
-            validate_slots=validate_slots,
-        )
-
     def reshape_scatter_decode(
         self,
         key: torch.Tensor,
@@ -684,8 +644,17 @@ class TurboQuantOpsAdapter:
                 quant_mode=self.config.quant_mode,
             )
             return
-        self._reference_reshape_scatter_decode(
-            key, value, key_cache, value_cache, scale_cache, slot_mapping, emulator, validate_slots=validate_slots
+        # The scatter kernel uses the key reduction order for both planes.
+        self._write_slots(
+            key,
+            value,
+            key_cache,
+            value_cache,
+            scale_cache,
+            slot_mapping,
+            emulator,
+            lloyd_max_folds=("key", "key"),
+            validate_slots=validate_slots,
         )
 
     def _kernel_cache_decode(
@@ -710,30 +679,6 @@ class TurboQuantOpsAdapter:
             pi_signs,
             inv_sqrt_len,
             self.config.quant_mode if quant_mode is None else quant_mode,
-        )
-
-    def _reference_reshape_scatter_decode(
-        self,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        key_cache: torch.Tensor,
-        value_cache: torch.Tensor,
-        scale_cache: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        emulator: TurboQuantEmulator,
-        *,
-        validate_slots: bool = True,
-    ) -> None:
-        self._write_slots(
-            key,
-            value,
-            key_cache,
-            value_cache,
-            scale_cache,
-            slot_mapping,
-            emulator,
-            lloyd_max_folds=("key", "key"),
-            validate_slots=validate_slots,
         )
 
     def _write_slots(
@@ -763,17 +708,6 @@ class TurboQuantOpsAdapter:
             validate_slots=validate_slots,
         )
 
-    def _write_strip_planes(
-        self,
-        codes_key: torch.Tensor,
-        codes_value: torch.Tensor,
-        key_cache: torch.Tensor,
-        value_cache: torch.Tensor,
-        pages: torch.Tensor,
-        offsets: torch.Tensor,
-    ) -> None:
-        turboquant_reference_cache.write_strip_planes(codes_key, codes_value, key_cache, value_cache, pages, offsets)
-
     _nz_byte_offsets = staticmethod(turboquant_reference_cache.nz_byte_offsets)
     _nz_scale_slot_floats = staticmethod(turboquant_reference_cache.nz_scale_slot_floats)
 
@@ -797,10 +731,10 @@ class TurboQuantOpsAdapter:
             )
         layout = self.value_layout()
         if layout is TurboQuantValueLayout.CHANNEL_MAJOR:
-            return self._reference_gather_pages_strip(key_cache, value_cache, scale_cache, block_tables)
+            return turboquant_reference_cache.gather_pages_strip(key_cache, value_cache, scale_cache, block_tables)
         if layout is TurboQuantValueLayout.NZ_TILED:
-            return self._reference_gather_pages_nz(key_cache, value_cache, scale_cache, block_tables)
-        return self._reference_gather_pages(key_cache, value_cache, scale_cache, block_tables)
+            return turboquant_reference_cache.gather_pages_nz(key_cache, value_cache, scale_cache, block_tables)
+        return turboquant_reference_cache.gather_pages(key_cache, value_cache, scale_cache, block_tables)
 
     @staticmethod
     def _validate_block_tables(block_tables: torch.Tensor, num_blocks: int) -> None:
@@ -825,10 +759,6 @@ class TurboQuantOpsAdapter:
         block_tables: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         return self._require_kernel(TURBOQUANT_OP_GATHER_PAGES)(key_cache, value_cache, scale_cache, block_tables)
-
-    _reference_gather_pages = staticmethod(turboquant_reference_cache.gather_pages)
-    _reference_gather_pages_strip = staticmethod(turboquant_reference_cache.gather_pages_strip)
-    _reference_gather_pages_nz = staticmethod(turboquant_reference_cache.gather_pages_nz)
 
     def dequantize_cache(
         self,
@@ -859,11 +789,7 @@ class TurboQuantOpsAdapter:
         fused_context_limit: int = TURBOQUANT_FUSED_CONTEXT_LIMIT,
         num_splits: int | None = None,
     ) -> torch.Tensor | None:
-        """Launch decode; split/threshold overrides must match the tiling builder.
-
-        Serving passes the metadata's capacity plan. The implicit split count
-        remains available to explicit diagnostic callers.
-        """
+        """Launch decode with the split count and threshold used by the tiling builder."""
         if not self.has_kernel(TURBOQUANT_OP_FUSED_DECODE):
             return None
         self._validate_fused_decode_geometry(query, key_cache, scale_cache, output, num_kv_heads)

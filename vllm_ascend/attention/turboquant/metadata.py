@@ -51,6 +51,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.ingestion import (
     TurboQuantStripPlan,
+    claim_private_blocks,
     turboquant_plan_strip_ingestion,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan, runtime_plan
@@ -314,11 +315,9 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             if not window:
                 width = -(-end // self._block_size)
                 blocks = pages[index, :width].tolist()
-                if len(set(blocks)) != width or any(
-                    b in used_blocks or not 0 <= b < common.turboquant_num_blocks for b in blocks
-                ):
-                    raise ValueError("Invalid or shared deferred prefill block")
-                used_blocks.update(blocks)
+                claim_private_blocks(
+                    blocks, width, common.turboquant_num_blocks, used_blocks, "Invalid or shared deferred prefill block"
+                )
             if step is not None:
                 if step.start != end - count or step.end != end:
                     raise ValueError("Deferred prompt interval disagrees with attention metadata")

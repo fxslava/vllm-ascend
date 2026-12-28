@@ -1,4 +1,4 @@
-"""Plan strip writes and conflict-free scatter launches on the host."""
+"""Validate shared cache ownership and plan LM4 strip writes on the host."""
 
 from __future__ import annotations
 
@@ -10,6 +10,13 @@ import torch
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_STRIP_TOKENS,
 )
+
+
+def claim_private_blocks(blocks: list[int], width: int, capacity: int, claimed: set[int], error: str) -> None:
+    """Reject missing, out-of-bounds or shared pages before scheduling compressed writes."""
+    if len(set(blocks)) != width or any(b in claimed or not 0 <= b < capacity for b in blocks):
+        raise ValueError(error)
+    claimed.update(blocks)
 
 
 @dataclass(frozen=True)

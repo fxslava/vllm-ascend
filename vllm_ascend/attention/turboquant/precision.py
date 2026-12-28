@@ -10,6 +10,7 @@ from vllm.logger import logger
 
 from vllm_ascend.quantization.methods.kv_cache.turboquant.e8 import E8RequestPlan, prepare_batch
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_KERNEL_BLOCK_SIZE
+from vllm_ascend.quantization.methods.kv_cache.turboquant.ingestion import claim_private_blocks
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan
 
 _E8_SLOT_ALIGNMENT = 4
@@ -124,14 +125,10 @@ class PrecisionPlanner:
                 old = history = 0
             read_length = old if prefill else history
             physical = pages[i, :width].tolist()
-            if (
-                i >= table.shape[0]
-                or width > table.shape[1]
-                or len(set(physical)) != width
-                or any(p in used_pages or not 0 <= p < capacity for p in physical)
-            ):
-                raise ValueError("Invalid or aliased precision history block")
-            used_pages.update(physical)
+            error = "Invalid or aliased precision history block"
+            if i >= table.shape[0] or width > table.shape[1]:
+                raise ValueError(error)
+            claim_private_blocks(physical, width, capacity, used_pages, error)
             row = table[i : i + 1, :width]
             if e8 and history > old:
                 destinations.extend([-1] * (-len(destinations) % _E8_SLOT_ALIGNMENT))
