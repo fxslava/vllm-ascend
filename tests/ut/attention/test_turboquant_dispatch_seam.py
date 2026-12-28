@@ -1108,24 +1108,24 @@ def test_a_phantom_namespace_is_not_mistaken_for_a_registration() -> None:
 
 def test_a_real_operator_is_reported_as_registered() -> None:
     """The same probe answers yes for something the dispatcher really has."""
-    with torch.library.Library("test_tq_dispatch", "DEF") as library:
-        library.define("scatter(Tensor x) -> Tensor")
+    library = torch.library.Library("test_tq_dispatch", "DEF")
+    library.define("scatter(Tensor x) -> Tensor")
+    assert not _is_op_registered("test_tq_dispatch", "scatter")
+    for key in ("CPU", "Meta"):
+        library.impl("scatter", lambda x: x, key)
         assert not _is_op_registered("test_tq_dispatch", "scatter")
-        for key in ("CPU", "Meta"):
-            library.impl("scatter", lambda x: x, key)
-            assert not _is_op_registered("test_tq_dispatch", "scatter")
-        library.impl("scatter", lambda x: x, "PrivateUse1")
-        assert _is_op_registered("test_tq_dispatch", "scatter")
-        library.define("scratch_bytes(int n) -> int")
-        assert not _is_op_registered("test_tq_dispatch", "scratch_bytes")
-        library.impl("scratch_bytes", lambda n: n, "CompositeImplicitAutograd")
-        assert _is_op_registered("test_tq_dispatch", "scratch_bytes")
-        tiling = "npu_turboquant_build_decode_tiling"
-        library.define(f"{tiling}(Tensor x) -> Tensor")
-        library.impl(tiling, lambda x: x, "PrivateUse1")
-        assert not _is_op_registered("test_tq_dispatch", tiling)
-        library.impl(tiling, lambda x: x, "CPU")
-        assert _is_op_registered("test_tq_dispatch", tiling)
+    library.impl("scatter", lambda x: x, "PrivateUse1")
+    assert _is_op_registered("test_tq_dispatch", "scatter")
+    library.define("scratch_bytes(int n) -> int")
+    assert not _is_op_registered("test_tq_dispatch", "scratch_bytes")
+    library.impl("scratch_bytes", lambda n: n, "CompositeImplicitAutograd")
+    assert _is_op_registered("test_tq_dispatch", "scratch_bytes")
+    tiling = "npu_turboquant_build_decode_tiling"
+    library.define(f"{tiling}(Tensor x) -> Tensor")
+    library.impl(tiling, lambda x: x, "PrivateUse1")
+    assert not _is_op_registered("test_tq_dispatch", tiling)
+    library.impl(tiling, lambda x: x, "CPU")
+    assert _is_op_registered("test_tq_dispatch", tiling)
 
 
 def test_no_stage_switched_on_does_not_touch_the_extension(unloaded: None) -> None:

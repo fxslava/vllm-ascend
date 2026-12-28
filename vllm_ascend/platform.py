@@ -1644,67 +1644,40 @@ def _apply_turboquant_graph_mode(vllm_config: VllmConfig) -> None:
     if turboquant and getattr(getattr(vllm_config, "model_config", None), "enforce_eager", False) is True:
         compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         return
+    if not (turboquant or swa_sink):
+        return
+
+    requested = compilation_config.cudagraph_mode
+    if requested.has_full_cudagraphs():
+        compiled = compilation_config.mode == CompilationMode.VLLM_COMPILE
+        piecewise = compiled or (turboquant and getattr(compilation_config, "use_breakable_cudagraph", False) is True)
+        if turboquant:
+            from vllm_ascend.attention.turboquant_v1 import turboquant_decode_graph_supported
+
+            if not turboquant_decode_graph_supported(vllm_config):
+                compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE if piecewise else CUDAGraphMode.NONE
+                logger.warning(
+                    "TurboQuant full decode capture requires native scatter and decode without exact KV rings. "
+                    "Using %s.",
+                    compilation_config.cudagraph_mode.name,
+                )
+        if compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
+            compilation_config.cudagraph_mode = (
+                CUDAGraphMode.FULL_AND_PIECEWISE if piecewise else CUDAGraphMode.FULL_DECODE_ONLY
+            )
+            logger.warning(
+                "%s prefill attention runs outside FULL capture. Using %s.",
+                "TurboQuant" if turboquant else "SWA+sink",
+                compilation_config.cudagraph_mode.name,
+            )
+
+    # Upstream fusion can turn a newly selected piecewise mode back into FULL.
     pass_config = getattr(compilation_config, "pass_config", None)
-    if (
-        (swa_sink or turboquant)
-        and compilation_config.cudagraph_mode
-        in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL)
-        and getattr(pass_config, "fuse_attn_quant", False)
+    if (requested == CUDAGraphMode.FULL or compilation_config.cudagraph_mode.has_piecewise_cudagraphs()) and getattr(
+        pass_config, "fuse_attn_quant", False
     ):
         pass_config.fuse_attn_quant = False
         logger.warning("Disabling fuse_attn_quant to preserve the SWA+sink/TurboQuant attention split.")
-
-    if not compilation_config.cudagraph_mode.has_full_cudagraphs():
-        return
-
-    if not turboquant:
-        if swa_sink and compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
-            compilation_config.cudagraph_mode = (
-                CUDAGraphMode.FULL_AND_PIECEWISE
-                if compilation_config.mode == CompilationMode.VLLM_COMPILE
-                else CUDAGraphMode.FULL_DECODE_ONLY
-            )
-            logger.warning(
-                "SWA+sink prefill attention runs outside FULL capture; using %s.",
-                compilation_config.cudagraph_mode.name,
-            )
-        return
-
-    from vllm_ascend.attention.turboquant_v1 import turboquant_decode_graph_supported
-    from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import resolve_plan
-
-    plan = resolve_plan(vllm_config)
-    if not plan.gqa.uses_exact_cache and turboquant_decode_graph_supported(plan=plan):
-        if compilation_config.cudagraph_mode == CUDAGraphMode.FULL:
-            compilation_config.cudagraph_mode = (
-                CUDAGraphMode.FULL_AND_PIECEWISE
-                if compilation_config.mode == CompilationMode.VLLM_COMPILE
-                else CUDAGraphMode.FULL_DECODE_ONLY
-            )
-            logger.warning(
-                "TurboQuant supports full graph capture for single-token decode only; using %s.",
-                compilation_config.cudagraph_mode.name,
-            )
-        return
-
-    if compilation_config.mode == CompilationMode.VLLM_COMPILE:
-        downgraded = CUDAGraphMode.PIECEWISE
-    else:
-        downgraded = CUDAGraphMode.NONE
-    if plan.gqa.uses_exact_cache:
-        logger.warning("TurboQuant exact KV rings require eager attention. Using %s.", downgraded.name)
-        compilation_config.cudagraph_mode = downgraded
-        return
-    logger.warning(
-        "TurboQuant full graph capture requires native scatter and decode with registered operators. "
-        "Falling back from %s to %s.%s",
-        compilation_config.cudagraph_mode.name,
-        downgraded.name,
-        " Attention is split out of the graph there; the rest of the model is still captured."
-        if downgraded == CUDAGraphMode.PIECEWISE
-        else " Pass a compiled mode to keep graph capture for the rest of the model.",
-    )
-    compilation_config.cudagraph_mode = downgraded
 
 
 def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:

@@ -112,8 +112,13 @@ def make_layer(args, length, device):
             args.heads, HEAD_SIZE, HEAD_SIZE**-0.5, KV_HEADS, None, None, "auto", None, "decoder", None, plan=plan
         )
     required = (TURBOQUANT_OP_RESHAPE_AND_CACHE, TURBOQUANT_OP_RESHAPE_SCATTER, TURBOQUANT_OP_FUSED_DECODE)
-    if not (backend.adapter.standalone_e8 or all(backend.adapter.has_kernel(op) for op in required)):
-        raise RuntimeError("Enable the native stages and load the Ascend 950 TurboQuant extension")
+    native = (
+        backend.adapter.standalone_e8 and backend.adapter.native_e8_scatter
+        if plan.ops.uses_e8
+        else all(backend.adapter.has_kernel(op) for op in required)
+    )
+    if not native:
+        raise RuntimeError("Unset VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES for the native benchmark")
     with patch.object(AscendAttentionMetadataBuilder, "__init__", init_builder):
         builder = AscendTurboQuantMetadataBuilder(spec, [LAYER], config, device, plan=plan)
     return backend, builder, cache, runtime.deferred
@@ -215,7 +220,8 @@ def benchmark(args, length):
             pool.commit(step)
 
     with ExitStack() as stack:
-        instrument(stack, backend, ("_gather_dense_kv", "_finalize_deferred"), counts, events)
+        probes = ("_finalize_deferred",) if backend.plan.ops.uses_e8 else ("_gather_dense_kv", "_finalize_deferred")
+        instrument(stack, backend, probes, counts, events)
         instrument(
             stack,
             backend.adapter,

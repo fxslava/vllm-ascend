@@ -192,7 +192,6 @@ def test_padded_mixed_batch_rebuild_preserves_storage_and_zeros_stale_lengths(ma
 
 def test_e8_chunks_reuse_reader_scratch_and_compact_history_addresses(make_builder, monkeypatch):
     monkeypatch.setattr(turboquant_metadata, "load_turboquant_extension", lambda: True)
-    monkeypatch.setattr(turboquant_metadata, "_is_op_registered", lambda namespace, name: True)
     builder = make_builder(e8=True)
     builder._e8_reader_enabled = True
     plan = _build(builder, [520], [520], [0])

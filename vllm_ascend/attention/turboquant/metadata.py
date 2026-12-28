@@ -16,7 +16,6 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.attention.turboquant.hybrid import TurboQuantHybridChunk, TurboQuantHybridMetadataBuffers
 from vllm_ascend.attention.turboquant.ops import (
-    _is_op_registered,
     _stream_is_capturing,
     load_turboquant_extension,
     native_e8_decode,
@@ -29,7 +28,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquan
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capabilities import supports_decode_capture
 from vllm_ascend.quantization.methods.kv_cache.turboquant.deferred import DeferredStep
 from vllm_ascend.quantization.methods.kv_cache.turboquant.e8 import (
-    E8_OPS_NAMESPACE,
     E8BatchPlan,
     E8ReaderBuffers,
     prepare_batch,
@@ -160,8 +158,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 )
                 if not self._standalone_e8:
                     return
-                if not _is_op_registered(E8_OPS_NAMESPACE, "decode_with_stats"):
-                    raise RuntimeError("TurboQuant precision E8 needs decode_with_stats. Rebuild the native extension.")
                 logger.info_once("TurboQuant precision E8 uses batched native decode_with_stats")
             else:
                 self._hybrid_metadata = TurboQuantHybridMetadataBuffers(

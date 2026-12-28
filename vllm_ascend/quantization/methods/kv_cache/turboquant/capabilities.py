@@ -35,11 +35,11 @@ def selects_gqa(backend_key: tuple[bool, bool, bool], selector: Any) -> bool:
         return False
     if backend_key != (False, False, False):
         raise NotImplementedError(
-            "VLLM_ASCEND_ENABLE_TURBOQUANT=1 selects the TurboQuant GQA backend, which has no MLA, "
+            "The TurboQuant GQA backend has no MLA, "
             f"sparse or compressed variant (use_mla, use_sparse, use_compress) = {backend_key}."
         )
     if selector.use_pcp:
-        raise NotImplementedError("VLLM_ASCEND_ENABLE_TURBOQUANT=1 is incompatible with prefill context parallel.")
+        raise NotImplementedError("TurboQuant GQA is incompatible with prefill context parallel.")
     return True
 
 

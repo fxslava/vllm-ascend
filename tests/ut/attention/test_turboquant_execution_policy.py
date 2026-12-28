@@ -156,3 +156,31 @@ def test_invalid_fia_version_rejected_before_forward(engine, monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FIA_VERSION", "unsupported")
     with pytest.raises(ValueError, match="FIA_VERSION"):
         bind_plan(engine)
+
+
+@pytest.mark.parametrize("codec", ["LM4", "E8"])
+@pytest.mark.parametrize("fallback", ["", "scatter", "decode"])
+@pytest.mark.parametrize("compiled,breakable", [(True, False), (False, True), (False, False)])
+@pytest.mark.parametrize("requested", [CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL])
+def test_decode_graph_restriction_preserves_available_splits(
+    engine, monkeypatch, codec, fallback, compiled, breakable, requested
+):
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", codec)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", fallback)
+    config = engine.compilation_config
+    config.mode = CompilationMode.VLLM_COMPILE if compiled else CompilationMode.NONE
+    config.use_breakable_cudagraph = breakable
+    config.cudagraph_mode = requested
+    config.pass_config = SimpleNamespace(fuse_attn_quant=True)
+    bind_plan(engine)
+    _apply_turboquant_graph_mode(engine)
+    piecewise = compiled or breakable
+    if fallback:
+        expected = CUDAGraphMode.PIECEWISE if piecewise else CUDAGraphMode.NONE
+    elif piecewise and requested == CUDAGraphMode.FULL:
+        expected = CUDAGraphMode.FULL_AND_PIECEWISE
+    else:
+        expected = CUDAGraphMode.FULL_DECODE_ONLY
+    assert config.cudagraph_mode == expected
+    if expected.has_piecewise_cudagraphs():
+        assert not config.pass_config.fuse_attn_quant
