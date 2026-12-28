@@ -18,13 +18,13 @@
 #
 import os
 from collections.abc import Callable, Sequence
+from functools import partial
 from importlib.metadata import version
-from typing import cast
 
 import numpy as np
 import torch
-import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
+from vllm.v1.worker.gpu import buffer_utils
 
 
 def check_triton_ascend_version_valid() -> bool:
@@ -162,8 +162,11 @@ class UvaBufferWrapper:
     os.environ['PYTORCH_NPU_ALLOC_CONF'] = 'pinned_mem_register:True'
     """
 
-    def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
-        self._cpu: torch.Tensor = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=True)
+    def __init__(self, size: int | Sequence[int], dtype: torch.dtype, *, prefix_only: bool = False):
+        # Chunk pools overwrite the entire exposed prefix before its first read.
+        # Direct users can read untouched elements after sparse or partial writes.
+        allocate = torch.empty if prefix_only else torch.zeros
+        self._cpu: torch.Tensor = allocate(size, dtype=dtype, device="cpu", pin_memory=True)
         self._np: np.ndarray = self._cpu.numpy()
         self._modified_indices: set[int] = set()
         self._dirty_prefix_end = 0
@@ -175,7 +178,12 @@ class UvaBufferWrapper:
         self._use_real_uva = view is not None
         if requested_real_uva and not self._use_real_uva:
             logger.warning_once("Pinned CPU memory is not mapped for NPU UVA; using the async H2D fallback")
-        self._uva: torch.Tensor = view if view is not None else _zeros_on_npu(self._cpu)
+        if view is not None:
+            self._uva = view
+        elif prefix_only:
+            self._uva = torch.empty_like(self._cpu, device="npu")
+        else:
+            self._uva = _zeros_on_npu(self._cpu)
 
     def _mark_cpu_modified(self, key: int):
         self._modified_indices.add(key)
@@ -253,16 +261,47 @@ class UvaBufferWrapper:
         return self.uva(n)
 
 
-vllm.v1.worker.gpu.buffer_utils.UvaBuffer = UvaBufferWrapper
+buffer_utils.UvaBuffer = UvaBufferWrapper
 
 
-def _copy_chunks_to_uva(self, chunks: Sequence, n: int) -> torch.Tensor:
-    buf = self._next_buf(n)
+def _copy_chunks_to_uva(self: buffer_utils.UvaBufferPool, chunks: Sequence, n: int) -> torch.Tensor:
+    # Let upstream retain its ring depth, growth policy and retirement contract.
+    # Only slots grown for chunk copies can rely on a full prefix overwrite.
+    if self._buffer_cls is UvaBufferWrapper:
+        self._buffer_cls = partial(UvaBufferWrapper, prefix_only=True)
+    previous = self._curr
+    try:
+        buf = self._next_buf(n)
+    except Exception:
+        # _next_buf advances before allocating. Restore this contents ring only.
+        # The enclosing staged write may have already submitted other transfers.
+        self._curr = previous
+        raise
     if isinstance(buf, UvaBufferWrapper):
-        return cast(UvaBufferWrapper, buf).copy_chunks_to_uva(chunks, n)
+        return buf.copy_chunks_to_uva(chunks, n)
     # NonUvaBuffer keeps its own CPU mirror and copy on uva().
     np.concatenate(chunks, out=buf.np[:n], casting="unsafe")
     return buf.uva(n)
 
 
-vllm.v1.worker.gpu.buffer_utils.UvaBufferPool.copy_chunks_to_uva = _copy_chunks_to_uva  # type: ignore
+buffer_utils.UvaBufferPool.copy_chunks_to_uva = _copy_chunks_to_uva  # type: ignore
+
+
+def _init_staged_write(
+    self: buffer_utils.StagedWriteTensor,
+    size: int | Sequence[int],
+    dtype: torch.dtype,
+    device: torch.device,
+    max_concurrency: int | None = None,
+    uva_instead_of_gpu: bool = False,
+) -> None:
+    # Staged writes target .gpu directly. An unmapped persistent host mirror
+    # never receives these writes and can pin an entire [requests, context] table.
+    if uva_instead_of_gpu and torch.device(device).type == "npu":
+        uva_instead_of_gpu = is_uva_available()
+    _STAGED_WRITE_INIT(self, size, dtype, device, max_concurrency, uva_instead_of_gpu)
+
+
+if buffer_utils.StagedWriteTensor.__init__.__module__ != __name__:
+    _STAGED_WRITE_INIT = buffer_utils.StagedWriteTensor.__init__
+    buffer_utils.StagedWriteTensor.__init__ = _init_staged_write  # type: ignore[method-assign]
