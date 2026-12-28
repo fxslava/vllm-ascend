@@ -16,7 +16,8 @@ constexpr std::int64_t kChampionTokensPerCore = 6 * kTokensPerStrip;
 constexpr std::int64_t kE8QuantMode = 2;
 
 void check_ingress_quant_mode(std::int64_t quant_mode, const char* op) {
-    TORCH_CHECK(quant_mode != kE8QuantMode, op, ": E8 requires separate packed K/V packet planes");
+    TORCH_CHECK(quant_mode != kE8QuantMode, op,
+                ": device E8 encoding is gated on this LM4 operator. Use turboquant_e8_ops.scatter for E8 packets.");
     TORCH_CHECK(quant_mode == turboquant::kLm4QuantMode, op, ": expected LM4 (quant_mode=1), got ", quant_mode);
 }
 
