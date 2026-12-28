@@ -11,14 +11,6 @@ from typing import Any
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.attention.turboquant_hybrid_attention import split_k_lse
-from vllm_ascend.attention.turboquant_ingestion import (
-    TurboQuantStripPlan,
-    _strip_run_rows,
-    _strip_run_slots,
-    turboquant_plan_strip_ingestion,
-)
-from vllm_ascend.attention.turboquant_prefill_workspace import E8_PACKET_BATCH, TurboQuantPrefillWorkspace
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import (
@@ -51,6 +43,12 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     turboquant_decode_tiling_words,
     turboquant_decode_workspace_floats,
 )
+from vllm_ascend.quantization.methods.kv_cache.turboquant.ingestion import (
+    TurboQuantStripPlan,
+    _strip_run_rows,
+    _strip_run_slots,
+    turboquant_plan_strip_ingestion,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_HEAD_SIZE,
     E8_PACKET_BYTES,
@@ -58,10 +56,23 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     turboquant_scale_block_views,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.workspace import E8_PACKET_BATCH, TurboQuantPrefillWorkspace
 
 _EXTENSION = "vllm_ascend.vllm_ascend_C"
 _TURBOQUANT_EXTENSION_LOADED: bool | None = None
 _SPLIT_K_ONLY_CONTEXT_LIMIT = 0
+
+
+TURBOQUANT_PARTIAL_SUM_LANE = 8
+
+
+def split_k_lse(workspace: torch.Tensor, tokens: int, heads: int, splits: int, head_size: int) -> torch.Tensor:
+    """Read LM4's per-split maxima and sums after the native decode launch."""
+    records = workspace.view(tokens, heads, splits, -1)
+    maximum = records[..., head_size]
+    sums = records[..., head_size + TURBOQUANT_PARTIAL_SUM_LANE]
+    split_lse = torch.where(sums > 0, maximum + sums.log(), -torch.inf)
+    return torch.logsumexp(split_lse, dim=-1)
 
 
 def _is_op_registered(namespace: str, op_name: str) -> bool:

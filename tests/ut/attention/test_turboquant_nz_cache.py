@@ -1,26 +1,4 @@
-"""CPU tests for the golden NZ-tiled cache writer and reader.
-
-The batch-writer kernel is built with ``TURBOQUANT_INGRESS_NZ=1`` and writes
-the NZ-tiled cache the fused decode reads, and so is the scatter kernel: the
-golden NZ writer below is the fallback for a stage that is switched off or
-unregistered, and the dispatch rule these tests pin is that a staged scatter
-kernel takes the NZ write itself.
-
-* the scalar address functions of
-  ``vllm_ascend/attention/turboquant_nz_ingress.py`` -- byte for byte, scale
-  for scale. Those functions are themselves pinned against
-  ``common/turboquant_layout.h`` by
-  tests/ut/attention/test_turboquant_nz_ingress.py, so this closes the loop
-  between the golden writer and the normative contract the kernel's
-  ``static_assert``s are checked against.
-* the whole-cache conversions ``turboquant_codes_to_nz_tiled`` and
-  ``turboquant_scales_to_nz_tiled`` of the same module, which the golden
-  per-token writes must reproduce exactly when every slot of a cache is
-  covered.
-
-Plus the dispatch rule the interim state depends on: the strip scatter kernel
-is never allowed to write an NZ cache, even when its stage is on.
-"""
+"""Check per-token NZ cache writes against scalar addresses and whole-page conversion."""
 
 import types
 
@@ -28,14 +6,16 @@ import pytest
 import torch
 
 from tests.helpers.turboquant import make_activations, make_adapter, make_cache
-from vllm_ascend.attention.turboquant_nz_ingress import (
-    turboquant_codes_to_nz_tiled,
-    turboquant_nz_packed_byte,
-    turboquant_nz_scale_index,
-    turboquant_scales_to_nz_tiled,
-)
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TurboQuantKernelStage, TurboQuantValueLayout
+from vllm_ascend.quantization.methods.kv_cache.turboquant.nz import (
+    turboquant_codes_to_nz_tiled,
+    turboquant_nz_channel_nibble,
+    turboquant_nz_packed_byte,
+    turboquant_nz_scale_index,
+    turboquant_repack_strip_to_nz_tiled,
+    turboquant_scales_to_nz_tiled,
+)
 
 NUM_BLOCKS = 4
 BLOCK_SIZE = 128
@@ -212,3 +192,20 @@ def test_the_nz_writer_refuses_a_page_that_is_not_whole_tiles(emulator: TurboQua
     key, value = _activations(1)
     with pytest.raises(ValueError, match="64-row tiles"):
         adapter.reshape_scatter_decode(key, value, *caches, torch.tensor([0], dtype=torch.int32), emulator)
+
+
+@pytest.mark.parametrize("heads", [1, 3, 4, 8])
+def test_nz_repack_keeps_channel_pairs_and_pads_scale_records(heads):
+    # Constant nibbles distinguish the two planes independent of strip order.
+    shape = (1, BLOCK_SIZE, heads, PACKED)
+    key = torch.full(shape, 0x11, dtype=torch.int8)
+    value = torch.full(shape, 0x33, dtype=torch.int8)
+    scales = torch.arange(2 * heads * BLOCK_SIZE, dtype=torch.float32).view(2, 1, heads, BLOCK_SIZE)
+    packed_k, packed_v, records = turboquant_repack_strip_to_nz_tiled(key, value, scales)
+    assert torch.equal(packed_k, key)
+    assert torch.equal(packed_v, value)
+    assert records.shape == (BLOCK_SIZE, -(-(2 * heads) // 8) * 8)
+    assert torch.equal(records[:, : 2 * heads], scales.view(2 * heads, BLOCK_SIZE).T)
+    assert torch.count_nonzero(records[:, 2 * heads :]) == 0
+    for channel in range(HEAD_SIZE):
+        assert turboquant_nz_channel_nibble(channel, HEAD_SIZE) == (channel % PACKED, channel // PACKED)

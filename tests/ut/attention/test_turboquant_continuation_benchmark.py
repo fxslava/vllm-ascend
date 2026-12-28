@@ -10,7 +10,7 @@ import torch
 from benchmarks.scripts import benchmark_turboquant_continuation as bench
 from benchmarks.scripts.summarize_turboquant_fia import fia_tasks
 from tests.helpers.turboquant_attention import _attention
-from vllm_ascend.attention.turboquant_continuation import run_continuation
+from vllm_ascend.attention.turboquant.continuation import run_continuation
 
 
 @pytest.mark.parametrize("version", ["v1", "v2"])

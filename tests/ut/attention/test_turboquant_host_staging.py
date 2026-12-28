@@ -5,7 +5,7 @@ import torch
 
 from tests.helpers.turboquant import make_metadata_builder, register_ops
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
+from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_STAGING_SLOTS
 

@@ -12,10 +12,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
+from vllm_ascend.attention import turboquant_v1
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillConfig
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
-from vllm_ascend.attention.turboquant_precision import PrecisionPlanner
+from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
+from vllm_ascend.attention.turboquant import ops as turboquant_ops
+from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant.precision import PrecisionPlanner
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capabilities import (
     engine_aware_selector,

@@ -14,7 +14,7 @@ from tests.helpers.turboquant_attention import (
     make_turboquant_cache,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.turboquant_precision import PrecisionPlanner
+from vllm_ascend.attention.turboquant.precision import PrecisionPlanner
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8, reference_cache
 
 CPU = torch.device("cpu")

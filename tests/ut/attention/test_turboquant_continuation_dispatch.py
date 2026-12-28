@@ -8,7 +8,7 @@ import torch
 
 from tests.helpers.turboquant_attention import make_turboquant_backend
 from vllm_ascend.attention import turboquant_v1
-from vllm_ascend.attention.turboquant_continuation import run_continuation
+from vllm_ascend.attention.turboquant.continuation import run_continuation
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import bind_plan, resolve_plan
 
 

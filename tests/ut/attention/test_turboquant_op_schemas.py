@@ -22,8 +22,8 @@ import regex as re
 import torch
 
 from vllm_ascend.attention import turboquant_v1
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
+from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_OP_AIC_CAPACITY,
     TURBOQUANT_OP_BUILD_DECODE_TILING,

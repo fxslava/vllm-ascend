@@ -7,8 +7,10 @@ import pytest
 import torch
 
 from tests.helpers.turboquant import make_metadata_builder
-from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
+from vllm_ascend.attention import turboquant_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
+from vllm_ascend.attention.turboquant import ops as turboquant_ops
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator

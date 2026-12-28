@@ -22,8 +22,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendAttentionState,
 )
-from vllm_ascend.attention.turboquant_continuation import CAUSAL_TEMPLATE_SIZE
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadata, AscendTurboQuantMetadataBuilder
+from vllm_ascend.attention.turboquant.continuation import CAUSAL_TEMPLATE_SIZE
+from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadata, AscendTurboQuantMetadataBuilder
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 from vllm_ascend.core.kv_cache_interface import turboquant_cache_spec
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan

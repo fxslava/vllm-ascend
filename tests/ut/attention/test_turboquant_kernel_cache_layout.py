@@ -38,8 +38,7 @@ from tests.helpers.turboquant import (
     register_ops,
     slots_from_page_table,
 )
-from vllm_ascend.attention.turboquant_ingestion import turboquant_plan_strip_ingestion
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_NAMESPACE_ENV,
@@ -52,6 +51,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
 )
+from vllm_ascend.quantization.methods.kv_cache.turboquant.ingestion import turboquant_plan_strip_ingestion
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_KEY_PLANE,
     TURBOQUANT_PACK_FACTOR,

@@ -24,34 +24,28 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.swa_sink_prefill import SwaSinkPrefillPlan, SwaSinkPrefillRequest, prefill_tiles
-from vllm_ascend.attention.turboquant_continuation import run_continuation, select_continuation
-from vllm_ascend.attention.turboquant_hybrid_attention import (
+from vllm_ascend.attention.turboquant.continuation import run_continuation, select_continuation
+from vllm_ascend.attention.turboquant.hybrid import (
     empty_attention,
     merge_attention,
 )
-from vllm_ascend.attention.turboquant_ingestion import (
-    TurboQuantStripPlan,
-    TurboQuantStripRun,
-    turboquant_plan_strip_ingestion,
-)
-from vllm_ascend.attention.turboquant_metadata import (
+from vllm_ascend.attention.turboquant.metadata import (
     AscendTurboQuantMetadata,
     AscendTurboQuantMetadataBuilder,
     TurboQuantQueryLayout,
 )
-from vllm_ascend.attention.turboquant_ops import (
+from vllm_ascend.attention.turboquant.ops import (
     TurboQuantOpsAdapter,
     _stream_is_capturing,
     load_turboquant_extension,
     turboquant_decode_graph_supported,
 )
-from vllm_ascend.attention.turboquant_precision import (
+from vllm_ascend.attention.turboquant.precision import (
     E8_EVICTION_BATCH_ROWS,
     PrecisionRequest,
     chronological,
     commit_ring,
 )
-from vllm_ascend.attention.turboquant_prefill_workspace import PREFILL_STAGING_MAX_ROWS
 from vllm_ascend.attention.utils import notify_kv_cache_written
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant import gqa as turboquant_config
@@ -119,6 +113,11 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     turboquant_mode_name,
     turboquant_tiling_upper_bound_words,
 )
+from vllm_ascend.quantization.methods.kv_cache.turboquant.ingestion import (
+    TurboQuantStripPlan,
+    TurboQuantStripRun,
+    turboquant_plan_strip_ingestion,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_BLOCK_SIZES,
     E8_HEAD_SIZE,
@@ -134,11 +133,12 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     turboquant_scale_cache_shape,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan, runtime_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.workspace import PREFILL_STAGING_MAX_ROWS
 
 if TYPE_CHECKING:
     TURBOQUANT_QUANT_MODE: int
     TURBOQUANT_DECODE_UNPACK: int
-    from vllm_ascend.attention.turboquant_hybrid_metadata import TurboQuantHybridChunk
+    from vllm_ascend.attention.turboquant.hybrid import TurboQuantHybridChunk
 
 __all__ = [
     "AscendTurboQuantBackend",

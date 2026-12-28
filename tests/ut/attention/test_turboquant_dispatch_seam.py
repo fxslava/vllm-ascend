@@ -34,9 +34,9 @@ from tests.helpers.turboquant import (
     make_decode_buffers,
     register_ops,
 )
-from vllm_ascend.attention import turboquant_ops, turboquant_v1
-from vllm_ascend.attention.turboquant_ingestion import turboquant_plan_strip_ingestion
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter, _is_op_registered, load_turboquant_extension
+from vllm_ascend.attention import turboquant_v1
+from vllm_ascend.attention.turboquant import ops as turboquant_ops
+from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter, _is_op_registered, load_turboquant_extension
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
@@ -62,6 +62,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
 )
+from vllm_ascend.quantization.methods.kv_cache.turboquant.ingestion import turboquant_plan_strip_ingestion
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_KEY_PLANE,
     TURBOQUANT_VALUE_PLANE,

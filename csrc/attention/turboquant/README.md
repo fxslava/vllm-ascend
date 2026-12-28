@@ -251,7 +251,7 @@ cursor, so 64, 128, 256, ... serve all three.
 The strip cache still exists in three places, none of them a serving path: the
 `TURBOQUANT_INGRESS_NZ=0` build variant (uncompiled here), the golden model's
 `CHANNEL_MAJOR` golden layout, and
-`vllm_ascend/attention/turboquant_nz_ingress.py`, the reference strip-to-NZ
+`vllm_ascend/quantization/methods/kv_cache/turboquant/nz.py`, the reference strip-to-NZ
 repack for caches written before the ingress existed. The record of *why* the
 two formats could never share a cache — a strip byte holds ONE channel at TWO
 tokens, an NZ byte ONE token at channels `col` and `col + 128`, and at

@@ -7,11 +7,6 @@ from collections.abc import Callable
 import numpy as np
 import torch
 
-from vllm_ascend.attention.turboquant_prefill_workspace import (
-    E8_CODEBOOK_SIZE,
-    E8_SCORE_ROWS,
-    TurboQuantPrefillWorkspace,
-)
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_NZ_FP32_PER_BLOCK,
@@ -31,6 +26,14 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     TURBOQUANT_PACK_FACTOR,
     TURBOQUANT_SCALE_DTYPE_SIZE,
     TURBOQUANT_VALUE_PLANE,
+)
+from vllm_ascend.quantization.methods.kv_cache.turboquant.nz import (
+    turboquant_nz_scale_slot_floats as nz_scale_slot_floats,
+)
+from vllm_ascend.quantization.methods.kv_cache.turboquant.workspace import (
+    E8_CODEBOOK_SIZE,
+    E8_SCORE_ROWS,
+    TurboQuantPrefillWorkspace,
 )
 
 E8_LATTICE_DIMENSIONS = 8
@@ -392,11 +395,6 @@ def _write_nz_planes(
         (codes_value, value_cache, "value"),
     ):
         _require_contiguous(cache, name).view(-1)[offsets] = nz_bytes(codes).to(cache.dtype)
-
-
-def nz_scale_slot_floats(num_kv_heads: int) -> int:
-    lanes = TURBOQUANT_PACK_FACTOR * num_kv_heads
-    return -(-lanes // TURBOQUANT_NZ_FP32_PER_BLOCK) * TURBOQUANT_NZ_FP32_PER_BLOCK
 
 
 def _write_nz_scales(

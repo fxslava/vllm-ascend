@@ -381,3 +381,24 @@ class TurboQuantHybridMetadataBuffers:
             for index, request in zip(indices, plan.requests)
         }
         return requests, plan.reader_buffers
+
+
+def empty_attention(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.zeros_like(query, dtype=torch.float32), torch.full_like(query[..., 0], -torch.inf, dtype=torch.float32)
+
+
+def merge_attention(
+    first: tuple[torch.Tensor, torch.Tensor], second: tuple[torch.Tensor, torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merge normalized outputs in the original value basis using their FP32 log denominators."""
+    first_out, first_lse = first
+    second_out, second_lse = second
+    first_lse, second_lse = first_lse.float(), second_lse.float()
+    lse = torch.logaddexp(first_lse, second_lse)
+    maximum = torch.maximum(first_lse, second_lse)
+    offset = torch.where(maximum == -torch.inf, 0.0, maximum)
+    first_weight = (first_lse - offset).exp().unsqueeze(-1)
+    second_weight = (second_lse - offset).exp().unsqueeze(-1)
+    denominator = (first_weight + second_weight).clamp_min(1.0)
+    out = (first_out.float() * first_weight + second_out.float() * second_weight) / denominator
+    return out, lse

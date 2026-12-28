@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
+from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend, AscendTurboQuantBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TurboQuantValueLayout, turboquant_decode_plan

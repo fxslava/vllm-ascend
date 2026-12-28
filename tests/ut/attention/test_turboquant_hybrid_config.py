@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend import envs
-from vllm_ascend.attention import turboquant_ops
+from vllm_ascend.attention.turboquant import ops as turboquant_ops
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TurboQuantOpsConfig,
     turboquant_hybrid_enabled,

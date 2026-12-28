@@ -12,7 +12,7 @@ HOST_TEST_AIC_CAPACITY = 28
 
 @pytest.fixture
 def tiling_op():
-    from vllm_ascend.attention.turboquant_ops import load_turboquant_extension
+    from vllm_ascend.attention.turboquant.ops import load_turboquant_extension
 
     load_turboquant_extension()
     namespace = torch.ops.turboquant_ops
@@ -24,7 +24,7 @@ def tiling_op():
 @requires_npu
 @pytest.mark.parametrize("batch_size", [1, 17])
 def test_queued_tiling_uploads_preserve_sources_and_stream_order(tiling_op, batch_size):
-    from vllm_ascend.attention.turboquant_ops import turboquant_aic_capacity
+    from vllm_ascend.attention.turboquant.ops import turboquant_aic_capacity
     from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import turboquant_tiling_upper_bound_words
 
     words = turboquant_tiling_upper_bound_words(batch_size, 8)

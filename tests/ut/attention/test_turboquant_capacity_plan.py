@@ -15,7 +15,7 @@ from tests.ut.attention.test_turboquant_capture_contract import (
     _LaunchWatcher,
     _layer,
 )
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
@@ -91,7 +91,7 @@ def test_capacity_plan_rejects_split_overflow_without_capping():
 
 
 def test_capacity_query_uses_host_operator_and_refuses_capture(monkeypatch):
-    from vllm_ascend.attention import turboquant_ops
+    from vllm_ascend.attention.turboquant import ops as turboquant_ops
 
     calls = []
     register_ops(monkeypatch, npu_turboquant_aic_capacity=lambda device: calls.append(device) or 28)
@@ -135,8 +135,8 @@ def test_single_split_hybrid_history_uses_existing_dense_lse_path(monkeypatch):
 @pytest.mark.parametrize("stages", ["none", "reshape_and_cache", "decode"])
 @pytest.mark.parametrize("heads,kv_heads", [(24, 4), (8, 2)])
 def test_non_native_metadata_needs_no_capacity_operator(monkeypatch, stages, heads, kv_heads):
-    from vllm_ascend.attention import turboquant_metadata
     from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
+    from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
 
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", stages)
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "LM4")
@@ -201,7 +201,7 @@ def test_decode_rejects_a_plan_for_another_padded_width():
 
 
 def test_missing_capacity_operator_requests_extension_rebuild(monkeypatch):
-    from vllm_ascend.attention import turboquant_ops
+    from vllm_ascend.attention.turboquant import ops as turboquant_ops
 
     register_ops(monkeypatch)
     monkeypatch.setattr(turboquant_ops, "load_turboquant_extension", lambda: True)
@@ -231,7 +231,7 @@ def test_padded_capture_plan_matches_tiling_and_decode_across_replays(
     )
     heads, head_size = 6 * kv_heads, 256
     builder = make_metadata_builder(4, heads, kv_heads, head_size, block_size, 2, aic_capacity=capacity)
-    from vllm_ascend.attention import turboquant_metadata
+    from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
 
     monkeypatch.setattr(
         turboquant_metadata, "turboquant_aic_capacity", lambda *args: pytest.fail("capacity queried after init")

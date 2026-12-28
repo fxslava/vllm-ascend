@@ -26,7 +26,7 @@ from pathlib import Path
 
 import torch
 
-HELPER = Path(__file__).resolve().parents[2] / "vllm_ascend/attention/turboquant_continuation.py"
+HELPER = Path(__file__).resolve().parents[2] / "vllm_ascend/attention/turboquant/continuation.py"
 MODES = ("bsnd128", "bsnd1024", "tnd")
 QUERIES = (1, 127, 128, 129, 256, 512, 768, 1024, 2048, 4096, 16384)
 

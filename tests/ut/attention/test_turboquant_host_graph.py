@@ -9,9 +9,11 @@ from vllm.v1.attention.backend import AttentionType
 
 from tests.helpers.turboquant import make_cache, make_metadata_builder
 from tests.ut.attention.test_turboquant_op_schemas import _schema_strings
-from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
+from vllm_ascend.attention import turboquant_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadata
+from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
+from vllm_ascend.attention.turboquant import ops as turboquant_ops
+from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadata
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_KERNEL_BLOCK_SIZE as BLOCK_SIZE,
 )

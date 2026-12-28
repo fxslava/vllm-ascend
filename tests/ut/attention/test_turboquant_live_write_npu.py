@@ -27,7 +27,7 @@ import sys
 import pytest
 import torch
 
-from vllm_ascend.attention.turboquant_ops import turboquant_aic_capacity
+from vllm_ascend.attention.turboquant.ops import turboquant_aic_capacity
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import turboquant_decode_plan
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import E8_LABELS_PER_ROW, e8_cache_shape

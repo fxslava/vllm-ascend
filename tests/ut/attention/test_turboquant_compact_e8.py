@@ -12,7 +12,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.helpers.turboquant_attention import _attention, make_turboquant_backend, make_turboquant_cache
 from tests.ut.attention.test_turboquant_hybrid_config import _engine_config
-from vllm_ascend.attention.turboquant_precision import PrecisionPlanner
+from vllm_ascend.attention.turboquant.precision import PrecisionPlanner
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend, AscendTurboQuantBackendImpl
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import get_e8_mamba_pool, register_ascend_kv_cache_specs, turboquant_cache_spec

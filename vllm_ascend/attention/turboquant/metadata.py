@@ -14,9 +14,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionState,
     AscendMetadata,
 )
-from vllm_ascend.attention.turboquant_hybrid_metadata import TurboQuantHybridChunk, TurboQuantHybridMetadataBuffers
-from vllm_ascend.attention.turboquant_ingestion import TurboQuantStripPlan, turboquant_plan_strip_ingestion
-from vllm_ascend.attention.turboquant_ops import (
+from vllm_ascend.attention.turboquant.hybrid import TurboQuantHybridChunk, TurboQuantHybridMetadataBuffers
+from vllm_ascend.attention.turboquant.ops import (
     _is_op_registered,
     _stream_is_capturing,
     load_turboquant_extension,
@@ -24,8 +23,7 @@ from vllm_ascend.attention.turboquant_ops import (
     turboquant_decode_graph_supported,
     turboquant_e8_standalone_supported,
 )
-from vllm_ascend.attention.turboquant_precision import PrecisionPlanner, PrecisionRequest
-from vllm_ascend.attention.turboquant_prefill_workspace import TurboQuantPrefillWorkspace
+from vllm_ascend.attention.turboquant.precision import PrecisionPlanner, PrecisionRequest
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capabilities import supports_decode_capture
 from vllm_ascend.quantization.methods.kv_cache.turboquant.deferred import DeferredStep
@@ -51,7 +49,12 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     turboquant_decode_query_rot_floats,
     turboquant_decode_workspace_floats,
 )
+from vllm_ascend.quantization.methods.kv_cache.turboquant.ingestion import (
+    TurboQuantStripPlan,
+    turboquant_plan_strip_ingestion,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import TurboQuantPlan, resolve_plan, runtime_plan
+from vllm_ascend.quantization.methods.kv_cache.turboquant.workspace import TurboQuantPrefillWorkspace
 
 
 @dataclass

@@ -11,9 +11,11 @@ import torch
 from tests.helpers.turboquant import OpRecorder, make_decode_buffers
 from tests.helpers.turboquant_attention import _attention, make_turboquant_backend, make_turboquant_cache
 from tests.ut.attention.test_turboquant_continuation import _mock_fia
-from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
+from vllm_ascend.attention import turboquant_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder, AscendAttentionState
-from vllm_ascend.attention.turboquant_precision import E8_EVICTION_BATCH_ROWS
+from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
+from vllm_ascend.attention.turboquant import ops as turboquant_ops
+from vllm_ascend.attention.turboquant.precision import E8_EVICTION_BATCH_ROWS
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8, reference_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import DeferredPrefillGeometry
 from vllm_ascend.quantization.methods.kv_cache.turboquant.deferred import DeferredPrefillPool

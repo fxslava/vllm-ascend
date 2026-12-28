@@ -260,7 +260,7 @@ def validate_gqa(vllm_config: Any) -> None:
 
     uses_e8 = mode == TURBOQUANT_E8_QUANT_MODE
     if uses_e8 and not hybrid:
-        from vllm_ascend.attention.turboquant_ops import turboquant_e8_standalone_supported
+        from vllm_ascend.attention.turboquant.ops import turboquant_e8_standalone_supported
 
         turboquant_e8_standalone_supported(resolve_plan(vllm_config).ops, required=True)
 

@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm_ascend.attention.turboquant_ingestion import TurboQuantStripPlan, turboquant_plan_strip_ingestion
+from vllm_ascend.quantization.methods.kv_cache.turboquant.ingestion import (
+    TurboQuantStripPlan,
+    turboquant_plan_strip_ingestion,
+)
 
 if TYPE_CHECKING:
     from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import DeferredPrefillGeometry

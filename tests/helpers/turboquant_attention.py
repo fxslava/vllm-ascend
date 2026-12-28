@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl, AscendAttentionMetadataBuilder
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
+from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache

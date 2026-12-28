@@ -23,7 +23,7 @@ from tests.helpers.turboquant import (
     make_metadata_builder,
     register_ops,
 )
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
@@ -376,9 +376,9 @@ MAX_NUM_REQS = 8
 def test_hybrid_tiling_uses_kernel_pages_instead_of_allocator_pages(
     monkeypatch: pytest.MonkeyPatch, allocator_block_size: int
 ) -> None:
-    from vllm_ascend.attention import turboquant_metadata
     from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
-    from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
+    from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
+    from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
     from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_OP_BUILD_DECODE_TILING
 
     def init_base(self, *args, **kwargs):
@@ -535,7 +535,7 @@ def test_the_builder_publishes_every_field_the_launch_reads() -> None:
     other backend can be perturbed by any of this (G7).
     """
     from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
-    from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
+    from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
 
     builder = _builder()
     extra = builder._build_backend_metadata(
@@ -813,7 +813,7 @@ def test_c5_the_real_staging_is_pinned_when_the_host_can_pin() -> None:
     """
     import inspect
 
-    from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
+    from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
 
     source = inspect.getsource(AscendTurboQuantMetadataBuilder.__init__)
     assert "pin_memory()" in source
@@ -1036,7 +1036,7 @@ def test_c6_the_launch_path_uses_no_stream_api() -> None:
     """
     import inspect
 
-    from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+    from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
     from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
 
     launch_path = (
@@ -1328,7 +1328,9 @@ def test_g8_python_reproduces_none_of_the_tiling_arithmetic() -> None:
     """
     import tokenize
 
-    from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
+    from vllm_ascend.attention import turboquant_v1
+    from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
+    from vllm_ascend.attention.turboquant import ops as turboquant_ops
 
     identifiers = set()
     for module in (turboquant_v1, turboquant_ops, turboquant_metadata):
@@ -1400,7 +1402,9 @@ def test_c5_the_turboquant_surface_passes_no_literal_non_blocking() -> None:
     import ast
     import pathlib
 
-    from vllm_ascend.attention import turboquant_metadata, turboquant_ops, turboquant_v1
+    from vllm_ascend.attention import turboquant_v1
+    from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
+    from vllm_ascend.attention.turboquant import ops as turboquant_ops
 
     tree = ast.parse(
         "\n".join(
@@ -1445,8 +1449,8 @@ def test_c5_the_staging_ring_has_a_device_slot_per_host_slot() -> None:
 def test_full_decode_capture_requires_enabled_and_registered_kernels(monkeypatch, stages, missing):
     from vllm.v1.attention.backend import AttentionCGSupport
 
-    from vllm_ascend.attention import turboquant_ops
     from vllm_ascend.attention import turboquant_v1 as tq
+    from vllm_ascend.attention.turboquant import ops as turboquant_ops
 
     operators = {
         "scatter": tq.TURBOQUANT_OP_RESHAPE_SCATTER,

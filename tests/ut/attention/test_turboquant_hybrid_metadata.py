@@ -6,9 +6,9 @@ import pytest
 import torch
 from vllm.v1.attention.backend import AttentionCGSupport
 
-from vllm_ascend.attention import turboquant_metadata
 from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
+from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
+from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
 
 BLOCK_SIZE = 128
 MAX_CONTEXT = 4096

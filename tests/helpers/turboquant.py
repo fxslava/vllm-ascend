@@ -8,10 +8,10 @@ from unittest.mock import patch
 
 import torch
 
-from vllm_ascend.attention import turboquant_metadata
 from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
-from vllm_ascend.attention.turboquant_metadata import AscendTurboQuantMetadataBuilder
-from vllm_ascend.attention.turboquant_ops import TurboQuantOpsAdapter
+from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
+from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
+from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_MAX_SPLITS,
     TURBOQUANT_DECODE_SPLITS,
@@ -135,7 +135,7 @@ def make_metadata_builder(
     if aic_capacity is None and torch.device(device).type == "cpu":
         aic_capacity = 32
     capacity_context = (
-        patch("vllm_ascend.attention.turboquant_metadata.turboquant_aic_capacity", return_value=aic_capacity)
+        patch("vllm_ascend.attention.turboquant.metadata.turboquant_aic_capacity", return_value=aic_capacity)
         if aic_capacity is not None
         else nullcontext()
     )
