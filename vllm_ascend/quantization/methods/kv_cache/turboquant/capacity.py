@@ -9,7 +9,12 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.mem_constants import MiB_bytes
 
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_KERNEL_BLOCK_SIZE
-from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import TURBOQUANT_PLANES, FixedReserve, StateGeometry
+from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
+    TURBOQUANT_PLANES,
+    FixedReserve,
+    StateGeometry,
+    uses_compact_pages,
+)
 
 # Budget a fresh allocation under torch_npu's default expandable segments.
 # Include one allocator block for alignment and bookkeeping before segment rounding.
@@ -27,8 +32,8 @@ def group_layers(group: Any) -> Iterator[tuple[str, Any]]:
 
 
 @dataclass(frozen=True)
-class E8MambaPool:
-    """Recurrent groups overlay by layer ordinal. Packet planes stay private."""
+class MambaPool:
+    """Only recurrent groups share ordinals. A global ID has one live owner."""
 
     layer_indices: dict[str, int]
     page_size_bytes: int
@@ -38,10 +43,12 @@ class E8MambaPool:
         return (max(self.layer_indices.values()) + 1) * self.page_size_bytes
 
     @classmethod
-    def from_groups(cls, config: Any, groups: list, state_type: type, packed_type: type) -> "E8MambaPool | None":
+    def from_groups(
+        cls, groups: list, state_type: type, packed_type: type, *, compact_full: bool
+    ) -> "MambaPool | None":
         indices = {}
         state = None
-        has_e8 = False
+        has_attention = False
         for group in groups:
             index = 0
             for name, spec in group_layers(group):
@@ -51,14 +58,11 @@ class E8MambaPool:
                     state = spec
                     indices[name] = index
                     index += 1
-                elif isinstance(spec, packed_type) and spec.uses_e8 and spec.precision_window:
-                    has_e8 = True
+                elif isinstance(spec, packed_type) and uses_compact_pages(spec, compact_full=compact_full):
+                    has_attention = True
                 else:
                     return None
-        if not has_e8 or not indices or config.kv_transfer_config is not None:
-            return None
-        layout = config.cache_config.get_resolved_kv_cache_layout()
-        if not (layout.is_layer_compact and layout.is_block_compact):
+        if not has_attention or not indices:
             return None
         return cls(indices, StateGeometry.from_spec(state, compact=True).stride)
 
@@ -76,10 +80,14 @@ class AllocationGroup:
         return blocks * self.physical_bytes_per_block + self.reserve.total
 
     @classmethod
-    def from_spec(cls, spec: Any, requests: int) -> "AllocationGroup":
-        return cls(
-            getattr(spec, "physical_page_size_bytes", spec.page_size_bytes), FixedReserve.from_spec(spec, requests)
-        )
+    def from_spec(cls, spec: Any, requests: int, *, compact_full: bool) -> "AllocationGroup":
+        size = getattr(spec, "physical_page_size_bytes", None)
+        if size is None:
+            size = spec.page_size_bytes
+        elif compact_full and uses_compact_pages(spec, compact_full=compact_full):
+            # Includes the LM4 scale plane or the scales inside each E8 packet.
+            size = spec.real_page_size_bytes
+        return cls(size, FixedReserve.from_spec(spec, requests))
 
 
 @dataclass(frozen=True)
@@ -160,7 +168,7 @@ class CacheCapacityPlan:
 
     scheduler_bytes_per_block: int
     private: dict[str, AllocationGroup]
-    state_pool: E8MambaPool | None
+    state_pool: MambaPool | None
     deferred: DeferredPrefillGeometry | None = None
 
     @staticmethod
@@ -169,7 +177,13 @@ class CacheCapacityPlan:
 
     @classmethod
     def from_groups(
-        cls, groups: list, requests: int, state_pool: E8MambaPool | None, *, deferred_prefill_tokens: int = 0
+        cls,
+        groups: list,
+        requests: int,
+        state_pool: MambaPool | None,
+        *,
+        compact_full: bool = False,
+        deferred_prefill_tokens: int = 0,
     ) -> "CacheCapacityPlan":
         private = {}
         scheduler = 0
@@ -186,7 +200,7 @@ class CacheCapacityPlan:
                     if packed and hasattr(layer, "shapes") and hasattr(layer, "dtypes"):
                         private[name] = AllocationGroup(StateGeometry.from_spec(layer, compact=False).stride)
                     else:
-                        private[name] = AllocationGroup.from_spec(layer, requests)
+                        private[name] = AllocationGroup.from_spec(layer, requests, compact_full=compact_full)
             scheduler = max(scheduler, group_bytes)
         deferred = (
             DeferredPrefillGeometry.from_groups(groups, deferred_prefill_tokens) if deferred_prefill_tokens else None

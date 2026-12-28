@@ -11,7 +11,7 @@ import torch
 
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import (
     CacheCapacityPlan,
-    E8MambaPool,
+    MambaPool,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import BlockGeometry
 from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import (
@@ -26,6 +26,10 @@ class Packed(NS):
     @property
     def physical_page_size_bytes(self):
         return BlockGeometry.from_spec(self).physical_bytes
+
+    @property
+    def real_page_size_bytes(self):
+        return BlockGeometry.from_spec(self).payload_bytes
 
     @property
     def page_size_bytes(self):
@@ -54,11 +58,11 @@ def make_runtime(e8=False, window=0, legacy=False, block=128, hybrid=False, defe
     config = NS(
         kv_cache_groups=groups,
         num_blocks=4,
-        kv_transfer_config=None,
-        cache_config=NS(get_resolved_kv_cache_layout=lambda: NS(is_layer_compact=True, is_block_compact=True)),
     )
-    pool = E8MambaPool.from_groups(config, groups, NS, Packed)
-    capacity = CacheCapacityPlan.from_groups(groups, 2, pool, deferred_prefill_tokens=deferred_pages * 128)
+    pool = MambaPool.from_groups(groups, NS, Packed, compact_full=True)
+    capacity = CacheCapacityPlan.from_groups(
+        groups, 2, pool, compact_full=True, deferred_prefill_tokens=deferred_pages * 128
+    )
     runtime = TurboQuantRuntime(config, capacity, 2, Packed)
     raw = allocate_pages(capacity, 4, lambda n: torch.zeros(n, dtype=torch.int8))
     return runtime, packed, raw, groups
@@ -82,7 +86,7 @@ def test_v2_storage(e8, hybrid, window, legacy):
     if window or legacy:
         assert views[-1].shape == (2 if window else 6, window or 128, 4, 256)
     if hybrid:
-        compact = bool(e8 and window)
+        compact = not legacy and (not window or e8)
         assert len(storage) == (2 if compact else 3)
         conv, ssm = state_views(raw["state1"], groups[1].kv_cache_spec.kv_cache_specs["state1"], 4, compact)
         assert ssm.data_ptr() - conv.data_ptr() == 8

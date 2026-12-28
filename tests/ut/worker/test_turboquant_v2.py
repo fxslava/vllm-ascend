@@ -337,14 +337,23 @@ def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale
 
 
 @pytest.mark.parametrize("tokens", [0, 257])
-def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch, tokens):
+@pytest.mark.parametrize(
+    "codec,window,bytes_per_token",
+    [
+        (QuantType.TURBOQUANT_E8, 73, 544),
+        (QuantType.TURBOQUANT_E8, 0, 544),
+        (QuantType.TURBOQUANT_LM4, 0, 1056),
+    ],
+)
+def test_worker_scales_compact_planes_private_rings_and_shared_state_once(
+    monkeypatch, tokens, codec, window, bytes_per_token
+):
     block = 1024
     page = block * 4096
-    window = 73
     slots = 3
     dense = FullAttentionSpec(block_size=block, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
     attn = turboquant_cache_spec(
-        dense, page_size_padded=page, codec=QuantType.TURBOQUANT_E8, uses_swa_sink=True, precision_window=window
+        dense, page_size_padded=page, codec=codec, uses_swa_sink=bool(window), precision_window=window
     )
     state = MambaSpec(
         block_size=block, shapes=((4,), (5,)), dtypes=(torch.bfloat16, torch.float32), page_size_padded=page
@@ -354,7 +363,7 @@ def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch, token
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
     worker.get_kv_cache_spec = lambda: {g.layer_names[0]: g.kv_cache_spec for g in groups}
     monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
-    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8" if codec is QuantType.TURBOQUANT_E8 else "LM4")
     deferred_bytes = 20 * 2**20 if tokens else 0
     worker.vllm_config = SimpleNamespace(
         additional_config={"turboquant_deferred_prefill_tokens": tokens},
@@ -363,10 +372,11 @@ def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch, token
             get_resolved_kv_cache_layout=lambda: SimpleNamespace(is_layer_compact=True, is_block_compact=True)
         ),
         kv_transfer_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         scheduler_config=SimpleNamespace(max_num_seqs=slots),
     )
     reserve = slots * window * 4096 + deferred_bytes
-    physical = block * 544 + 32
+    physical = block * bytes_per_token + 32
     scale = worker._scale_kv_cache_memory_for_multi_group
     assert scale(reserve + 4 * physical) == 4 * page
     assert scale(reserve + 4 * physical - 1) // page == 3

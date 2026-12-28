@@ -278,9 +278,16 @@ def decode_block_size_for(requested: int, *, uses_e8: bool) -> int:
     return min(rounded, E8_MAX_BLOCK_SIZE) if uses_e8 else rounded
 
 
+def uses_compact_pages(spec: Any, *, compact_full: bool = False) -> bool:
+    """Keep the original E8 ring layout even without worker-local compaction."""
+    if spec.uses_swa_sink:
+        return spec.uses_e8 and bool(spec.precision_window)
+    return compact_full
+
+
 @dataclass(frozen=True)
 class BlockGeometry:
-    """One scheduler page and its private physical allocation, in bytes."""
+    """One scheduler page and its default private extent before worker planning."""
 
     plane_bytes: int
     scale_bytes: int
@@ -307,8 +314,8 @@ class BlockGeometry:
         if spec.page_size_padded is not None and scheduler % TURBOQUANT_GM_BURST_BYTES:
             raise ValueError(f"TurboQuant page must contain whole {TURBOQUANT_GM_BURST_BYTES}-byte GM bursts")
         # Hybrid scheduling needs a common page budget large enough for recurrent state.
-        # Compact E8 precision keeps that budget but allocates only the packet payload here.
-        physical = real if spec.uses_e8 and spec.precision_window else scheduler
+        # Full retention can omit this padding once the worker verifies its layout.
+        physical = real if uses_compact_pages(spec) else scheduler
         return cls(plane, scales, scheduler, physical)
 
 

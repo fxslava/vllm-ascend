@@ -14,6 +14,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, Slid
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
+    KVCacheGroupRole,
     KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
@@ -26,7 +27,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
-from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import E8MambaPool
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, MambaPool
 from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import SWA_SINK_BLOCK_SIZE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     E8_LABEL_ROW_BYTES,
@@ -38,6 +39,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     FixedReserve,
     turboquant_packed_bytes,
 )
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import resolve_plan
 from vllm_ascend.quantization.quant_type import QuantType
 
 
@@ -548,7 +550,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
     :mod:`vllm_ascend.quantization.methods.kv_cache.turboquant.layout` so the page this spec asks
     the allocator for and the bytes the backend writes into it are the same
     numbers. The V2 runtime carves private packet or three-plane views for
-    these layers. E8 precision keeps scheduler padding out of the allocation.
+    these layers. The worker plan can omit scheduler padding from those views.
 
     Sink/tail mode charges fixed BF16 storage separately from scheduler pages.
     For attention/Mamba models the scheduler can still require padding each
@@ -632,6 +634,7 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
 
     @property
     def physical_page_size_bytes(self) -> int:
+        """Default private extent before worker layout and ownership are known."""
         return BlockGeometry.from_spec(self).physical_bytes
 
     @property
@@ -678,9 +681,28 @@ class AscendTurboQuantAttentionSpec(FullAttentionSpec):
         )
 
 
-def get_e8_mamba_pool(config: VllmConfig, groups: list[KVCacheGroupSpec]) -> E8MambaPool | None:
-    """Keep the original runner hook and strict spec-type checks."""
-    return E8MambaPool.from_groups(config, groups, MambaSpec, AscendTurboQuantAttentionSpec)
+def get_turboquant_cache_plan(config: VllmConfig, groups: list[KVCacheGroupSpec]) -> CacheCapacityPlan:
+    """Use the same worker-local storage policy for budgeting and allocation."""
+    layout = config.cache_config.get_resolved_kv_cache_layout()
+    local = (
+        config.kv_transfer_config is None
+        and layout.is_layer_compact
+        and layout.is_block_compact
+        and all(not group.host_resident and group.role == KVCacheGroupRole.DEFAULT for group in groups)
+    )
+    # PP budgets use locally formed groups, but allocation uses projected global
+    # groups. Their ordinal counts can differ. Keep the existing PP policy.
+    compact_full = local and config.parallel_config.pipeline_parallel_size == 1
+    pool = None
+    if local:
+        pool = MambaPool.from_groups(groups, MambaSpec, AscendTurboQuantAttentionSpec, compact_full=compact_full)
+    return CacheCapacityPlan.from_groups(
+        groups,
+        config.scheduler_config.max_num_seqs,
+        pool,
+        compact_full=compact_full,
+        deferred_prefill_tokens=resolve_plan(config).deferred_prefill_tokens,
+    )
 
 
 def turboquant_cache_spec(

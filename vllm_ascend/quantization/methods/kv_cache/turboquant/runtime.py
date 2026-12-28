@@ -67,11 +67,12 @@ class TurboQuantRuntime:
         self.pending: list[str] = []
 
     def views(self, name, raw, spec, group_id, kernel_size):
-        if raw.numel() != self.capacity.private[name].allocation_bytes(self.blocks):
+        allocation = self.capacity.private[name]
+        if raw.numel() != allocation.allocation_bytes(self.blocks):
             raise ValueError("TurboQuant allocation differs from capacity plan")
         if spec.block_size % kernel_size or (spec.uses_e8 and kernel_size != spec.block_size):
             raise ValueError("TurboQuant kernel and scheduler blocks disagree")
-        end = self.blocks * spec.physical_page_size_bytes
+        end = self.blocks * allocation.physical_bytes_per_block
         dims = spec.num_kv_heads, spec.head_size
         planes = turboquant_carve_planes(raw[:end], self.blocks, spec.block_size, *dims, uses_e8=spec.uses_e8)
         views = turboquant_plane_views(planes, kernel_size, *dims, uses_e8=spec.uses_e8)

@@ -89,8 +89,8 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     AscendTurboQuantAttentionSpec,
-    get_e8_mamba_pool,
     get_kv_cache_compression_ratio,
+    get_turboquant_cache_plan,
     requires_padded_page_layout,
     turboquant_cache_spec,
 )
@@ -1601,10 +1601,7 @@ def allocate_kv_cache_main(
     groups = kv_cache_config.kv_cache_groups
     if any(isinstance(spec, AscendTurboQuantAttentionSpec) for spec in CacheCapacityPlan.layer_specs(groups)):
         requests = vllm_config.scheduler_config.max_num_seqs
-        pool = get_e8_mamba_pool(vllm_config, groups)
-        capacity = CacheCapacityPlan.from_groups(
-            groups, requests, pool, deferred_prefill_tokens=resolve_plan(vllm_config).deferred_prefill_tokens
-        )
+        capacity = get_turboquant_cache_plan(vllm_config, groups)
         geometry = capacity.deferred
         if geometry:
             if shared_layers:

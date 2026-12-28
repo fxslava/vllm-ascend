@@ -8,7 +8,7 @@ import torch
 
 from vllm_ascend.core.kv_cache_interface import AscendTurboQuantAttentionSpec
 from vllm_ascend.quantization.methods.kv_cache.turboquant import layout as turboquant_layout
-from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, E8MambaPool
+from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan, MambaPool
 from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import (
     SWA_SINK_BF16_BLOCKS,
     SWA_SINK_BLOCK_SIZE,
@@ -92,13 +92,7 @@ def test_heterogeneous_group_with_private_reserves_and_overlaid_states():
         return SimpleNamespace(layer_names=list(specs), kv_cache_spec=SimpleNamespace(kv_cache_specs=specs))
 
     groups = [group(a=packed, b=larger), group(c=state, d=state), group(e=state)]
-    config = SimpleNamespace(
-        kv_transfer_config=None,
-        cache_config=SimpleNamespace(
-            get_resolved_kv_cache_layout=lambda: SimpleNamespace(is_layer_compact=True, is_block_compact=True)
-        ),
-    )
-    pool = E8MambaPool.from_groups(config, groups, State, type(packed))
+    pool = MambaPool.from_groups(groups, State, type(packed), compact_full=True)
     assert pool.layer_indices == {"c": 0, "d": 1, "e": 0}
     assert pool.page_size_bytes == 64
     plan = CacheCapacityPlan.from_groups(groups, 8, pool)
@@ -111,4 +105,4 @@ def test_heterogeneous_group_with_private_reserves_and_overlaid_states():
     with pytest.raises(ValueError, match="Duplicate"):
         CacheCapacityPlan.from_groups(groups + [groups[0]], 8, pool)
     groups[-1] = group(e=State(page_size_bytes=128, real_page_size_bytes=128))
-    assert E8MambaPool.from_groups(config, groups, State, type(packed)) is None
+    assert MambaPool.from_groups(groups, State, type(packed), compact_full=True) is None

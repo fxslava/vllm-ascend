@@ -15,10 +15,13 @@ from tests.ut.attention.test_turboquant_hybrid_config import _engine_config
 from vllm_ascend.attention.turboquant.precision import PrecisionPlanner
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend, E8AttentionImpl
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import get_e8_mamba_pool, register_ascend_kv_cache_specs, turboquant_cache_spec
+from vllm_ascend.core.kv_cache_interface import (
+    get_turboquant_cache_plan,
+    register_ascend_kv_cache_specs,
+    turboquant_cache_spec,
+)
 from vllm_ascend.platform import _round_block_size_for_turboquant_decode
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8, reference_cache
-from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import validate_gqa
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.worker.v2 import attn_utils
@@ -74,7 +77,7 @@ def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, 
             "turboquant_deferred_prefill_tokens": tokens,
             "swa_sink_prefill": {"enabled": True, "swa_window": window},
         },
-        parallel_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         num_blocks=4,
         kv_cache_groups=groups,
         kv_transfer_config=None,
@@ -82,9 +85,8 @@ def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, 
         scheduler_config=SimpleNamespace(max_num_seqs=requests),
         cache_config=SimpleNamespace(cache_dtype="auto", get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC),
     )
-    pool = get_e8_mamba_pool(config, groups)
-    assert pool is not None
-    capacity = CacheCapacityPlan.from_groups(groups, requests, pool, deferred_prefill_tokens=tokens)
+    capacity = get_turboquant_cache_plan(config, groups)
+    assert capacity.state_pool is not None
     available = 4 * 2 * (block * 544 + 32) + 2 * requests * window * 4096 + budget
     assert capacity.scheduler_budget(available) == 4 * 2 * page
     assert capacity.scheduler_budget(available - 1) // (2 * page) == 3
@@ -129,7 +131,7 @@ def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, 
     key[2, -1].fill_(5)
     assert second[0][2].eq(9).all() and value.eq(0).all() and exact_k.eq(0).all()
     config.kv_transfer_config = object()
-    assert get_e8_mamba_pool(config, groups) is None
+    assert get_turboquant_cache_plan(config, groups).state_pool is None
 
 
 def test_large_e8_prefill_bounds_encoder_workspace():
