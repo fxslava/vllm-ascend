@@ -5,7 +5,7 @@ import torch
 
 from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
 from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend, AscendTurboQuantBackendImpl
+from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend, LM4AttentionImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TurboQuantValueLayout, turboquant_decode_plan
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import turboquant_scale_block_views
@@ -57,7 +57,7 @@ def test_block_moves_preserve_the_physical_scale_records(monkeypatch, layout, op
 def test_impl_block_views_zero_only_the_selected_scale_page(layout):
     cache = _cache()
     original = cache[2].clone()
-    impl = object.__new__(AscendTurboQuantBackendImpl)
+    impl = object.__new__(LM4AttentionImpl)
     impl.adapter = TurboQuantOpsAdapter()
     impl.adapter.value_layout = lambda: layout
     views = impl.get_kv_cache_block_views(cache)

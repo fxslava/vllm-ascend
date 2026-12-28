@@ -13,7 +13,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from tests.helpers.turboquant_attention import _attention, make_turboquant_backend, make_turboquant_cache
 from tests.ut.attention.test_turboquant_hybrid_config import _engine_config
 from vllm_ascend.attention.turboquant.precision import PrecisionPlanner
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend, AscendTurboQuantBackendImpl
+from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend, E8AttentionImpl
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import get_e8_mamba_pool, register_ascend_kv_cache_specs, turboquant_cache_spec
 from vllm_ascend.platform import _round_block_size_for_turboquant_decode
@@ -143,12 +143,16 @@ def test_large_e8_prefill_bounds_encoder_workspace():
     planner = PrecisionPlanner(window, 1, 65536, CPU, block_size=block)
     lengths = torch.tensor([count])
     fields = planner.build(common, pages, lengths, lengths, 1, True, True)
-    backend = Mock(kv_sharing_target_layer_name=None, _uses_e8=True)
+    backend = object.__new__(E8AttentionImpl)
+    backend.kv_sharing_target_layer_name = None
+    backend.emulator = Mock()
+    backend.adapter = Mock()
+    backend._prefill_rows = Mock()
     rings = tuple(torch.empty(1, window, 1, 256, dtype=torch.bfloat16) for _ in range(2))
     q, k, v = (torch.randn(count, h, 256).bfloat16() for h in (2, 1, 1))
     metadata = SimpleNamespace(**vars(common), **fields)
-    with patch("vllm_ascend.attention.turboquant_v1.notify_kv_cache_written"):
-        AscendTurboQuantBackendImpl._forward_precision(
+    with patch("vllm_ascend.attention.utils.notify_kv_cache_written"):
+        E8AttentionImpl._forward_precision(
             backend, q, k, v, (None, None, *rings), metadata, torch.empty_like(q), fields["precision_requests"]
         )
     backend._prefill_rows.assert_called_once()
@@ -264,7 +268,7 @@ def test_e8_prefill_crosses_scheduler_page_and_reuses_ring(monkeypatch):
         return _attention(query[0], key[0], value[0], atten_mask, backend.scale).unsqueeze(0)
 
     monkeypatch.setattr(backend, "_run_dense_attention", dense)
-    monkeypatch.setattr("vllm_ascend.attention.turboquant_v1.notify_kv_cache_written", lambda: None)
+    monkeypatch.setattr("vllm_ascend.attention.utils.notify_kv_cache_written", lambda: None)
     for start in (history + window, 0):
         fields = planner.build(common, pages, torch.tensor([start + count]), torch.tensor([count]), 1, True, False)
         metadata = SimpleNamespace(**vars(common), **fields)

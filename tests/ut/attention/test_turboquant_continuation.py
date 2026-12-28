@@ -74,9 +74,9 @@ def test_mixed_continuation_cache_and_attention(monkeypatch, window, codec, coun
     monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", codec)
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
-    monkeypatch.setattr("vllm_ascend.attention.turboquant_v1._stream_is_capturing", lambda: False)
+    monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: False)
     notify = Mock()
-    monkeypatch.setattr("vllm_ascend.attention.turboquant_v1.notify_kv_cache_written", notify)
+    monkeypatch.setattr("vllm_ascend.attention.utils.notify_kv_cache_written", notify)
     backend = make_turboquant_backend(2, 1, 256)
     backend.plan = replace(backend.plan, continuation_mode=mode)
     backend.key_cache = backend.value_cache = None

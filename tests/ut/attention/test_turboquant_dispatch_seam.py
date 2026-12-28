@@ -25,6 +25,7 @@ from typing import Any
 
 import pytest
 import torch
+from vllm.logger import logger
 
 from tests.helpers.turboquant import (
     OpRecorder,
@@ -37,7 +38,7 @@ from tests.helpers.turboquant import (
 from vllm_ascend.attention import turboquant_v1
 from vllm_ascend.attention.turboquant import ops as turboquant_ops
 from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter, _is_op_registered, load_turboquant_extension
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+from vllm_ascend.attention.turboquant_v1 import LM4AttentionImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     LM4_DECODE_UNPACK,
@@ -161,7 +162,6 @@ def test_a_missing_namespace_falls_back(monkeypatch: pytest.MonkeyPatch) -> None
 @pytest.fixture
 def turboquant_caplog(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch):
     """Capture vLLM's own handler path, including its nonpropagating configuration."""
-    logger = turboquant_v1.logger
     monkeypatch.setattr(logger, "propagate", False)
     caplog.set_level(logging.INFO, logger=logger.name)
     added = caplog.handler not in logger.handlers
@@ -1024,7 +1024,7 @@ class _PhaseRecordingAdapter(TurboQuantOpsAdapter):
         self.phases.append(TurboQuantIngestionPhase.DECODE)
 
 
-class _Impl(AscendTurboQuantBackendImpl):
+class _Impl(LM4AttentionImpl):
     """The backend's ``reshape_and_cache`` over only the state it reads."""
 
     def __init__(self, emulator: TurboQuantEmulator) -> None:
@@ -1057,13 +1057,13 @@ def _metadata(num_actual_tokens: int, seq_lens_list: Any, with_field: bool = Tru
 def test_the_phase_comes_from_the_token_count(
     num_actual_tokens: int, seq_lens_list: list[int], expected: TurboQuantIngestionPhase
 ) -> None:
-    phase = AscendTurboQuantBackendImpl._ingestion_phase(_metadata(num_actual_tokens, seq_lens_list), num_actual_tokens)
+    phase = LM4AttentionImpl._ingestion_phase(_metadata(num_actual_tokens, seq_lens_list), num_actual_tokens)
     assert phase is expected
 
 
 @pytest.mark.parametrize("metadata", [_metadata(2, None), _metadata(2, None, with_field=False)])
 def test_absent_or_none_seq_lens_list_reads_as_prefill(metadata: Any) -> None:
-    assert AscendTurboQuantBackendImpl._ingestion_phase(metadata, 2) is TurboQuantIngestionPhase.PREFILL
+    assert LM4AttentionImpl._ingestion_phase(metadata, 2) is TurboQuantIngestionPhase.PREFILL
 
 
 @pytest.mark.parametrize(
@@ -1140,7 +1140,7 @@ def test_a_stage_switched_on_attempts_the_import_once(unloaded: None) -> None:
     calls: list[int] = []
     monkey = pytest.MonkeyPatch()
     try:
-        monkey.setattr(turboquant_v1.torch.compiler, "is_compiling", lambda: calls.append(1) or False)
+        monkey.setattr(torch.compiler, "is_compiling", lambda: calls.append(1) or False)
         assert load_turboquant_extension() is first
     finally:
         monkey.undo()
@@ -1215,7 +1215,7 @@ def _geometry(
 
 
 def _check(state: Any) -> None:
-    AscendTurboQuantBackendImpl._validate_kernel_geometry(state)
+    LM4AttentionImpl._validate_kernel_geometry(state)
 
 
 @pytest.mark.parametrize(

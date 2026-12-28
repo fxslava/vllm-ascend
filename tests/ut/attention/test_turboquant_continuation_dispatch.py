@@ -5,9 +5,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import torch_npu
+from vllm.logger import logger
 
 from tests.helpers.turboquant_attention import make_turboquant_backend
-from vllm_ascend.attention import turboquant_v1
 from vllm_ascend.attention.turboquant.continuation import run_continuation
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import bind_plan, resolve_plan
 
@@ -87,7 +88,7 @@ def test_wide_continuation_numerics(mode):
 def test_compatibility_fallback(monkeypatch, causal, mask_size, reason):
     backend = make_turboquant_backend(4, 1, 256)
     warning = Mock()
-    monkeypatch.setattr(turboquant_v1.logger, "warning_once", warning)
+    monkeypatch.setattr(logger, "warning_once", warning)
     query = torch.zeros(1025, 4, 2)
     key = torch.zeros(1090, 1, 2)
     mask = torch.ones(mask_size, mask_size, dtype=torch.int8) if mask_size else None
@@ -109,8 +110,8 @@ def test_continuation_failure_is_not_replayed(monkeypatch):
     template = torch.ones(2048, 2048, dtype=torch.int8).triu(1)
     v1 = Mock(side_effect=RuntimeError("unexpected device failure"))
     v2 = Mock()
-    monkeypatch.setattr(turboquant_v1.torch_npu, "npu_fused_infer_attention_score", v1, raising=False)
-    monkeypatch.setattr(turboquant_v1.torch_npu, "npu_fused_infer_attention_score_v2", v2, raising=False)
+    monkeypatch.setattr(torch_npu, "npu_fused_infer_attention_score", v1, raising=False)
+    monkeypatch.setattr(torch_npu, "npu_fused_infer_attention_score_v2", v2, raising=False)
     with pytest.raises(RuntimeError, match="unexpected device failure"):
         backend._prefill_rows(query, key, key, torch.empty_like(query), attn_mask=template)
     v1.assert_called_once()

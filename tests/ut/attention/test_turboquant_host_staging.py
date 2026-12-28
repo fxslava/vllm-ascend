@@ -6,7 +6,7 @@ import torch
 from tests.helpers.turboquant import make_metadata_builder, register_ops
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+from vllm_ascend.attention.turboquant_v1 import LM4AttentionImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import TURBOQUANT_STAGING_SLOTS
 
 
@@ -33,7 +33,7 @@ def test_context_staging_never_overwrites_an_inflight_source(upload_complete):
 def test_mixed_query_layout_reuses_one_upload_across_layers(cumulative_lengths, monkeypatch):
     metadata = SimpleNamespace(actual_seq_lengths_q=cumulative_lengths)
     device = torch.device("cpu")
-    layout = AscendTurboQuantBackendImpl._mixed_query_layout(metadata, device)
+    layout = LM4AttentionImpl._mixed_query_layout(metadata, device)
 
     expected_requests = []
     expected_positions = []
@@ -55,15 +55,15 @@ def test_mixed_query_layout_reuses_one_upload_across_layers(cumulative_lengths, 
         pytest.fail("query layout was uploaded again for another layer")
 
     monkeypatch.setattr(torch.Tensor, "to", unexpected_upload)
-    assert AscendTurboQuantBackendImpl._mixed_query_layout(metadata, device) is layout
+    assert LM4AttentionImpl._mixed_query_layout(metadata, device) is layout
 
 
 def test_mixed_query_layout_refreshes_reused_metadata():
     metadata = SimpleNamespace(actual_seq_lengths_q=[1, 4])
     device = torch.device("cpu")
-    first = AscendTurboQuantBackendImpl._mixed_query_layout(metadata, device)
+    first = LM4AttentionImpl._mixed_query_layout(metadata, device)
     metadata.actual_seq_lengths_q[:] = [2, 4]
-    second = AscendTurboQuantBackendImpl._mixed_query_layout(metadata, device)
+    second = LM4AttentionImpl._mixed_query_layout(metadata, device)
 
     assert second is not first
     assert second.request_indices.tolist() == [0, 0, 1, 1]
@@ -77,7 +77,7 @@ def test_mixed_forward_preserves_query_order_and_causal_mask():
         turboquant_context_lens=torch.tensor([5, 7, 8], dtype=torch.int32),
         seq_lens_list=[5, 7, 8],
     )
-    impl = object.__new__(AscendTurboQuantBackendImpl)
+    impl = object.__new__(LM4AttentionImpl)
     impl.emulator = object()
     impl.num_heads = 2
     impl.head_size = 4
@@ -122,7 +122,7 @@ def test_decode_metadata_refreshes_at_the_third_physical_page(monkeypatch):
     table = torch.zeros((1, 24), dtype=torch.int32)
     names = ("_context_lens", "_tiling", "_workspace", "_query_rot", "_decode_slot_mapping")
     addresses = {name: getattr(builder, name).data_ptr() for name in names}
-    impl = object.__new__(AscendTurboQuantBackendImpl)
+    impl = object.__new__(LM4AttentionImpl)
     for context in contexts:
         physical_pages = torch.tensor([3, 1, 2], dtype=torch.int32)
         if context > 2048:

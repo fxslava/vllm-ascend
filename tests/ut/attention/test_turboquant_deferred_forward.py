@@ -11,7 +11,6 @@ import torch
 from tests.helpers.turboquant import OpRecorder, make_decode_buffers
 from tests.helpers.turboquant_attention import _attention, make_turboquant_backend, make_turboquant_cache
 from tests.ut.attention.test_turboquant_continuation import _mock_fia
-from vllm_ascend.attention import turboquant_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder, AscendAttentionState
 from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
 from vllm_ascend.attention.turboquant import ops as turboquant_ops
@@ -38,10 +37,10 @@ def _setup(monkeypatch, codec, window, kv_heads=1):
     monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", codec)
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
-    monkeypatch.setattr(turboquant_v1, "_stream_is_capturing", lambda: False)
+    monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: False)
     monkeypatch.setattr(turboquant_ops, "_stream_is_capturing", lambda: False)
     monkeypatch.setattr(turboquant_metadata, "_stream_is_capturing", lambda: False)
-    monkeypatch.setattr(turboquant_v1, "notify_kv_cache_written", lambda: None)
+    monkeypatch.setattr("vllm_ascend.attention.utils.notify_kv_cache_written", lambda: None)
     backend = make_turboquant_backend(2 * kv_heads, kv_heads, HEAD_SIZE)
     policy = replace(
         backend.plan.gqa,
@@ -355,7 +354,7 @@ def test_deferred_enabled_capture_uses_existing_decode_buffers(monkeypatch, code
         monkeypatch.setattr(backend.adapter, "has_kernel", lambda op: True)
         monkeypatch.setattr(backend.adapter, "reshape_scatter_decode", write)
         monkeypatch.setattr(backend.adapter, "fused_decode", decode)
-    monkeypatch.setattr(turboquant_v1, "_stream_is_capturing", lambda: True)
+    monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: True)
     monkeypatch.setattr(turboquant_ops, "_stream_is_capturing", lambda: True)
     backend.forward(layer, q, k, v, packed, meta, output=output)
     write.assert_called_once()

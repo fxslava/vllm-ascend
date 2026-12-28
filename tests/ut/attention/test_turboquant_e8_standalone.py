@@ -77,7 +77,7 @@ def test_persistent_scratch_bounds_every_padded_split_plan_and_masks_dummy(monke
 
 @pytest.mark.parametrize("batch,splits", [(1, 7), (4, 1)])
 def test_decode_launch_uses_device_metadata_without_host_tensor_reads(monkeypatch, batch, splits):
-    backend = object.__new__(turboquant_v1.AscendTurboQuantBackendImpl)
+    backend = object.__new__(turboquant_v1.E8AttentionImpl)
     backend._uses_e8 = backend._standalone_e8 = True
     backend.head_size, backend.num_heads, backend.num_kv_heads = 256, 24, 4
     backend.scale = 1 / 16

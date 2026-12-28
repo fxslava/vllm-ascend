@@ -15,8 +15,9 @@ from tests.ut.attention.test_turboquant_capture_contract import (
     _LaunchWatcher,
     _layer,
 )
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+from vllm_ascend.attention.turboquant_v1 import LM4AttentionImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TurboQuantKernelStage,
@@ -185,7 +186,7 @@ def test_lm4_reference_qwen_prefill_and_decode_cross_noncontiguous_pages():
 
 
 def test_native_decode_rejects_missing_hardware_plan():
-    impl = object.__new__(AscendTurboQuantBackendImpl)
+    impl = object.__new__(LM4AttentionImpl)
     impl.emulator = object()
     impl.adapter = SimpleNamespace(has_kernel=lambda name: True)
     metadata = SimpleNamespace(turboquant_num_tokens=1)
@@ -194,7 +195,7 @@ def test_native_decode_rejects_missing_hardware_plan():
 
 
 def test_decode_rejects_a_plan_for_another_padded_width():
-    impl = object.__new__(AscendTurboQuantBackendImpl)
+    impl = object.__new__(LM4AttentionImpl)
     metadata = SimpleNamespace(turboquant_decode_plan=turboquant_decode_plan(1, 4, 28))
     with pytest.raises(RuntimeError, match="padded launch extent"):
         impl._get_decode_launch_buffers(metadata, 4)
@@ -236,7 +237,7 @@ def test_padded_capture_plan_matches_tiling_and_decode_across_replays(
     monkeypatch.setattr(
         turboquant_metadata, "turboquant_aic_capacity", lambda *args: pytest.fail("capacity queried after init")
     )
-    impl = object.__new__(AscendTurboQuantBackendImpl)
+    impl = object.__new__(LM4AttentionImpl)
     impl.adapter = TurboQuantOpsAdapter(
         TurboQuantOpsConfig(
             kernel_stages=frozenset((TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)), quant_mode=1
@@ -258,7 +259,7 @@ def test_padded_capture_plan_matches_tiling_and_decode_across_replays(
         lengths = [16 + step] * live + [0] * (padded_tokens - live)
         extra = builder._build_backend_metadata(
             SimpleNamespace(
-                num_reqs=live, num_actual_tokens=live, slot_mapping=slots, attn_state=tq.AscendAttentionState.DecodeOnly
+                num_reqs=live, num_actual_tokens=live, slot_mapping=slots, attn_state=AscendAttentionState.DecodeOnly
             ),
             block_table=tables,
             query_lens=torch.ones(padded_tokens, dtype=torch.int32),
@@ -274,7 +275,7 @@ def test_padded_capture_plan_matches_tiling_and_decode_across_replays(
         log = []
         for field in _HOST_FIELDS:
             setattr(metadata, field, _HostFieldPoison(field, log))
-        monkeypatch.setattr(tq, "_stream_is_capturing", lambda: True)
+        monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: True)
         watcher = _LaunchWatcher()
         with watcher:
             impl._forward_decode(query, metadata, output)

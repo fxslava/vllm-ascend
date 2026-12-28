@@ -23,8 +23,9 @@ from tests.helpers.turboquant import (
     make_metadata_builder,
     register_ops,
 )
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+from vllm_ascend.attention.turboquant_v1 import LM4AttentionImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     LM4_DECODE_UNPACK,
@@ -134,7 +135,7 @@ def _metadata(tokens: int = BATCH) -> Any:
 
 
 def _impl(adapter: TurboQuantOpsAdapter, emulator: TurboQuantEmulator, layer: Any) -> Any:
-    impl = object.__new__(AscendTurboQuantBackendImpl)
+    impl = object.__new__(LM4AttentionImpl)
     impl.key_cache, impl.value_cache, impl.scale_cache = make_cache(
         NUM_BLOCKS, BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE, decode=True
     )
@@ -1037,13 +1038,13 @@ def test_c6_the_launch_path_uses_no_stream_api() -> None:
     import inspect
 
     from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
-    from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+    from vllm_ascend.attention.turboquant_v1 import LM4AttentionImpl
 
     launch_path = (
-        AscendTurboQuantBackendImpl._forward_decode,
-        AscendTurboQuantBackendImpl._decode_num_tokens,
-        AscendTurboQuantBackendImpl._decode_context_lens,
-        AscendTurboQuantBackendImpl._get_decode_launch_buffers,
+        LM4AttentionImpl._forward_decode,
+        LM4AttentionImpl._decode_num_tokens,
+        LM4AttentionImpl._decode_context_lens,
+        LM4AttentionImpl._get_decode_launch_buffers,
         TurboQuantOpsAdapter.fused_decode,
         TurboQuantOpsAdapter._kernel_fused_decode,
         TurboQuantOpsAdapter._resolve_kernel,
@@ -1329,11 +1330,12 @@ def test_g8_python_reproduces_none_of_the_tiling_arithmetic() -> None:
     import tokenize
 
     from vllm_ascend.attention import turboquant_v1
+    from vllm_ascend.attention.turboquant import backend, e8, lm4
     from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
     from vllm_ascend.attention.turboquant import ops as turboquant_ops
 
     identifiers = set()
-    for module in (turboquant_v1, turboquant_ops, turboquant_metadata):
+    for module in (turboquant_v1, turboquant_ops, turboquant_metadata, backend, lm4, e8):
         with open(module.__file__, encoding="utf-8") as handle:
             identifiers.update(
                 token.string for token in tokenize.generate_tokens(handle.readline) if token.type == tokenize.NAME
@@ -1344,7 +1346,7 @@ def test_g8_python_reproduces_none_of_the_tiling_arithmetic() -> None:
             "build_decode_tiling owns; computing it here makes two producers of the tiling and "
             "removes the only oracle there is."
         )
-    for module in (turboquant_v1, turboquant_ops, turboquant_metadata):
+    for module in (turboquant_v1, turboquant_ops, turboquant_metadata, backend, lm4, e8):
         with open(module.__file__, encoding="utf-8") as handle:
             tree = ast.parse(handle.read())
         parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -1403,13 +1405,14 @@ def test_c5_the_turboquant_surface_passes_no_literal_non_blocking() -> None:
     import pathlib
 
     from vllm_ascend.attention import turboquant_v1
+    from vllm_ascend.attention.turboquant import backend, e8, lm4
     from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
     from vllm_ascend.attention.turboquant import ops as turboquant_ops
 
     tree = ast.parse(
         "\n".join(
             pathlib.Path(module.__file__).read_text(encoding="utf-8")
-            for module in (turboquant_v1, turboquant_ops, turboquant_metadata)
+            for module in (turboquant_v1, turboquant_ops, turboquant_metadata, backend, lm4, e8)
         )
     )
     literals = []
@@ -1492,15 +1495,13 @@ def test_tiling_uses_the_selected_operator_namespace(monkeypatch):
 
 @pytest.mark.parametrize("slots,live", [(BATCH - 1, BATCH), (BATCH, BATCH + 1), (BATCH, -1)])
 def test_decode_metadata_rejects_incomplete_slot_extents(slots, live):
-    from vllm_ascend.attention import turboquant_v1 as tq
-
     with pytest.raises(RuntimeError, match="capture extent"):
         _builder()._build_backend_metadata(
             types.SimpleNamespace(
                 num_reqs=BATCH,
                 num_actual_tokens=live,
                 slot_mapping=torch.zeros(slots, dtype=torch.int64),
-                attn_state=tq.AscendAttentionState.DecodeOnly,
+                attn_state=AscendAttentionState.DecodeOnly,
             ),
             block_table=torch.zeros(BATCH, MAX_BLOCKS, dtype=torch.int32),
             query_lens=torch.ones(BATCH, dtype=torch.int32),
@@ -1529,7 +1530,7 @@ def test_capture_ingress_and_decode_reuse_prepared_padded_buffers(
             tq.TURBOQUANT_OP_RESHAPE_AND_CACHE: prefill,
         },
     )
-    monkeypatch.setattr(tq, "_stream_is_capturing", lambda: False)
+    monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: False)
     adapter = TurboQuantOpsAdapter(
         TurboQuantOpsConfig(
             kernel_stages=frozenset(
@@ -1562,7 +1563,7 @@ def test_capture_ingress_and_decode_reuse_prepared_padded_buffers(
     ):
         source_slots.copy_(torch.tensor(slots))
         metadata = _metadata()
-        metadata.attn_state = tq.AscendAttentionState.DecodeOnly
+        metadata.attn_state = AscendAttentionState.DecodeOnly
         metadata.num_actual_tokens = live
         extra = builder._build_backend_metadata(
             types.SimpleNamespace(
@@ -1586,11 +1587,11 @@ def test_capture_ingress_and_decode_reuse_prepared_padded_buffers(
         for field in _HOST_FIELDS:
             setattr(metadata, field, _HostFieldPoison(field, log))
         watcher = _LaunchWatcher()
-        monkeypatch.setattr(tq, "_stream_is_capturing", lambda: True)
+        monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: True)
         with watcher:
             impl.reshape_and_cache(query, key, value, caches, metadata, output)
             impl._forward_decode(query, metadata, output)
-        monkeypatch.setattr(tq, "_stream_is_capturing", lambda: False)
+        monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: False)
         assert not log
         assert not set(watcher.names) - _ALLOWED
         assert len(tiling.calls) == len(profiles) + 1
@@ -1612,14 +1613,12 @@ def test_capture_ingress_and_decode_reuse_prepared_padded_buffers(
     ],
 )
 def test_full_capture_rejects_uncapturable_forward_before_launch(monkeypatch, state, kernels, warmed, prepared):
-    from vllm_ascend.attention import turboquant_v1 as tq
-
-    impl = object.__new__(AscendTurboQuantBackendImpl)
+    impl = object.__new__(LM4AttentionImpl)
     impl.adapter = types.SimpleNamespace(has_kernel=lambda name: kernels)
     impl.emulator = object() if warmed else None
     metadata = types.SimpleNamespace(
-        attn_state=getattr(tq.AscendAttentionState, state), turboquant_slot_mapping=object() if prepared else None
+        attn_state=getattr(AscendAttentionState, state), turboquant_slot_mapping=object() if prepared else None
     )
-    monkeypatch.setattr(tq, "_stream_is_capturing", lambda: True)
+    monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="TurboQuant"):
         impl.forward(None, None, None, None, (), metadata)

@@ -24,7 +24,7 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.attention.turboquant.continuation import CAUSAL_TEMPLATE_SIZE
 from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadata, AscendTurboQuantMetadataBuilder
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend
 from vllm_ascend.core.kv_cache_interface import turboquant_cache_spec
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
@@ -108,7 +108,7 @@ def make_layer(args, length, device):
 
     # Only the two generic base constructors depend on a loaded model. No operators are stubbed.
     with patch.object(AscendAttentionBackendImpl, "__init__", init_base):
-        backend = AscendTurboQuantBackendImpl(
+        backend = AscendTurboQuantBackend.get_impl_cls(plan=plan)(
             args.heads, HEAD_SIZE, HEAD_SIZE**-0.5, KV_HEADS, None, None, "auto", None, "decoder", None, plan=plan
         )
     required = (TURBOQUANT_OP_RESHAPE_AND_CACHE, TURBOQUANT_OP_RESHAPE_SCATTER, TURBOQUANT_OP_FUSED_DECODE)

@@ -10,7 +10,7 @@ import torch
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl, AscendAttentionMetadataBuilder
 from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
-from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackendImpl
+from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend, AscendTurboQuantBackendImpl
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8 as turboquant_e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant import reference_cache as turboquant_reference_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
@@ -33,7 +33,7 @@ def make_turboquant_backend(num_heads: int, num_kv_heads: int, head_size: int) -
         backend.use_bnsd_kv_cache = False
 
     with patch.object(AscendAttentionBackendImpl, "__init__", init_base):
-        return AscendTurboQuantBackendImpl(
+        return AscendTurboQuantBackend.get_impl_cls()(
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             head_size=head_size,

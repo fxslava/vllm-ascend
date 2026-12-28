@@ -47,7 +47,7 @@ def kernels(monkeypatch):
     monkeypatch.setattr(turboquant_metadata, "load_turboquant_extension", lambda: False)
     monkeypatch.setattr(turboquant_ops, "load_turboquant_extension", lambda: False)
     monkeypatch.setattr(turboquant_metadata, "_stream_is_capturing", lambda: False)
-    monkeypatch.setattr(turboquant_v1, "notify_kv_cache_written", lambda: None)
+    monkeypatch.setattr("vllm_ascend.attention.utils.notify_kv_cache_written", lambda: None)
     calls = []
     schemas = _schema_strings()
 
@@ -97,7 +97,7 @@ def kernels(monkeypatch):
     yield SimpleNamespace(namespace=namespace, calls=calls)
 
 
-class _Backend(turboquant_v1.AscendTurboQuantBackendImpl):
+class _Backend(turboquant_v1.LM4AttentionImpl):
     def __init__(self):
         self.attn_type = AttentionType.DECODER
         self.kv_sharing_target_layer_name = None
@@ -274,7 +274,7 @@ def test_prefill_slots_do_not_satisfy_the_decode_capture_guard(monkeypatch, kern
     metadata.attn_state = AscendAttentionState.DecodeOnly
     query, key, value, output = _inputs(tokens)
     layer = _Backend()
-    monkeypatch.setattr(turboquant_v1, "_stream_is_capturing", lambda: True)
+    monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="decode slot mapping must be prepared"):
         layer.forward(None, query, key, value, layer.caches, metadata, output)
     assert not kernels.calls

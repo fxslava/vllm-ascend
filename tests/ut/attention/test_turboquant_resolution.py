@@ -258,9 +258,11 @@ def test_bound_runtime_survives_engine_switch(monkeypatch, codec, block):
         self.kv_cache_dtype = torch.bfloat16
         self.use_bnsd_kv_cache = False
 
-    monkeypatch.setattr(turboquant_v1.AscendAttentionBackendImpl, "__init__", init_backend)
+    monkeypatch.setattr("vllm_ascend.attention.attention_v1.AscendAttentionBackendImpl.__init__", init_backend)
     monkeypatch.setattr(turboquant_metadata.AscendAttentionMetadataBuilder, "__init__", lambda *args: None)
-    backend = turboquant_v1.AscendTurboQuantBackendImpl(8, 256, 1 / 16, 4, None, None, "auto", None, "decoder", None)
+    impl = AscendTurboQuantBackend.get_impl_cls(plan=plan)
+    assert impl is (turboquant_v1.E8AttentionImpl if codec == "E8" else turboquant_v1.LM4AttentionImpl)
+    backend = impl(8, 256, 1 / 16, 4, None, None, "auto", None, "decoder", None)
     assert backend.plan is backend.adapter.plan is plan
     assert plan.fia_version == "v2"
     assert backend._uses_e8 == (codec == "E8")
