@@ -72,6 +72,7 @@ class TurboQuantRuntime:
         self._needs_recompute: set[str] = set()
         self._steps: dict[str, DeferredStep] = {}
         self.pages: dict[str, tuple[list[int], ...]] = {}
+        self._state_ends: dict[str, int] = {}
         self.pending: list[str] = []
 
     def views(self, name, raw, spec, group_id, kernel_size):
@@ -107,34 +108,39 @@ class TurboQuantRuntime:
         self.pending.clear()
         removed = set(output.finished_req_ids)
         removed.update(output.preempted_req_ids or ())
-        if self.state_groups:
-            if output.kv_cache_block_copies:
-                raise RuntimeError("Global block copies cannot target request-local recurrent storage")
-            # V2 streaming updates remove and immediately re-add the same LIFO
-            # request index. Only the same live logical state may continue.
-            for req in output.scheduled_new_reqs:
-                if req.num_computed_tokens:
-                    previous = self.pages.get(req.req_id)
-                    if (
-                        req.req_id in removed
-                        or previous is None
-                        or any(previous[i] != req.block_ids[i] for i in self.state_groups)
-                    ):
-                        raise RuntimeError("Stale recurrent state must recompute from token zero")
-        removed.update(req.req_id for req in output.scheduled_new_reqs)
+        if self.state_groups and output.kv_cache_block_copies:
+            raise RuntimeError("Global block copies cannot target request-local recurrent storage")
+        for req in output.scheduled_new_reqs:
+            rid = req.req_id
+            if not self.state_groups or not req.num_computed_tokens:
+                removed.add(rid)
+                continue
+            # A streaming update immediately re-adds the same V2 row. An
+            # asynchronous stop can rewind the token count without changing
+            # block IDs. Neither the GDN state nor a precision ring can rewind.
+            if (
+                rid in removed
+                or self._state_ends.get(rid) != req.num_computed_tokens
+                or rid in self._active
+                or any(self.pages[rid][i] != req.block_ids[i] for i in self.state_groups)
+            ):
+                raise RuntimeError("Stale recurrent state must recompute from token zero")
         if removed and (self._active or self._needs_recompute):
             for rid in self._active.intersection(removed):
                 self._invalidate(rid)
             self._needs_recompute.difference_update(output.finished_req_ids)
         for rid in removed:
             self.pages.pop(rid, None)
+            self._state_ends.pop(rid, None)
         if self.slots:
             self.slots.release(removed)
         for req in output.scheduled_new_reqs:
             rid = req.req_id
             pages = tuple(list(ids) for ids in req.block_ids)
             self.pages[rid] = pages
-            if self.slots:
+            if self.state_groups:
+                self._state_ends[rid] = req.num_computed_tokens + output.num_scheduled_tokens[rid]
+            if self.slots and not (self.state_groups and req.num_computed_tokens):
                 self.slots.acquire(rid)
                 if not req.num_computed_tokens:
                     self.slots.invalidate_checkpoints(pages)
@@ -159,8 +165,10 @@ class TurboQuantRuntime:
             for rid, start in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
                 self._schedule_deferred(output, rid, start)
         for rid, delta, start in zip(cached.req_ids, cached.new_block_ids, cached.num_computed_tokens, strict=True):
-            if self.state_groups and rid not in self.pages:
-                raise RuntimeError("Missing recurrent state must recompute from token zero")
+            if self.state_groups:
+                if self._state_ends.get(rid) != start:
+                    raise RuntimeError("Stale recurrent state must recompute from token zero")
+                self._state_ends[rid] = start + output.num_scheduled_tokens[rid]
             if delta is not None:
                 for group_id in self.groups:
                     self.pages[rid][group_id].extend(delta[group_id])
@@ -191,6 +199,7 @@ class TurboQuantRuntime:
             self.slots.release(invalid)
         for rid in invalid:
             self.pages.pop(rid, None)
+            self._state_ends.pop(rid, None)
         self._steps.clear()
         self.pending.clear()
 

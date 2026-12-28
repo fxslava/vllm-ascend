@@ -160,6 +160,7 @@ def _admit(rid, first_id, start=0):
 def test_abort_invalidates_only_interrupted_owners(runtime):
     first = SchedulerOutput.make_empty()
     first.scheduled_new_reqs = [_admit("a", 97), _admit("b", 42)]
+    first.num_scheduled_tokens = {"a": 1024, "b": 16}
     runtime.begin(first)
     runtime.finish()
     step = SchedulerOutput.make_empty()
@@ -176,6 +177,7 @@ def test_abort_invalidates_only_interrupted_owners(runtime):
     with pytest.raises(RuntimeError, match="recompute"):
         runtime.begin(step)
     replacement = SchedulerOutput.make_empty()
+    replacement.num_scheduled_tokens = {"a": 1024, "b": 1}
     replacement.scheduled_new_reqs = [_admit("a", 97, 1024)]
     with pytest.raises(RuntimeError, match="recompute"):
         runtime.begin(replacement)
@@ -188,6 +190,7 @@ def test_abort_invalidates_only_interrupted_owners(runtime):
 def test_stale_replacement_and_global_copy_fail_closed(runtime):
     step = SchedulerOutput.make_empty()
     step.scheduled_new_reqs = [_admit("a", 91)]
+    step.num_scheduled_tokens = {"a": 12}
     runtime.begin(step)
     runtime.finish()
     step.scheduled_new_reqs = [_admit("a", 41, 12)]
@@ -200,6 +203,39 @@ def test_stale_replacement_and_global_copy_fail_closed(runtime):
     step.kv_cache_block_copies = [object()]
     with pytest.raises(RuntimeError, match="Global block copies"):
         runtime.begin(step)
+
+
+def test_streaming_requires_exact_submitted_length_and_retains_precision_slots(hybrid, monkeypatch):
+    config, groups = hybrid
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
+    groups[1].kv_cache_spec = core.turboquant_cache_spec(
+        groups[1].kv_cache_spec, codec=QuantType.TURBOQUANT_E8, uses_swa_sink=True, precision_window=128
+    )
+    plan = core.get_turboquant_cache_plan(config, groups)
+    cache = SimpleNamespace(kv_cache_groups=groups, num_blocks=100)
+    runtime = TurboQuantRuntime(cache, plan, config.scheduler_config.max_num_seqs, core.AscendTurboQuantAttentionSpec)
+    step = SchedulerOutput.make_empty()
+    step.scheduled_new_reqs = [_admit("a", 91), _admit("b", 30)]
+    step.num_scheduled_tokens = {"a": 12, "b": 11}
+    runtime.begin(step)
+    runtime.finish()
+    old = runtime.slots.for_batch(["a", "b"], 2)
+    step.scheduled_new_reqs = [_admit("b", 30, 11), _admit("a", 91, 12)]
+    step.num_scheduled_tokens = {"a": 1, "b": 1}
+    runtime.begin(step)
+    runtime.finish()
+    assert torch.equal(old, runtime.slots.for_batch(["a", "b"], 2))
+    # An early stop drops a previously submitted token. The logical IDs
+    # still match but the physical state now includes that discarded token.
+    step.scheduled_new_reqs = [_admit("a", 91, 12)]
+    step.num_scheduled_tokens = {"a": 1}
+    with pytest.raises(RuntimeError, match="recompute"):
+        runtime.begin(step)
+    runtime.abort(step)
+    step.scheduled_new_reqs = [_admit("a", 91)]
+    runtime.begin(step)
+    runtime.finish()
+    assert torch.equal(old, runtime.slots.for_batch(["a", "b"], 2))
 
 
 def test_stream_handoff_orders_reuse_even_after_abort(runtime, monkeypatch):
