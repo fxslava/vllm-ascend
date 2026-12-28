@@ -1,9 +1,7 @@
 # TurboQuant kernels and Torch bindings
 
-The standalone tree at `turboquant-core/src/turboquant` shares the layout and
-source bytes below. `SOURCE_SYNC.json` records both baseline revisions and the
-current hashes. The standalone telemetry parser and the plugin bindings are
-listed as repository-specific sources.
+The plugin bundles the native decoder, E8 operators and Torch bindings.
+`SOURCE_SYNC.json` identifies the original plugin and core revisions.
 
 | Path | Contents |
 | --- | --- |
@@ -13,9 +11,7 @@ listed as repository-specific sources.
 | `decode/e8/` | Prepared-packet E8 reader and parallel BF16/INT8 dequantization |
 | `bindings/` | Direct ASC E8 entry adapters and Torch ingress, decode and registration translation units |
 
-Run `python scripts/check_turboquant_sync.py --core <turboquant-core path>`
-from the plugin repository to check inventories, exact source bytes and
-comment removal. The standalone build declares legacy launcher prototypes by
+The standalone build declares legacy launcher prototypes by
 defining `TURBOQUANT_LEGACY_CANN_LAUNCH`. The plugin's ASC build uses
 host-visible entry definitions. Both keep the same public launcher signatures.
 
@@ -50,11 +46,6 @@ The Wave-1 integration established these launch and layout contracts.
   `at::empty` gave it and report success; it now `TORCH_CHECK`s bf16. The fp16
   chain was already dead in the wheel, so this is a refusal rather than a
   regression.
-* **The scatter writer's `launch_probe` is gone** — the parameter, its UB arena
-  slot and its publication block, from the kernel, the `__global__` entry and
-  the launcher. It was a synthetic buffer that published `GetBlockIdx` /
-  `GetBlockNum` / `GetSubBlockNum` back to a host runner, and nothing here ever
-  read it.
 * **The host tiling is a translation unit.** `build_decode_tiling` was an
   `inline` function in a device-side header, so every consumer of the geometry
   pulled in the kernel tree; it is ordinary host C++ in
@@ -65,8 +56,8 @@ The Wave-1 integration established these launch and layout contracts.
 ## Wave-1 / Wave-3 integration (2026-11-25)
 
 The native decoder uses the verified Wave-v11 paired schedule and register
-softmax. Its telemetry closure is restored together with the shared UB and
-GEMM-reducer budgets; it reuses dead query/workspace storage. The batch writer
+softmax. Split-K records retain the maximum and denominator at FP32 offsets
+0 and 8 of the 16-element tail. The batch writer
 uses only frozen Slot03's scalar metadata hoist. Existing wide cache offsets
 are preserved. Tensor API names match the nondeprecated CANN 9.2.1 API.
 

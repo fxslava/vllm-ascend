@@ -40,9 +40,6 @@ const char *decode_tiling_status_text(const DecodeTilingStatus status)
                    "cannot skip pages";
         case DecodeTilingStatus::kContextOutOfRange:
             return "a context length is negative or exceeds max_blocks * block_size";
-        case DecodeTilingStatus::kProbeOutOfRange:
-            return "isolated-canary page/tile outside the block table, or naming a tile the "
-                   "context does not reach";
     }
     return "unknown decode tiling status";
 }
@@ -64,9 +61,6 @@ DecodeTilingStatus build_decode_tiling(const DecodeTilingRequest &r,
     if (!heads_per_task) heads_per_task = 1;
     const std::uint32_t chunks_per_group = CeilDiv(group_heads, heads_per_task);
     const std::uint32_t shift = ExactLog2(r.block_size) - kDecodeTileRowsShift;
-    const bool isolated = r.probe_page != UINT32_MAX;
-    if (isolated && (r.probe_page >= r.max_blocks || r.probe_tile >= (1u << shift)))
-        return DecodeTilingStatus::kProbeOutOfRange;
 
     auto *words = static_cast<std::uint32_t *>(out);
     const std::size_t total = decode_tiling_words(r.tokens, r.splits, r.grid);
@@ -91,24 +85,6 @@ DecodeTilingStatus build_decode_tiling(const DecodeTilingRequest &r,
             d->tiles_per_page_shift = shift;
             d->chunks_per_group = chunks_per_group;
             d->flags = r.balanced_dispatch ? kDecodeBalancedDispatch : 0u;
-            if (isolated) {
-
-                if (token || split) continue;
-
-                const std::uint32_t tile_first =
-                    r.probe_page * r.block_size + r.probe_tile * kDecodeTileRows;
-                const std::uint32_t live = tile_first < context ? context - tile_first : 0u;
-
-                if (live == 0) return DecodeTilingStatus::kProbeOutOfRange;
-                d->num_tiles = 1;
-                d->tail_rows = live < kDecodeTileRows ? live : 0u;
-                d->regular_tiles = d->tail_rows ? 0u : 1u;
-                d->block_start_idx = r.probe_page;
-                d->blocks_in_split = 1;
-                d->tile_origin = r.probe_tile;
-                d->flags |= kDecodeSplitLive | (d->tail_rows ? kDecodeSplitCarriesTail : 0u);
-                continue;
-            }
             if (fused && split) continue;
             const auto slice = decode_page_slice(context, r.block_size, fused ? 1 : r.splits, split);
             if (!slice.tiles) continue;

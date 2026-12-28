@@ -36,15 +36,6 @@ ASCEND_MICRO_ONLINE_INLINE void vector_online_softmax(Engine& engine)
 }
 
 template <class Engine>
-ASCEND_MICRO_ONLINE_INLINE void vector_online_softmax_probabilities_probed(Engine& engine)
-{
-    engine.update_max_and_alpha();
-    engine.argmax_probe();
-    engine.exponentiate_scores();
-    engine.update_denominator();
-}
-
-template <class Engine>
 ASCEND_MICRO_ONLINE_INLINE void vector_merge_partials(Engine& engine)
 {
     engine.update_max_and_weights();

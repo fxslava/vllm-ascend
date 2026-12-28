@@ -139,7 +139,6 @@ enum class DecodeTilingStatus : std::uint32_t {
     kUnmappedPage,
 
     kContextOutOfRange,
-    kProbeOutOfRange,
 };
 
 const char *decode_tiling_status_text(DecodeTilingStatus status);
@@ -158,8 +157,6 @@ struct DecodeTilingRequest {
     std::uint32_t grid = 1;
     std::uint32_t fused_context_limit = 4096;
 
-    std::uint32_t probe_page = UINT32_MAX;
-    std::uint32_t probe_tile = 0;
     bool balanced_dispatch = false;
 };
 
@@ -303,8 +300,6 @@ inline DecodeTilingRequest decode_tiling_request(const LaunchT &c)
     r.reduce_tasks_per_block = c.reduce_tasks_per_block;
     r.grid = c.grid;
     r.fused_context_limit = c.fused_context_limit;
-    r.probe_page = c.probe_page;
-    r.probe_tile = c.probe_tile;
     return r;
 }
 
