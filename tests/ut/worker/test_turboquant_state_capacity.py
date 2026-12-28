@@ -3,15 +3,18 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.ut.worker.test_model_runner_v2 import _make_runner
 from vllm_ascend.core import kv_cache_interface as core
-from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import allocate_pages
+from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import TurboQuantRuntime, allocate_pages
 from vllm_ascend.quantization.quant_type import QuantType
 
 PAGE = 1 << 22
@@ -138,3 +141,87 @@ def test_incompatible_state_retains_global_ordinals(hybrid, section, field, valu
 def test_nonstandard_worker_uses_global_tables(hybrid, monkeypatch):
     monkeypatch.setattr(core, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
     assert core.get_turboquant_cache_plan(*hybrid).state_pool.request_capacity is None
+
+
+@pytest.fixture
+def runtime(hybrid):
+    config, groups = hybrid
+    plan = core.get_turboquant_cache_plan(config, groups)
+    cache = SimpleNamespace(kv_cache_groups=groups, num_blocks=100)
+    return TurboQuantRuntime(cache, plan, config.scheduler_config.max_num_seqs, core.AscendTurboQuantAttentionSpec)
+
+
+def _admit(rid, first_id, start=0):
+    return SimpleNamespace(
+        req_id=rid, block_ids=([first_id], [first_id + 1], [first_id + 2]), num_computed_tokens=start
+    )
+
+
+def test_abort_invalidates_only_interrupted_owners(runtime):
+    first = SchedulerOutput.make_empty()
+    first.scheduled_new_reqs = [_admit("a", 97), _admit("b", 42)]
+    runtime.begin(first)
+    runtime.finish()
+    step = SchedulerOutput.make_empty()
+    step.num_scheduled_tokens = {"a": 1}
+    cached = step.scheduled_cached_reqs
+    cached.req_ids = ["a"]
+    cached.num_computed_tokens = [1024]
+    cached.new_block_ids = [([], [14], [])]
+    runtime.begin(step)
+    assert runtime.pages["a"] == ([97], [98, 14], [99])
+    assert first.scheduled_new_reqs[0].block_ids == ([97], [98], [99])
+    runtime.abort(step)
+    assert runtime.pages == {"b": ([42], [43], [44])}
+    with pytest.raises(RuntimeError, match="recompute"):
+        runtime.begin(step)
+    replacement = SchedulerOutput.make_empty()
+    replacement.scheduled_new_reqs = [_admit("a", 97, 1024)]
+    with pytest.raises(RuntimeError, match="recompute"):
+        runtime.begin(replacement)
+    replacement.scheduled_new_reqs = [_admit("a", 97), _admit("b", 42, 16)]
+    runtime.begin(replacement)
+    runtime.finish()
+    assert set(runtime.pages) == {"a", "b"}
+
+
+def test_stale_replacement_and_global_copy_fail_closed(runtime):
+    step = SchedulerOutput.make_empty()
+    step.scheduled_new_reqs = [_admit("a", 91)]
+    runtime.begin(step)
+    runtime.finish()
+    step.scheduled_new_reqs = [_admit("a", 41, 12)]
+    with pytest.raises(RuntimeError, match="recompute"):
+        runtime.begin(step)
+    step.preempted_req_ids = {"a"}
+    step.scheduled_new_reqs = [_admit("a", 91, 12)]
+    with pytest.raises(RuntimeError, match="recompute"):
+        runtime.begin(step)
+    step.kv_cache_block_copies = [object()]
+    with pytest.raises(RuntimeError, match="Global block copies"):
+        runtime.begin(step)
+
+
+def test_stream_handoff_orders_reuse_even_after_abort(runtime, monkeypatch):
+    first, second = Mock(), Mock()
+    runtime._state_device = SimpleNamespace(type="npu")
+    current = Mock(side_effect=[first, first, second, first])
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=current), raising=False)
+    runtime.order_state_access()
+    runtime.order_state_access()
+    first.wait_stream.assert_not_called()
+    runtime.abort(SchedulerOutput.make_empty())
+    runtime.order_state_access()
+    second.wait_stream.assert_called_once_with(first)
+    runtime.order_state_access()
+    first.wait_stream.assert_called_once_with(second)
+
+
+@pytest.mark.parametrize("kwargs", [{"context_len": 16}, {"valid_dummy_state_slots": True}])
+def test_dummy_writes_cannot_overlap_live_rows(runtime, monkeypatch, kwargs):
+    runner = _make_runner()
+    runner.kv_cache_config.turboquant_runtime = runtime
+    runner.req_states = SimpleNamespace(num_reqs=1)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", lambda: False)
+    with pytest.raises(RuntimeError, match="requests are live"):
+        runner.execute_model(SchedulerOutput.make_empty(), dummy_run=True, **kwargs)

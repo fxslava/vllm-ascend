@@ -7,9 +7,11 @@ from copy import deepcopy
 import numpy as np
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu import states
 
+from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_common_attn_metadata
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import StateGeometry
 from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import state_views
 from vllm_ascend.worker.v2.block_table import AscendBlockTables
@@ -161,3 +163,21 @@ def test_projection_guards_and_null_redirect(tables):
     tables.append_block_ids(0, logical, overwrite=True)
     assert all(not table.np.any() for table in tables.block_tables)
     assert tables.num_blocks.np[:, 0].tolist() == [1, 1, 1, 1]
+
+
+def test_gdn_decode_reuses_graph_inputs_after_reorder(tables):
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device, num_heads=32, num_speculative_tokens=0, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+    )
+    for row in (0, 7):
+        tables.append_block_ids(row, ([100 + row], [52 + row], [410 + row], [902 + row]), overwrite=True)
+    common = create_common_attn_metadata(BatchSpec([12, 14], [1, 1]), 16, device)
+    addresses = set()
+    for order in ([7, 0], [0, 7], [7, 0]):
+        common.block_table_tensor.copy_(torch.from_numpy(tables.block_tables[2].np[order]))
+        metadata = builder.build(0, common)
+        indices = metadata.non_spec_state_indices_tensor
+        assert indices.tolist() == [row + 1 for row in order]
+        addresses.add(indices.data_ptr())
+    assert len(addresses) == 1
