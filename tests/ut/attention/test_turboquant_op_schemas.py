@@ -4,7 +4,7 @@ A ``TORCH_LIBRARY_FRAGMENT`` schema string is only checked when the library
 registers, which needs the compiled extension and an Ascend 950 build. Nothing
 on a development host would otherwise notice a malformed schema, a missing
 ``Tensor!`` on a cache plane, or -- the one that actually happens -- a
-``_kernel_*`` stub in ``turboquant_v1.py`` passing its arguments in an
+``_kernel_*`` stub in ``turboquant/ops.py`` passing its arguments in an
 order the C++ schema no longer declares.
 
 ``torch._C.parse_schema`` is the same parser the registration uses, so these
@@ -147,6 +147,21 @@ def test_the_tiling_builder_is_called_with_the_schema_in_order() -> None:
         f"_refresh_tiling passes {len(passed)} arguments, the schema declares {len(schema_args)}: "
         f"{passed} vs {schema_args}"
     )
+
+    sources = {
+        "context_lens": "host_context_lens[:tokens]",
+        "tiling": "self._tiling",
+        "num_heads": "self._num_heads",
+        "num_kv_heads": "self._num_kv_heads",
+        "head_size": "self._head_size",
+        "block_size": "self._block_size",
+        "max_blocks": "self.max_num_blocks_per_req",
+        "num_splits": "self._decode_plans[tokens].num_splits",
+        "heads_per_task": "self._heads_per_task",
+        "fused_context_limit": "TURBOQUANT_FUSED_CONTEXT_LIMIT",
+        "aic_core_count": "self._aic_core_count",
+    }
+    assert passed == [sources[name] for name in schema_args]
 
 
 @pytest.mark.parametrize("op_name", [TURBOQUANT_OP_BUILD_DECODE_TILING, TURBOQUANT_OP_FUSED_DECODE])

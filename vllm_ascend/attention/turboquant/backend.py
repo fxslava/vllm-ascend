@@ -112,9 +112,9 @@ class AscendTurboQuantBackendImpl(AscendAttentionBackendImpl):
                 "the TurboQuant packed cache is token-major ND; VLLM_KV_CACHE_LAYOUT must not be HND or LBHNC."
             )
 
-        self.adapter = adapter if adapter is not None else TurboQuantOpsAdapter(plan=self.plan)
         if self._uses_e8 != self.plan.ops.uses_e8:
             raise ValueError("TurboQuant implementation disagrees with engine codec")
+        self.adapter = adapter if adapter is not None else TurboQuantOpsAdapter(plan=self.plan)
         self._standalone_e8 = self.adapter.standalone_e8
         if self._uses_e8:
             self.kv_cache_dtype = torch.uint8

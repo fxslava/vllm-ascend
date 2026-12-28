@@ -202,6 +202,8 @@ def test_engine_snapshot_survives_environment_and_selector_reuse(monkeypatch):
     for config, expected, codec in [(dense, "dense", 1), (lm4, "gqa", 1), (e8, "gqa", 2), (dense, "dense", 1)]:
         current.get_current_vllm_config_or_none = lambda config=config: config
         assert shared(key) == expected
+        impl = turboquant_v1.E8AttentionImpl if codec == 2 else turboquant_v1.LM4AttentionImpl
+        assert AscendTurboQuantBackend.get_impl_cls() is impl
         assert resolve_plan(config).align_blocks == turboquant_enabled() == (expected == "gqa")
         assert freeze_launch(config).quant_mode == TurboQuantOpsConfig().quant_mode == codec
         assert AscendTurboQuantBackend.get_supported_kernel_block_sizes() == (
@@ -214,6 +216,8 @@ def test_engine_snapshot_survives_environment_and_selector_reuse(monkeypatch):
     assert adapter.config.decode_unpack == 3
     assert adapter.get_or_create_emulator(256, torch.device("cpu")).quant_mode == 1
     assert TurboQuantOpsConfig.from_env(e8).uses_e8
+    with pytest.raises(ValueError, match="packet decode"):
+        _ = TurboQuantOpsConfig.from_env(e8).decode_unpack
 
 
 @pytest.mark.parametrize("block", [0, 32, 192, 896, 2048])
@@ -262,6 +266,9 @@ def test_bound_runtime_survives_engine_switch(monkeypatch, codec, block):
     monkeypatch.setattr(turboquant_metadata.AscendAttentionMetadataBuilder, "__init__", lambda *args: None)
     impl = AscendTurboQuantBackend.get_impl_cls(plan=plan)
     assert impl is (turboquant_v1.E8AttentionImpl if codec == "E8" else turboquant_v1.LM4AttentionImpl)
+    wrong_impl = AscendTurboQuantBackend.get_impl_cls()
+    with pytest.raises(ValueError, match="implementation disagrees"):
+        wrong_impl(8, 256, 1 / 16, 4, None, None, "auto", None, "decoder", None)
     backend = impl(8, 256, 1 / 16, 4, None, None, "auto", None, "decoder", None)
     assert backend.plan is backend.adapter.plan is plan
     assert plan.fia_version == "v2"

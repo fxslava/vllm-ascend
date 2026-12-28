@@ -164,7 +164,9 @@ class TurboQuantOpsConfig:
 
     @property
     def decode_unpack(self) -> int:
-        return LM4_DECODE_UNPACK if self.quant_mode == TURBOQUANT_LM4_QUANT_MODE else 0
+        if self.uses_e8:
+            raise ValueError("E8 uses packet decode and has no LM4 unpack mode")
+        return LM4_DECODE_UNPACK
 
     @property
     def uses_e8(self) -> bool:
@@ -330,7 +332,7 @@ def turboquant_decode_tiling_words(tokens: int, num_splits: int, grid: int) -> i
 
 
 def turboquant_tiling_upper_bound_words(max_num_reqs: int, max_splits: int) -> int:
-    """Legacy 32-block diagnostic bound; serving uses capacity-aware bounds."""
+    """Bound for callers using at most 32 blocks. Serving uses the device capacity."""
     return turboquant_decode_tiling_words(max_num_reqs, max_splits, TURBOQUANT_DECODE_MAX_GRID)
 
 
