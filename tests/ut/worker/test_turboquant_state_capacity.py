@@ -7,15 +7,22 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import AttentionConfig
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_common_attn_metadata
 from tests.ut.worker.test_model_runner_v2 import _make_runner
+from tests.ut.worker.test_turboquant_state_lifecycle import _HostBuffer
+from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend
 from vllm_ascend.core import kv_cache_interface as core
 from vllm_ascend.quantization.methods.kv_cache.turboquant.runtime import TurboQuantRuntime, allocate_pages
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.worker.v2 import attn_utils, model_runner
+from vllm_ascend.worker.v2.block_table import AscendBlockTables
 
 PAGE = 1 << 22
 MAX_LENGTH = 131072
@@ -261,3 +268,70 @@ def test_dummy_writes_cannot_overlap_live_rows(runtime, monkeypatch, kwargs):
     monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", lambda: False)
     with pytest.raises(RuntimeError, match="requests are live"):
         runner.execute_model(SchedulerOutput.make_empty(), dummy_run=True, **kwargs)
+
+
+def test_runner_rebinds_recycled_row_for_fresh_one_token_prefill(hybrid, monkeypatch):
+    config, groups = hybrid
+    device = torch.device("cpu")
+    runner = _make_runner()
+    runner.max_num_reqs = config.scheduler_config.max_num_seqs
+    config.attention_config = AttentionConfig()
+    runner.vllm_config = config
+    runner.compilation_config.static_forward_context = {}
+    config.compilation_config = runner.compilation_config
+    runner.model_config.architecture = "OtherModel"
+    layers = {
+        name: SimpleNamespace(get_attn_backend=lambda: AscendTurboQuantBackend)
+        for group in groups
+        for name in group.layer_names
+    }
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(model_runner.KVPPRuntime, "create_from_kv_cache", Mock())
+    monkeypatch.setattr(model_runner, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(model_runner, "should_skip_allreduce_across_dp_group", lambda _: False)
+    monkeypatch.setattr(model_runner, "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(runner, "_maybe_send_draft_kv", Mock())
+    caches = {}
+
+    def initialize(self, cache, **kwargs):
+        self.kv_cache_config = cache
+        tables = self.block_tables = AscendBlockTables.__new__(AscendBlockTables)
+        tables.max_num_reqs = self.max_num_reqs
+        tables.num_kv_cache_groups = len(groups)
+        tables.num_blocks = _HostBuffer((len(groups), self.max_num_reqs))
+        tables.block_tables = [_HostBuffer((self.max_num_reqs, 1)) for _ in groups]
+        caches.update(
+            attn_utils.allocate_kv_cache_main(cache, device, KVCacheLayout.LBNHC, [MAX_LENGTH, 128, MAX_LENGTH])
+        )
+
+    row = runner.max_num_reqs - 1
+    builder = _make_builder(device=device, num_heads=32, num_speculative_tokens=0)
+
+    def forward(self, output, **kwargs):
+        req = output.scheduled_new_reqs[0]
+        tables = self.block_tables
+        tables.append_block_ids(row, req.block_ids, overwrite=True)
+        common = create_common_attn_metadata(BatchSpec([1], [1]), 16, device)
+        common.is_prefilling.fill_(True)
+        common.block_table_tensor = torch.from_numpy(tables.block_tables[0].np[row : row + 1])
+        return builder.build(0, common)
+
+    monkeypatch.setattr(GPUModelRunner, "initialize_kv_cache", initialize)
+    monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
+    runner.initialize_kv_cache(KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups))
+    for rid, block in (("old", 13), ("new", 10)):
+        step = SchedulerOutput.make_empty()
+        if rid == "new":
+            step.finished_req_ids = {"old"}
+        step.scheduled_new_reqs = [_admit(rid, block)]
+        step.num_scheduled_tokens = {rid: 1}
+        step.total_num_scheduled_tokens = 1
+        metadata = runner.execute_model(step)
+        assert metadata.prefill_state_indices.tolist() == [row + 1]
+        assert metadata.prefill_has_initial_state.tolist() == [False]
+        assert metadata.non_spec_prefill_metadata.causal_conv1d.initial_state_mode.tolist() == [False]
+        assert runner.block_tables.block_tables[1].np[row, 0] == block + 1
+        assert set(runner.kv_cache_config.turboquant_runtime.pages) == {rid}
+        for tensor in caches["state_a"]:
+            tensor[row + 1].fill_(float("nan"))
