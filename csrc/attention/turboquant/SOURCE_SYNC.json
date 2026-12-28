@@ -71,7 +71,7 @@
       }
     },
     "common/turboquant_fused_decode_opt.hpp": {
-      "sha256": "9e49af139a74fd68664f90dd5a7f82608b6d104a0ef63c21f67b5b478e15653f",
+      "sha256": "7f959fc3542ff6625a7cd88c7ad242107c5982e041a0b38fac99610a59643cfe",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/include/turboquant_fused_decode_opt.hpp",
         "sha256": "23f3625d44b9625f5c6942e271044c6ac662e574b2e0e50c830ddfd864347c62"
@@ -104,7 +104,7 @@
       }
     },
     "common/turboquant_layout.h": {
-      "sha256": "d9983ece983755e9712d5f54b64b0afbe3f1f588a9db1ca7127a50b8cc9e6a72",
+      "sha256": "c0403ad5ffbda5b5fbf59ff6bb01f86c7a176257bdba17c2366a621d2c7f5e02",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_kernel/common/turboquant_layout.h",
         "sha256": "850d5860e664986de486de41265b826f66f8344ac6790f317eea25f5e51af3cd"
@@ -137,7 +137,7 @@
       }
     },
     "common/turboquant_tiling.cpp": {
-      "sha256": "2c07f172e6bc15a4bb4489781effb988389be21492d8a653c5c12d5a4f51a7a8",
+      "sha256": "7b9562c32aeeb9edef9c8eabda58cd03408e699b3b152852ac03f218e144d68d",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_host/turboquant_tiling.cpp",
         "sha256": "940e7121479d19499854b813375e8638e30ba678520b9452b917d701cf12e2f4"
@@ -148,7 +148,7 @@
       }
     },
     "common/turboquant_tiling.h": {
-      "sha256": "692425e330de49bc192d204196a49a5bf65d070d941c9b17a4d1093038f94cf5",
+      "sha256": "e52b01930290b24bdd8f68d1aada5fc27be5c8c9b20cd2468695b18d5b27a573",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_host/turboquant_tiling.h",
         "sha256": "7401c5ef50fbbde0c9518274229cf932ac705786a53849195e67769d745af957"
@@ -291,7 +291,7 @@
       }
     },
     "decode/native/turboquant_fused_decode.cpp": {
-      "sha256": "0a41d68443620741965ffed3d26edad9c25cf1a69041300d54dcba1985835716",
+      "sha256": "30098052a522bc330a709f08c851b5f88617a20f40be7739605e6c6e88575c3f",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_kernel/turboquant_fused_decode.cpp",
         "sha256": "7ba242608ba757924cd88cf4afa3ebcb154a6b220819d6a363ce6385a96988ee"
@@ -302,7 +302,7 @@
       }
     },
     "decode/native/vector/routine_vector_cube_softmax.hpp": {
-      "sha256": "0154bd95e70c0548dcced173a4f18c083ebf514bf33a2ba07b0a985e9689d126",
+      "sha256": "197496fc12821760748181b77f7e72adda59d523bf3f049bfb44375a46d0c584",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_kernel/vector/routine_vector_cube_softmax.hpp",
         "sha256": "728e0cfc6314c808c07aa9e74308557ef6cb8aaabeff5c05338926aadabd9baf"
@@ -313,7 +313,7 @@
       }
     },
     "decode/native/vector/routine_vector_online_softmax.hpp": {
-      "sha256": "bab0826c6a7f7a894c16ac24bec986eb59cd9cfaa9110b0b999fcfac589f810b",
+      "sha256": "49d13afabff882e3718e7c0f7ed9709ea79f0e1c8904ab7e0d4860bb4a8bca6f",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_kernel/vector/routine_vector_online_softmax.hpp",
         "sha256": "3a511b65794a5224f48d845c93f10b46d424387512bda735ed492d6217385ccb"
@@ -324,7 +324,7 @@
       }
     },
     "decode/native/vector/turboquant_vector_service.h": {
-      "sha256": "38e5d7cd8d1deaed4d8d733557b9009421f982c2fb5f27a33bf5c4f608d68eca",
+      "sha256": "861720b2e51c6ff0ad312f9fa63edaed208756e174d8604c06f6fa6372863bab",
       "plugin_baseline": {
         "path": "csrc/attention/turboquant/op_kernel/vector/turboquant_vector_service.h",
         "sha256": "c50dddcfe30380cd040f67f209170673d00fa9f824b4c23aa5515ff8ea1eabae"
@@ -419,7 +419,7 @@
       "sha256": "11c8120cb5b22fed872a556d7d89e6c37ea636c263476c9635672c78be4c47e3"
     },
     "bindings/torch_ingress.cpp": {
-      "sha256": "16478f3f4747fcb00fab51fed4a91dca643a32e50bb6bea929cfe7b91f8d284a"
+      "sha256": "54c9f491cacb6e3a35c4ee240578b70691420b6018128914617c1d43eba1db99"
     },
     "bindings/asc_e8_serving.cpp": {
       "sha256": "61e11872f55bc7f062402fe4bddc0307b7e08deb875ea057615ccc169a5b02e5"

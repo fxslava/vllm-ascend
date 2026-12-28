@@ -1,6 +1,13 @@
 # Profile baseline and TurboQuant prefill on v0.34.0
 
-This branch includes the release backend with the original optional diagnostics.
+Keep diagnostics on `codex/tq-compact-e8-34-debug`. Rebase its commits onto
+`codex/tq-compact-e8-34` when the serving backend changes. Build the native
+extension and install the Python package from the same debug revision.
+The LM4 build enables `ASCEND_TQ_DECODE_TELEMETRY` by default. Host tiling
+probes use `probe_page` and `probe_tile` to isolate a tile. Leave the page
+unset for ordinary decode. Optional slot checks can synchronize the device
+and bypass fast gathers. Disable them for timing runs.
+
 Use one profiler per worker process. Set environment variables before startup.
 
 | Variable | Default | Scope |
@@ -8,7 +15,6 @@ Use one profiler per worker process. Set environment variables before startup.
 | `TURBOQUANT_PROFILE` | `0` | Profile eager LM4 attention forwards. Traces are written to `./turboquant_traces`. |
 | `VLLM_ASCEND_TURBOQUANT_TRACE` | `0` | Trace dispatch choices, tensor metadata and host phase timings. |
 | `VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS` | `0` | Compare live slots with the block table and inspect native batch strip alignment. This copies device metadata to the host. |
-
 
 ## Compare the same prompt on Ascend 950PR
 
