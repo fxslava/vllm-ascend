@@ -6,12 +6,11 @@ extension is needed. The default matrix includes total context length 65536.
 
     python benchmarks/scripts/benchmark_turboquant_continuation.py --queries 768 4096 --prefixes 1025
     python benchmarks/scripts/benchmark_turboquant_continuation.py --queries 4096 --context-lengths 65536 \
-        --modes tnd --profile-dir ./traces/tnd
+        --modes tnd
 
 Each JSON line reports one shape and mode. Timing includes attention, mask
 construction and output writes. Peak temporary allocation excludes resident
-inputs, output and the separately reported reusable TND mask. Profiling captures
-one extra call after timing, with no reference, warmup or error calculations.
+inputs, output and the separately reported reusable TND mask.
 """
 
 import argparse
@@ -46,7 +45,6 @@ def parse_args(argv):
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--fia-version", choices=("v1", "v2"), default="v1", help="Use one API without fallback")
-    parser.add_argument("--profile-dir", type=Path, help="Capture a single shape and mode with PipeUtilization")
     args = parser.parse_args(argv)
     if min(*args.queries, args.heads, args.kv_heads, args.head_size, args.iterations) < 1 or args.warmup < 0:
         parser.error("Queries, dimensions and iterations must be positive and warmup nonnegative")
@@ -63,8 +61,6 @@ def parse_args(argv):
         if min(prefixes) < 0:
             parser.error("Prefixes must be nonnegative and total context must cover each query")
         shapes.extend((q, p) for p in dict.fromkeys(prefixes))
-    if args.profile_dir and (len(shapes) != 1 or len(args.modes) != 1):
-        parser.error("--profile-dir requires one query, one prefix or context length, and one mode")
     return args, shapes
 
 
@@ -158,23 +154,6 @@ def measure(run, fia, args, q):
     }
 
 
-def profile_once(profiler, run, label, directory):
-    config = profiler._ExperimentalConfig(
-        export_type=profiler.ExportType.Text,
-        profiler_level=profiler.ProfilerLevel.Level1,
-        aic_metrics=profiler.AiCMetrics.PipeUtilization,
-    )
-    torch.npu.synchronize()
-    with profiler.profile(
-        activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
-        experimental_config=config,
-        on_trace_ready=profiler.tensorboard_trace_handler(str(directory)),
-    ):
-        with torch.profiler.record_function(label):
-            run()
-        torch.npu.synchronize()
-
-
 def benchmark_shape(args, torch_npu, run_continuation, q, p, mask):
     generator = torch.Generator().manual_seed(args.seed)
 
@@ -196,9 +175,6 @@ def benchmark_shape(args, torch_npu, run_continuation, q, p, mask):
         execute = partial(run, mode)
         timings = measure(execute, fia, args, q)
         errors = compare(reference, output.cpu())
-        label = f"tq::continuation_{mode}_q{q}_p{p}"
-        if args.profile_dir:
-            profile_once(torch_npu.profiler, execute, label, args.profile_dir)
         print(
             json.dumps(
                 {
@@ -215,7 +191,6 @@ def benchmark_shape(args, torch_npu, run_continuation, q, p, mask):
                     "iterations": args.iterations,
                     "warmup": args.warmup,
                     "reusable_mask_bytes": mask.nbytes if mode == "tnd" else 0,
-                    "profile_label": label if args.profile_dir else None,
                     **timings,
                     **errors,
                 },
