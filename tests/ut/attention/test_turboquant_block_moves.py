@@ -77,6 +77,22 @@ def test_nz_scale_views_refuse_records_without_the_required_padding():
         turboquant_scale_block_views(scales, slot_major=True)
 
 
+def test_prefill_slots_follow_live_pages_across_boundaries_and_host_buffer_reuse():
+    builder, metadata, table, queries, contexts = _slot_validation_inputs()
+    live_tokens = metadata.num_actual_tokens
+    assert builder._prefill_slots_from_host(table, queries, contexts, live_tokens) == [383, 1152, 641, 642, 643]
+
+    # Reuse the host table for a remapped second request. Ignore trailing FIA padding.
+    table[1, 0] = 6
+    assert builder._prefill_slots_from_host(table, queries, contexts, live_tokens) == [383, 1152, 769, 770, 771]
+
+
+def test_prefill_slot_planning_rejects_missing_live_rows():
+    builder, metadata, table, queries, contexts = _slot_validation_inputs()
+    with pytest.raises(ValueError, match="does not cover the prefill slots"):
+        builder._prefill_slots_from_host(table, queries[:1], contexts[:1], metadata.num_actual_tokens)
+
+
 def _slot_validation_inputs():
     builder = object.__new__(AscendTurboQuantMetadataBuilder)
     builder._decode_plans = tuple(turboquant_decode_plan(tokens, NUM_KV_HEADS, 32) for tokens in range(4))
