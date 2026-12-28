@@ -41,6 +41,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     turboquant_decode_tiling_words,
     turboquant_tiling_upper_bound_words,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 NAMESPACE = "turboquant_ops"
 CPU = torch.device("cpu")
@@ -387,8 +388,8 @@ def test_hybrid_tiling_uses_kernel_pages_instead_of_allocator_pages(
 
     monkeypatch.setattr(AscendAttentionMetadataBuilder, "__init__", init_base)
     monkeypatch.setattr(turboquant_metadata, "turboquant_aic_capacity", lambda device, namespace: 32)
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "decode")
-    monkeypatch.setattr(turboquant_metadata, "_is_op_registered", lambda namespace, name: True)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", raising=False)
     spec = types.SimpleNamespace(block_size=allocator_block_size, num_kv_heads=4, head_size=HEAD_SIZE)
     config = types.SimpleNamespace(
         scheduler_config=types.SimpleNamespace(max_num_seqs=1),
@@ -499,15 +500,11 @@ def test_the_tiling_fill_is_one_call_for_every_layer(monkeypatch: pytest.MonkeyP
     )
 
 
-def test_the_tiling_fill_is_skipped_when_the_operator_is_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every build that is not an ascend950 one. The decode runs golden there.
-
-    Filling a buffer nothing reads would only be a way to fail on the hosts the
-    kernels do not exist on.
-    """
+def test_native_tiling_requires_registered_operator(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(torch, "ops", types.SimpleNamespace())
     builder = _builder()
-    builder._refresh_tiling(builder._context_lens_host_ring[0], 4)
+    with pytest.raises(RuntimeError, match="build_decode_tiling is not registered"):
+        builder._refresh_tiling(builder._context_lens_host_ring[0], 4)
 
 
 def test_a_non_power_of_two_block_size_is_refused_before_the_fill(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -529,7 +526,7 @@ def test_a_non_power_of_two_block_size_is_refused_before_the_fill(monkeypatch: p
     assert entry.calls == []
 
 
-def test_the_builder_publishes_every_field_the_launch_reads() -> None:
+def test_the_builder_publishes_every_field_the_launch_reads(monkeypatch) -> None:
     """``_build_backend_metadata`` is the shared builder's extension point.
 
     Using it is what keeps ``AscendAttentionMetadataBuilder`` untouched, so no
@@ -538,6 +535,7 @@ def test_the_builder_publishes_every_field_the_launch_reads() -> None:
     from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
     from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
 
+    register_ops(monkeypatch, npu_turboquant_build_decode_tiling=OpRecorder())
     builder = _builder()
     extra = builder._build_backend_metadata(
         types.SimpleNamespace(num_reqs=2),
@@ -1445,11 +1443,9 @@ def test_c5_the_staging_ring_has_a_device_slot_per_host_slot() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "stages", ["none", "decode", "scatter", "decode,scatter", "reshape_and_cache,scatter,decode", "all"]
-)
+@pytest.mark.parametrize("fallbacks", ["", "decode", "scatter", "decode,scatter", "reshape_and_cache", "all"])
 @pytest.mark.parametrize("missing", [None, "scatter", "decode", "tiling", "capacity"])
-def test_full_decode_capture_requires_enabled_and_registered_kernels(monkeypatch, stages, missing):
+def test_full_decode_capture_requires_enabled_and_registered_kernels(monkeypatch, fallbacks, missing):
     from vllm.v1.attention.backend import AttentionCGSupport
 
     from vllm_ascend.attention import turboquant_v1 as tq
@@ -1461,8 +1457,8 @@ def test_full_decode_capture_requires_enabled_and_registered_kernels(monkeypatch
         "tiling": tq.TURBOQUANT_OP_BUILD_DECODE_TILING,
         "capacity": TURBOQUANT_OP_AIC_CAPACITY,
     }
-    monkeypatch.setenv(tq.TURBOQUANT_STAGES_ENV, stages)
-    monkeypatch.setenv(tq.TURBOQUANT_NAMESPACE_ENV, "capture_test_ops")
+    monkeypatch.setenv(tq.TURBOQUANT_STAGES_ENV, fallbacks)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     monkeypatch.setattr(turboquant_ops, "load_turboquant_extension", lambda: True)
     checked = []
 
@@ -1471,11 +1467,11 @@ def test_full_decode_capture_requires_enabled_and_registered_kernels(monkeypatch
         return name != operators.get(missing)
 
     monkeypatch.setattr(turboquant_ops, "_is_op_registered", registered)
-    supported = stages in ("decode,scatter", "reshape_and_cache,scatter,decode", "all") and missing is None
+    supported = fallbacks in ("", "reshape_and_cache") and missing is None
     assert tq.turboquant_decode_graph_supported() is supported
     expected = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE if supported else AttentionCGSupport.NEVER
     assert tq.AscendTurboQuantBackend.get_builder_cls().get_cudagraph_support(None, None) == expected
-    assert all(namespace == "capture_test_ops" for namespace in checked)
+    assert all(namespace == tq.TURBOQUANT_DEFAULT_NAMESPACE for namespace in checked)
 
 
 def test_tiling_uses_the_selected_operator_namespace(monkeypatch):
@@ -1536,7 +1532,7 @@ def test_capture_ingress_and_decode_reuse_prepared_padded_buffers(
             kernel_stages=frozenset(
                 (TurboQuantKernelStage.RESHAPE_AND_CACHE, TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)
             ),
-            quant_mode=1,
+            codec=QuantType.TURBOQUANT_LM4,
         )
     )
     impl = _impl(adapter, emulator, _layer(emulator))
@@ -1622,3 +1618,26 @@ def test_full_capture_rejects_uncapturable_forward_before_launch(monkeypatch, st
     monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="TurboQuant"):
         impl.forward(None, None, None, None, (), metadata)
+
+
+@pytest.mark.parametrize("dummy", [False, True])
+def test_e8_scatter_fallback_uses_host_live_extent(dummy):
+    builder = _builder()
+    builder._standalone_e8 = builder._e8_reference_scatter = True
+    slots = torch.tensor([63, 999], dtype=torch.int64)
+    fields = builder._build_backend_metadata(
+        types.SimpleNamespace(
+            num_reqs=1,
+            num_actual_tokens=1,
+            slot_mapping=slots,
+            offload_dummy=dummy,
+            attn_state=AscendAttentionState.DecodeOnly,
+        ),
+        block_table=torch.zeros(BATCH, MAX_BLOCKS, dtype=torch.int32),
+        query_lens=torch.tensor([1, 0], dtype=torch.int32),
+        seq_lens=torch.tensor([64, 0], dtype=torch.int32),
+        num_decodes=1,
+        num_prefills=0,
+    )
+    assert fields["turboquant_slot_mapping"].tolist() == ([] if dummy else [63])
+    assert fields["turboquant_num_tokens"] == BATCH

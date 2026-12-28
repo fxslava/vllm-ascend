@@ -9,7 +9,6 @@ from unittest.mock import patch
 import torch
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
-from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
 from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
 from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
@@ -17,7 +16,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_DECODE_SPLITS,
     TURBOQUANT_DEFAULT_NAMESPACE,
     TURBOQUANT_NZ_TILE_ROWS,
-    TURBOQUANT_OP_FUSED_DECODE,
     TurboQuantKernelStage,
     TurboQuantOpsConfig,
     TurboQuantValueLayout,
@@ -144,24 +142,14 @@ def make_metadata_builder(
         patch.object(AscendAttentionMetadataBuilder, "__init__", init_base),
         capacity_context,
     ):
-        if aic_capacity is not None:
-            ops_config = TurboQuantOpsConfig.from_env()
+        ops_config = TurboQuantOpsConfig.from_env()
+        if aic_capacity is not None and not ops_config.uses_e8:
             stack.enter_context(
                 patch.object(
                     TurboQuantOpsConfig,
                     "from_launch",
                     return_value=replace(
                         ops_config, kernel_stages=ops_config.kernel_stages | {TurboQuantKernelStage.DECODE}
-                    ),
-                )
-            )
-            registered = turboquant_metadata._is_op_registered
-            stack.enter_context(
-                patch.object(
-                    turboquant_metadata,
-                    "_is_op_registered",
-                    side_effect=lambda namespace, name: (
-                        name == TURBOQUANT_OP_FUSED_DECODE or registered(namespace, name)
                     ),
                 )
             )

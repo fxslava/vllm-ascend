@@ -2466,7 +2466,9 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     def test_turboquant_snapshots_survive_config_validation(self, mock_fix):
         vc = VllmConfig()
         vc.additional_config = {"turboquant_continuation": "bsnd128"}
-        with patch.dict("os.environ", {"ENABLE_TURBOQUANT": "1", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": "LM4"}):
+        with patch.dict(
+            "os.environ", {"VLLM_ASCEND_ENABLE_TURBOQUANT": "1", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE": "LM4"}
+        ):
             plan = bind_plan(vc)
         init_ascend_config(vc)
         self.assertTrue(plan.gqa.enabled)

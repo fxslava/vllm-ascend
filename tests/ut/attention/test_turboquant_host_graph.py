@@ -1,5 +1,6 @@
 """CPU contracts for prepared TurboQuant cache writes and Dynamo graph capture."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -24,7 +25,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_KERNEL_KV_HEADS as KV_HEADS,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
-    TURBOQUANT_NAMESPACE_ENV,
     TURBOQUANT_OP_AIC_CAPACITY,
     TURBOQUANT_OP_BUILD_DECODE_TILING,
     TURBOQUANT_OP_FUSED_DECODE,
@@ -32,6 +32,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_OP_RESHAPE_SCATTER,
     TURBOQUANT_STAGES_ENV,
     TURBOQUANT_STRIP_TOKENS,
+    TurboQuantOpsConfig,
 )
 
 NUM_BLOCKS = 3
@@ -42,8 +43,14 @@ CHAMPION_TOKENS = 6 * TURBOQUANT_STRIP_TOKENS
 @pytest.fixture
 def kernels(monkeypatch):
     namespace = f"turboquant_host_{uuid4().hex}"
-    monkeypatch.setenv(TURBOQUANT_NAMESPACE_ENV, namespace)
-    monkeypatch.setenv(TURBOQUANT_STAGES_ENV, "reshape_and_cache,scatter,decode")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
+    monkeypatch.delenv(TURBOQUANT_STAGES_ENV, raising=False)
+    from_launch = TurboQuantOpsConfig.from_launch
+    monkeypatch.setattr(
+        TurboQuantOpsConfig,
+        "from_launch",
+        classmethod(lambda cls, launch: replace(from_launch(launch), ops_namespace=namespace)),
+    )
     monkeypatch.setattr(turboquant_metadata, "load_turboquant_extension", lambda: False)
     monkeypatch.setattr(turboquant_ops, "load_turboquant_extension", lambda: False)
     monkeypatch.setattr(turboquant_metadata, "_stream_is_capturing", lambda: False)
@@ -226,8 +233,8 @@ def test_fragmented_prefill_preserves_wave_order_duplicate_slots_and_poison(kern
         torch.testing.assert_close(observed, expected, rtol=0, atol=0)
 
 
-def test_default_stages_skip_strip_planning(monkeypatch, kernels):
-    monkeypatch.delenv(TURBOQUANT_STAGES_ENV)
+def test_prefill_fallback_skips_strip_planning(monkeypatch, kernels):
+    monkeypatch.setenv(TURBOQUANT_STAGES_ENV, "reshape_and_cache")
     slots = torch.arange(TURBOQUANT_STRIP_TOKENS, dtype=torch.int64)
     metadata = _metadata(_builder(), slots, [slots.numel()], [slots.numel()])
     assert metadata.turboquant_ingestion_slot_mapping.dtype == torch.int32

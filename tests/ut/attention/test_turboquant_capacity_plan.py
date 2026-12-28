@@ -29,6 +29,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     turboquant_decode_tiling_words,
     turboquant_decode_workspace_floats,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 @pytest.mark.parametrize(
@@ -121,7 +122,7 @@ def test_single_split_hybrid_history_uses_existing_dense_lse_path(monkeypatch):
         TurboQuantOpsConfig(
             kernel_stages=frozenset((TurboQuantKernelStage.DECODE,)),
             value_layout=TurboQuantValueLayout.NZ_TILED,
-            quant_mode=1,
+            codec=QuantType.TURBOQUANT_LM4,
         )
     )
     adapter._aic_capacity = 28
@@ -133,18 +134,17 @@ def test_single_split_hybrid_history_uses_existing_dense_lse_path(monkeypatch):
     assert not decode.calls and not tiling.calls
 
 
-@pytest.mark.parametrize("stages", ["none", "reshape_and_cache", "decode"])
+@pytest.mark.parametrize("fallbacks", ["all", "scatter,decode", "decode"])
 @pytest.mark.parametrize("heads,kv_heads", [(24, 4), (8, 2)])
-def test_non_native_metadata_needs_no_capacity_operator(monkeypatch, stages, heads, kv_heads):
+def test_non_native_metadata_needs_no_capacity_operator(monkeypatch, fallbacks, heads, kv_heads):
     from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
     from vllm_ascend.attention.turboquant import metadata as turboquant_metadata
 
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", stages)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", fallbacks)
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     monkeypatch.setattr(
         AscendAttentionMetadataBuilder, "__init__", lambda self, *args: setattr(self, "max_num_blocks_per_req", 2)
     )
-    monkeypatch.setattr(turboquant_metadata, "_is_op_registered", lambda namespace, name: False)
     monkeypatch.setattr(turboquant_metadata, "load_turboquant_extension", lambda: False)
     monkeypatch.setattr(
         turboquant_metadata, "turboquant_aic_capacity", lambda *args: pytest.fail("non-native capacity query")
@@ -164,7 +164,7 @@ def test_non_native_metadata_needs_no_capacity_operator(monkeypatch, stages, hea
 
 
 def test_lm4_reference_qwen_prefill_and_decode_cross_noncontiguous_pages():
-    adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=1))
+    adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(codec=QuantType.TURBOQUANT_LM4))
     emulator = adapter.get_or_create_emulator(256, torch.device("cpu"))
     cache = make_cache(3, 128, 2, 256, poison=True)
     key, value = make_activations(129, 2, 256, seed=13, dtype=torch.bfloat16)
@@ -240,7 +240,8 @@ def test_padded_capture_plan_matches_tiling_and_decode_across_replays(
     impl = object.__new__(LM4AttentionImpl)
     impl.adapter = TurboQuantOpsAdapter(
         TurboQuantOpsConfig(
-            kernel_stages=frozenset((TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)), quant_mode=1
+            kernel_stages=frozenset((TurboQuantKernelStage.SCATTER, TurboQuantKernelStage.DECODE)),
+            codec=QuantType.TURBOQUANT_LM4,
         )
     )
     impl.emulator = TurboQuantEmulator(head_size=head_size, device=torch.device("cpu"))

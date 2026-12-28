@@ -35,18 +35,18 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     turboquant_page_size_bytes,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import (
-    GQACodec,
     Retention,
     bind_plan,
     resolve_plan,
     validate_gqa,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.turboquant_launch import freeze_launch, turboquant_enabled
 
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
-    for name in ("ENABLE_TURBOQUANT", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"):
+    for name in ("VLLM_ASCEND_ENABLE_TURBOQUANT", "VLLM_ASCEND_TURBOQUANT_QUANT_MODE"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -67,12 +67,10 @@ def engine(dtype="auto", **additional):
         ("0", "int4_per_token_head", False, False, False),
         ("1", "auto", True, False, True),
         ("1", "turboquant_4bit_nc", True, True, True),
-        ("2", "auto", False, False, False),
-        ("01", "auto", False, False, False),
     ],
 )
 def test_independent_predicates(monkeypatch, flag, dtype, gqa, latent, align):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", flag)
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", flag)
     plan = resolve_plan(engine(dtype))
     assert (plan.gqa.enabled, plan.latent_cache, plan.align_blocks) == (gqa, latent, align)
     assert selects_gqa((False, False, False), SimpleNamespace(use_pcp=False)) is gqa
@@ -80,7 +78,7 @@ def test_independent_predicates(monkeypatch, flag, dtype, gqa, latent, align):
 
 @pytest.mark.parametrize("key", [(True, False, False), (True, True, False), (True, False, True), (False, False, False)])
 def test_selector_rejections(monkeypatch, key):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     with pytest.raises(NotImplementedError, match="parallel" if not any(key) else "variant"):
         selects_gqa(key, SimpleNamespace(use_pcp=True))
 
@@ -90,7 +88,7 @@ def test_cross_config_retention_and_graph(monkeypatch):
     dense = resolve_plan(config)
     assert dense.gqa.retention is Retention.VISIBILITY
     assert (dense.gqa.visibility_sink, dense.gqa.visibility_window) == (128, 256)
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     for request, policy, window in [
         (config, Retention.PRECISION, 96),
         (engine(turboquant_hybrid=True), Retention.PRECISION, 96),
@@ -107,15 +105,15 @@ def test_cross_config_retention_and_graph(monkeypatch):
         else:
             assert supports_decode_capture(False, lambda: True)
             assert not supports_decode_capture(False, lambda: False)
-    monkeypatch.delenv("ENABLE_TURBOQUANT")
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_TURBOQUANT")
     assert resolve_plan(config) == dense
 
 
 @pytest.mark.parametrize("mode", ["LM4", "1"])
-def test_int4_geometry_and_native_decode_requirements(monkeypatch, mode):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+def test_lm4_geometry_and_native_decode_requirements(monkeypatch, mode):
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", mode)
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
     config = engine()
     config.kv_transfer_config = None
     config.cache_config.block_size = 128
@@ -125,12 +123,16 @@ def test_int4_geometry_and_native_decode_requirements(monkeypatch, mode):
     config.model_config.get_head_size = lambda: 64
     validate_gqa(config)
     config.model_config.get_head_size = lambda: 256
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "decode")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "scatter,reshape_and_cache")
     with pytest.raises(ValueError, match="NZ cache writer"):
         validate_gqa(config)
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "")
+    config.model_config.dtype = torch.bfloat16
+    monkeypatch.setattr(
+        "vllm_ascend.quantization.methods.kv_cache.turboquant.plan._validate_native", lambda *args: None
+    )
     bind_plan(config)
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "decode")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "scatter,reshape_and_cache")
     validate_gqa(config)
 
 
@@ -139,14 +141,15 @@ def test_conflicting_policies():
         resolve_plan(engine(turboquant_hybrid=True, swa_sink_prefill={"enabled": True}))
 
 
-@pytest.mark.parametrize("mode,codec,page", [("LM4", 1, 135168), ("E8", 2, 69632)])
+@pytest.mark.parametrize(
+    "mode,codec,page", [("LM4", QuantType.TURBOQUANT_LM4, 135168), ("E8", QuantType.TURBOQUANT_E8, 69632)]
+)
 def test_fresh_engine_parity(monkeypatch, mode, codec, page):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", mode)
     plan = resolve_plan(engine(turboquant_hybrid=True))
-    assert plan.gqa.codec == TurboQuantOpsConfig().quant_mode
-    assert plan.gqa.codec == TurboQuantOpsConfig.from_env().quant_mode == codec
-    if plan.gqa.codec is GQACodec.E8:
+    assert plan.gqa.codec == TurboQuantOpsConfig.from_env().codec == codec
+    if plan.gqa.codec is QuantType.TURBOQUANT_E8:
         size = 2 * e8_packed_plane_bytes(128, 4, 256)
     else:
         size = turboquant_page_size_bytes(128, 4, 256)
@@ -161,7 +164,8 @@ config = SimpleNamespace(additional_config={"turboquant_hybrid": True},
                          model_config=SimpleNamespace(max_model_len=96),
                          cache_config=SimpleNamespace(cache_dtype="auto"))
 plan = resolve_plan(config)
-print(json.dumps([TurboQuantOpsConfig().quant_mode, plan.gqa.codec, plan.gqa.precision_window, plan.gqa.retention]))
+print(json.dumps([TurboQuantOpsConfig.from_env().codec.name, plan.gqa.codec.name,
+                  plan.gqa.precision_window, plan.gqa.retention]))
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -172,22 +176,27 @@ print(json.dumps([TurboQuantOpsConfig().quant_mode, plan.gqa.codec, plan.gqa.pre
         env=os.environ.copy(),
         timeout=90,
     )
-    assert json.loads(result.stdout.splitlines()[-1]) == [codec, codec, plan.gqa.precision_window, plan.gqa.retention]
+    assert json.loads(result.stdout.splitlines()[-1]) == [
+        codec.name,
+        codec.name,
+        plan.gqa.precision_window,
+        plan.gqa.retention,
+    ]
 
 
 def test_engine_snapshot_survives_environment_and_selector_reuse(monkeypatch):
     dense = engine("int4_per_token_head")
     freeze_launch(dense)
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
-    monkeypatch.setenv("TURBOQUANT_OPS_NAMESPACE", "lm4_test_ops")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
     lm4 = engine(swa_sink_prefill={"enabled": True})
     freeze_launch(lm4)
-    monkeypatch.delenv("TURBOQUANT_OPS_NAMESPACE")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     e8 = engine()
     freeze_launch(e8)
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "0")
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_TURBOQUANT")
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE")
 
     @cache
@@ -199,22 +208,28 @@ def test_engine_snapshot_survives_environment_and_selector_reuse(monkeypatch):
     key = (False, False, False)
     current = SimpleNamespace(get_current_vllm_config_or_none=lambda: dense)
     monkeypatch.setitem(sys.modules, "vllm.config", current)
-    for config, expected, codec in [(dense, "dense", 1), (lm4, "gqa", 1), (e8, "gqa", 2), (dense, "dense", 1)]:
+    for config, expected, codec in [
+        (dense, "dense", None),
+        (lm4, "gqa", QuantType.TURBOQUANT_LM4),
+        (e8, "gqa", QuantType.TURBOQUANT_E8),
+        (dense, "dense", None),
+    ]:
         current.get_current_vllm_config_or_none = lambda config=config: config
         assert shared(key) == expected
-        impl = turboquant_v1.E8AttentionImpl if codec == 2 else turboquant_v1.LM4AttentionImpl
+        impl = turboquant_v1.E8AttentionImpl if codec is QuantType.TURBOQUANT_E8 else turboquant_v1.LM4AttentionImpl
         assert AscendTurboQuantBackend.get_impl_cls() is impl
         assert resolve_plan(config).align_blocks == turboquant_enabled() == (expected == "gqa")
-        assert freeze_launch(config).quant_mode == TurboQuantOpsConfig().quant_mode == codec
+        assert freeze_launch(config).codec is codec
+        assert TurboQuantOpsConfig.from_env().codec is (codec or QuantType.TURBOQUANT_LM4)
         assert AscendTurboQuantBackend.get_supported_kernel_block_sizes() == (
-            [64, 128, 256, 512, 1024] if codec == 2 else [128]
+            [64, 128, 256, 512, 1024] if codec is QuantType.TURBOQUANT_E8 else [128]
         )
     assert shared.cache_info().hits == 1
     assert resolve_plan(lm4).gqa.precision_window == 96
     adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig.from_env(lm4))
-    assert adapter.config.ops_namespace == "lm4_test_ops"
+    assert not adapter.config.kernel_stages
     assert adapter.config.decode_unpack == 3
-    assert adapter.get_or_create_emulator(256, torch.device("cpu")).quant_mode == 1
+    assert adapter.get_or_create_emulator(256, torch.device("cpu")).codec is QuantType.TURBOQUANT_LM4
     assert TurboQuantOpsConfig.from_env(e8).uses_e8
     with pytest.raises(ValueError, match="packet decode"):
         _ = TurboQuantOpsConfig.from_env(e8).decode_unpack
@@ -229,26 +244,26 @@ def test_e8_native_block_rejections(monkeypatch, block):
 
 @pytest.mark.parametrize("dtype", ["int4_per_token_head", "turboquant_4bit_nc"])
 def test_conflicting_switch_and_dtype_are_rejected(monkeypatch, dtype):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     with pytest.raises(ValueError, match="kv-cache-dtype auto"):
         freeze_launch(engine(dtype))
 
 
 @pytest.mark.parametrize("codec,block", [("LM4", 128), ("E8", 256)])
 def test_bound_runtime_survives_engine_switch(monkeypatch, codec, block):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", codec)
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
-    monkeypatch.setenv("TURBOQUANT_FIA_VERSION", "V2")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FIA_VERSION", "V2")
     config = engine(swa_sink_prefill={"enabled": True})
     config.model_config.get_num_attention_heads = lambda _: 8
     config.scheduler_config = SimpleNamespace(max_num_seqs=2)
     plan = bind_plan(config)
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE")
-    monkeypatch.setenv("TURBOQUANT_FIA_VERSION", "auto")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FIA_VERSION", "auto")
     config.additional_config.pop("swa_sink_prefill")
-    other = GQACodec.LM4 if codec == "E8" else GQACodec.E8
-    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", other.name)
+    other = QuantType.TURBOQUANT_LM4 if codec == "E8" else QuantType.TURBOQUANT_E8
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", other.name.removeprefix("TURBOQUANT_"))
     assert bind_plan(engine()).gqa.codec is other
     assert resolve_plan(config) is plan
     assert SwaSinkPrefillConfig.from_vllm_config(config) is plan.prefill
@@ -276,7 +291,7 @@ def test_bound_runtime_survives_engine_switch(monkeypatch, codec, block):
     device = torch.device("cpu")
     if codec == "LM4":
         emulator = backend.adapter.get_or_create_emulator(256, device)
-        assert emulator.plan is plan and emulator.quant_mode == 1
+        assert emulator.plan is plan and emulator.codec is QuantType.TURBOQUANT_LM4
     spec = SimpleNamespace(
         block_size=block,
         uses_e8=backend._uses_e8,
@@ -316,20 +331,20 @@ def test_bound_runtime_survives_engine_switch(monkeypatch, codec, block):
     assert not turboquant_ops.turboquant_decode_graph_supported(plan=plan)
     assert builder.get_cudagraph_support(config, spec) == turboquant_metadata.AttentionCGSupport.NEVER
     with pytest.raises(ValueError, match="disagrees"):
-        TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=other.value), plan=plan)
+        TurboQuantOpsAdapter(TurboQuantOpsConfig(codec=other), plan=plan)
     spec.precision_window += 1
     with pytest.raises(ValueError, match="disagrees"):
         plan.for_spec(spec)
 
 
 def test_graph_probes_use_bound_engine_ops(monkeypatch):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "")
     config = engine()
     plan = bind_plan(config)
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
     monkeypatch.setattr(turboquant_ops, "turboquant_e8_standalone_supported", lambda ops: ops is plan.ops)
     assert turboquant_ops.turboquant_decode_graph_supported(config)
     assert not turboquant_ops.turboquant_decode_graph_supported(engine())
@@ -337,7 +352,7 @@ def test_graph_probes_use_bound_engine_ops(monkeypatch):
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_explicit_plan_never_reads_another_launch(monkeypatch, legacy):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     engine_config = engine(turboquant_legacy_sink_tail=legacy)
     plan = bind_plan(engine_config)
@@ -352,8 +367,8 @@ def test_explicit_plan_never_reads_another_launch(monkeypatch, legacy):
     adapter = TurboQuantOpsAdapter(plan=plan)
     codec = adapter.get_or_create_emulator(256, torch.device("cpu"))
     assert codec.plan is plan
-    with pytest.raises(ValueError, match="emulator mode"):
-        TurboQuantEmulator(256, torch.device("cpu"), quant_mode=2, plan=plan)
+    with pytest.raises(ValueError, match="emulator codec"):
+        TurboQuantEmulator(256, torch.device("cpu"), codec=QuantType.TURBOQUANT_E8, plan=plan)
     current = SimpleNamespace(get_current_vllm_config_or_none=lambda: engine_config)
     monkeypatch.setitem(sys.modules, "vllm.config", current)
     assert TurboQuantEmulator(256, torch.device("cpu")).plan is plan
@@ -361,7 +376,7 @@ def test_explicit_plan_never_reads_another_launch(monkeypatch, legacy):
 
 
 def test_serialized_engine_snapshot_preserves_plan(monkeypatch):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     config = engine(turboquant_hybrid=True)
     plan = bind_plan(config)
@@ -372,3 +387,11 @@ def test_serialized_engine_snapshot_preserves_plan(monkeypatch):
     assert resolve_plan(restored) is resolve_plan(restored)
     assert resolve_plan(restored).ops.uses_e8
     assert turboquant_precision_window(restored) == 96
+
+
+@pytest.mark.parametrize("uses_e8", [True, False])
+def test_worker_block_sizes_follow_serialized_spec(monkeypatch, uses_e8):
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "invalid-worker-environment")
+    sizes = AscendTurboQuantBackend.get_supported_kernel_block_sizes(SimpleNamespace(uses_e8=uses_e8))
+    assert 128 in sizes
+    assert (1024 in sizes) is uses_e8

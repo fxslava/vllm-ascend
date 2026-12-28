@@ -24,6 +24,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     turboquant_carve_planes,
     turboquant_plane_views,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 def test_e8_packet_bytes_and_strided_views():
@@ -137,7 +138,7 @@ def test_e8_mode_allocates_packet_planes(monkeypatch, block_size, plane_bytes):
 
 
 def test_e8_host_packet_load_validates_before_mutation():
-    adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=2))
+    adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(codec=QuantType.TURBOQUANT_E8))
     planes = tuple(torch.zeros((2, 2, 3, 4352), dtype=torch.uint8) for _ in range(2))
     ids = torch.tensor([7, 4, 11], dtype=torch.int64)
     labels = torch.arange(3 * 64 * 32, dtype=torch.int32).view(3, 64, 32).to(torch.uint16)
@@ -205,9 +206,9 @@ def test_e8_device_activations_refused_without_touching_packets():
 
 def test_e8_metadata_reuses_host_plan_and_int64_offsets(monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "2")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "decode")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "scatter,dequantize")
+    monkeypatch.setattr(turboquant_metadata, "native_e8_decode", lambda plan: False)
     monkeypatch.setattr(turboquant_metadata, "load_turboquant_extension", lambda: True)
-    monkeypatch.setattr(turboquant_metadata, "_is_op_registered", lambda *args: True)
     builder = make_metadata_builder(3, 48, 8, 256, 128, 3)
     assert not hasattr(builder, "_workspace")
     host = torch.tensor([[400_000, 2, -1], [3, 0, -1], [-1, -1, -1]], dtype=torch.int32)
@@ -246,7 +247,7 @@ def test_e8_metadata_reuses_host_plan_and_int64_offsets(monkeypatch):
 
 def test_e8_metadata_skips_sequence_parallel_dummy_row(monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "2")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
     builder = make_metadata_builder(2, 1, 1, 256, 64, 1)
     host_table = torch.tensor([[0], [1]], dtype=torch.int32)
     padded_context_lens = torch.tensor([1, 1, 1])
@@ -273,7 +274,7 @@ def test_e8_metadata_skips_sequence_parallel_dummy_row(monkeypatch):
 @pytest.mark.parametrize("gqa,heads", [(1, 1), (4, 4), (6, 4), (8, 8), (16, 1)])
 def test_e8_host_packed_forward_fused_and_ragged_reference(monkeypatch, gqa, heads):
     monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: False)
-    adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(quant_mode=2))
+    adapter = TurboQuantOpsAdapter(TurboQuantOpsConfig(codec=QuantType.TURBOQUANT_E8))
     backend = object.__new__(turboquant_v1.E8AttentionImpl)
     backend.adapter = adapter
     backend._uses_e8 = True

@@ -30,7 +30,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.reference_cache import
 @pytest.mark.parametrize("mode", ["off", "only", "LM4", "E8"])
 @pytest.mark.parametrize("context,queries", [(7, 7), (129, 129), (513, 513), (513, 129), (513, 1)])
 def test_swa_sink_prefill_fia_accuracy(monkeypatch, mode, context, queries):
-    monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_TURBOQUANT", raising=False)
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
     generator = torch.Generator().manual_seed(context + queries)
     heads, kv_heads, width = 4, 2, 256
@@ -80,16 +80,16 @@ def test_swa_sink_prefill_fia_accuracy(monkeypatch, mode, context, queries):
 @pytest.mark.parametrize("codec", [1, 2])
 def test_precision_window_fia_on_device(monkeypatch, codec):
     """Use real FIA and device cache operations, with only the engine configuration stubbed."""
-    monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_TURBOQUANT", raising=False)
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", str(codec))
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode" if codec == 2 else "none")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "" if codec == 2 else "all")
     window, length, heads, kv_heads, width = 128, 135, 4, 1, 256
     generator = torch.Generator().manual_seed(7)
     query, key, value = (
         torch.randn(length, h, width, generator=generator).bfloat16() for h in (heads, kv_heads, kv_heads)
     )
     device = torch.device("npu")
-    backend = make_turboquant_backend(heads, kv_heads, width)
+    backend = make_turboquant_backend(heads, kv_heads, width, precision_window=window)
     builder = make_turboquant_metadata_builder(backend, device, max_reqs=1, max_len=length, precision_window=window)
     if codec == 2:
         assert builder._standalone_e8 and backend.adapter.standalone_e8
@@ -136,7 +136,7 @@ def test_precision_window_fia_on_device(monkeypatch, codec):
 @pytest.mark.parametrize("prefix,count", [(131, 768), (4095, 1024), (61440, 4096)])
 def test_wide_continuation_right_alignment(monkeypatch, prefix, count):
     """Verify first, interior and last causal horizons on device, including a 64k context."""
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
     backend = make_turboquant_backend(4, 2, 256)
     generator = torch.Generator().manual_seed(prefix)
     query = torch.randn(count, 4, 256, generator=generator).bfloat16()
@@ -179,7 +179,7 @@ def test_wide_continuation_right_alignment(monkeypatch, prefix, count):
     [([0, 1, 65, 129], 1, 128, 3), ([0, 63, 128, 257], 3, 128, 3), ([63, 65, 1024, 1025], 3, 1024, 73)],
 )
 def test_native_precision_e8(monkeypatch, histories, splits, block, window):
-    monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_TURBOQUANT", raising=False)
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "2")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", raising=False)
     check_precision_serving(monkeypatch, torch.device("npu"), histories, splits, block, window)

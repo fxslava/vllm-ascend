@@ -4,7 +4,7 @@ Three properties are pinned here:
 
 * every operation picks its branch from ``has_kernel(op_name)`` alone, and the
   kernel branch passes the staged C launcher's parameters in the launcher's own
-  order. A stage switched on whose entry point is unregistered falls back.
+  order. Requested native stages require registered entry points.
 * ingestion is bifurcated by phase. More tokens than requests is prefill and
   goes to the batch writer; one token per request is decode and goes to the
   scatter writer. Metadata without ``seq_lens_list`` reads as prefill rather
@@ -25,7 +25,6 @@ from typing import Any
 
 import pytest
 import torch
-from vllm.logger import logger
 
 from tests.helpers.turboquant import (
     OpRecorder,
@@ -69,6 +68,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     turboquant_packed_bytes,
     turboquant_scale_cache_shape,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 HEAD_SIZE = 64
 NUM_KV_HEADS = 2
@@ -147,31 +147,16 @@ def test_stage_on_and_registered_means_kernel(monkeypatch: pytest.MonkeyPatch, o
 
 
 @pytest.mark.parametrize("op_name", ALL_OPS)
-def test_stage_on_but_unregistered_falls_back(monkeypatch: pytest.MonkeyPatch, op_name: str) -> None:
+def test_stage_on_but_unregistered_raises(monkeypatch: pytest.MonkeyPatch, op_name: str) -> None:
     register_ops(monkeypatch)
-    adapter = make_adapter(*TurboQuantKernelStage)
-    assert adapter.has_kernel(op_name) is False
-    assert op_name in adapter._missing_kernels
+    with pytest.raises(RuntimeError, match=f"{op_name} is not registered"):
+        make_adapter(*TurboQuantKernelStage).has_kernel(op_name)
 
 
-def test_a_missing_namespace_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_missing_namespace_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(torch, "ops", types.SimpleNamespace())
-    assert make_adapter(*TurboQuantKernelStage).has_kernel(TURBOQUANT_OP_ROTATE) is False
-
-
-@pytest.fixture
-def turboquant_caplog(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch):
-    """Capture vLLM's own handler path, including its nonpropagating configuration."""
-    monkeypatch.setattr(logger, "propagate", False)
-    caplog.set_level(logging.INFO, logger=logger.name)
-    added = caplog.handler not in logger.handlers
-    if added:
-        logger.addHandler(caplog.handler)
-    try:
-        yield caplog
-    finally:
-        if added:
-            logger.removeHandler(caplog.handler)
+    with pytest.raises(RuntimeError, match="is not registered"):
+        make_adapter(*TurboQuantKernelStage).has_kernel(TURBOQUANT_OP_ROTATE)
 
 
 def test_rotate_reference_runs_when_the_stage_is_off(emulator: TurboQuantEmulator) -> None:
@@ -332,7 +317,8 @@ def test_the_prefill_entry_point_takes_the_batch_writer_abi(
     assert args[7].numel() * args[7].element_size() == 2 * 2 * (HEAD_SIZE // 32) * 32 * 32
     assert torch.equal(args[7].abs().to(torch.float32), torch.ones_like(args[7], dtype=torch.float32))
     assert args[8] == pytest.approx(emulator.inv_sqrt_len)
-    assert args[9] == emulator.quant_mode == 1
+    assert args[9] == 1
+    assert emulator.codec is QuantType.TURBOQUANT_LM4
     assert torch.equal(caches[0], torch.zeros_like(caches[0]))
 
 
@@ -353,7 +339,8 @@ def test_the_decode_entry_point_takes_the_scatter_writer_abi(
     assert (args[2], args[3], args[4], args[5]) == (*caches, slot_mapping)
     assert torch.equal(args[6], emulator.pi_signs)
     assert args[7] == pytest.approx(emulator.inv_sqrt_len)
-    assert args[8] == emulator.quant_mode == 1
+    assert args[8] == 1
+    assert emulator.codec is QuantType.TURBOQUANT_LM4
     assert torch.equal(caches[0], torch.zeros_like(caches[0]))
 
 
@@ -671,10 +658,8 @@ def test_the_scatter_waves_fall_back_to_reference_without_the_scatter_kernel(
 ) -> None:
     """Staging the batch writer on alone must still land every token.
 
-    The leftover tokens go through the public decode entry, which picks the
-    golden writer when the scatter kernel is not registered -- the same fallback
-    every other operation in this file takes, in the NZ layout the staged batch
-    writer puts the cache in.
+    With scatter disabled, the reference writer handles the remaining tokens
+    in the NZ layout selected by the native batch writer.
     """
     batch = OpRecorder()
     register_ops(monkeypatch, npu_turboquant_reshape_and_cache_a8=batch)
@@ -1123,7 +1108,24 @@ def test_a_phantom_namespace_is_not_mistaken_for_a_registration() -> None:
 
 def test_a_real_operator_is_reported_as_registered() -> None:
     """The same probe answers yes for something the dispatcher really has."""
-    assert _is_op_registered("aten", "mm") is True
+    with torch.library.Library("test_tq_dispatch", "DEF") as library:
+        library.define("scatter(Tensor x) -> Tensor")
+        assert not _is_op_registered("test_tq_dispatch", "scatter")
+        for key in ("CPU", "Meta"):
+            library.impl("scatter", lambda x: x, key)
+            assert not _is_op_registered("test_tq_dispatch", "scatter")
+        library.impl("scatter", lambda x: x, "PrivateUse1")
+        assert _is_op_registered("test_tq_dispatch", "scatter")
+        library.define("scratch_bytes(int n) -> int")
+        assert not _is_op_registered("test_tq_dispatch", "scratch_bytes")
+        library.impl("scratch_bytes", lambda n: n, "CompositeImplicitAutograd")
+        assert _is_op_registered("test_tq_dispatch", "scratch_bytes")
+        tiling = "npu_turboquant_build_decode_tiling"
+        library.define(f"{tiling}(Tensor x) -> Tensor")
+        library.impl(tiling, lambda x: x, "PrivateUse1")
+        assert not _is_op_registered("test_tq_dispatch", tiling)
+        library.impl(tiling, lambda x: x, "CPU")
+        assert _is_op_registered("test_tq_dispatch", tiling)
 
 
 def test_no_stage_switched_on_does_not_touch_the_extension(unloaded: None) -> None:
@@ -1147,18 +1149,14 @@ def test_a_stage_switched_on_attempts_the_import_once(unloaded: None) -> None:
     assert calls == [], "the loader must be one-shot per process"
 
 
-def test_missing_operators_are_reported_with_the_stages_that_wanted_them(
-    unloaded: None,
-    monkeypatch: pytest.MonkeyPatch,
-    turboquant_caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog = turboquant_caplog
+def test_missing_operators_are_reported_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(turboquant_ops, "_TURBOQUANT_EXTENSION_LOADED", True)
     monkeypatch.setattr(turboquant_ops, "_is_op_registered", lambda namespace, op_name: False)
-    with caplog.at_level(logging.WARNING):
-        make_adapter(TurboQuantKernelStage.SCATTER)
-    assert any(
-        "are switched on but torch.ops" in record.message and "ascend950" in record.message for record in caplog.records
-    ), f"expected one actionable warning, got {[r.message for r in caplog.records]}"
+    plan = make_adapter(TurboQuantKernelStage.SCATTER).plan
+    with pytest.raises(ValueError, match="missing operators") as error:
+        turboquant_ops.validate_native_ops(plan)
+    assert TURBOQUANT_OP_RESHAPE_SCATTER in str(error.value)
+    assert turboquant_v1.TURBOQUANT_STAGES_ENV in str(error.value)
 
 
 def test_a_fully_registered_namespace_is_quiet(
@@ -1229,8 +1227,7 @@ def _check(state: Any) -> None:
 def test_a_reference_run_is_not_constrained_by_the_kernels(stages: tuple[TurboQuantKernelStage, ...]) -> None:
     """No writer and no decode staged: every shape the golden model admits is fine.
 
-    The four stages with no kernel behind them must not constrain anything
-    either -- they always fall back, so a run that names them is a golden run.
+    The four auxiliary stages do not impose native writer or decode geometry.
     """
     _check(_geometry(*stages, head_size=64, num_kv_heads=7, num_heads=7, model_dtype=torch.float16))
 

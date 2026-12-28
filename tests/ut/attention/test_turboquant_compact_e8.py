@@ -20,6 +20,7 @@ from vllm_ascend.platform import _round_block_size_for_turboquant_decode
 from vllm_ascend.quantization.methods.kv_cache.turboquant import e8, reference_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.capacity import CacheCapacityPlan
 from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import validate_gqa
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.worker.v2 import attn_utils
 
 CPU = torch.device("cpu")
@@ -33,8 +34,9 @@ def register_specs():
 
 @pytest.mark.parametrize("initial,expected", [(64, 64), (128, 128), (896, 1024), (1024, 1024), (1664, 1024)])
 def test_e8_scheduler_geometry(monkeypatch, initial, expected):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
     config = _engine_config()
     config.model_config.get_num_kv_heads = lambda _: 4
     config.additional_config = {"swa_sink_prefill": {"enabled": True, "swa_window": 73}}
@@ -54,13 +56,13 @@ def test_e8_scheduler_geometry(monkeypatch, initial, expected):
 @pytest.mark.parametrize("block,window,requests", [(64, 1, 2), (1024, 73, 3), (1024, 1031, 1)])
 @pytest.mark.parametrize("tokens", [0, 257])
 def test_e8_compact_hybrid_allocation_and_recycling(monkeypatch, block, window, requests, tokens):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     budget = 20 * 2**20 if tokens else 0
     page = 4 * 2**20
     dense = FullAttentionSpec(block_size=block, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
     attn = turboquant_cache_spec(
-        dense, page_size_padded=page, quant_mode=2, uses_swa_sink=True, precision_window=window
+        dense, page_size_padded=page, codec=QuantType.TURBOQUANT_E8, uses_swa_sink=True, precision_window=window
     )
     state = MambaSpec(
         block_size=block, shapes=((4,), (5,)), dtypes=(torch.bfloat16, torch.float32), page_size_padded=page
@@ -212,7 +214,7 @@ def test_qwen_e8_hybrid_planner_bytes(block, pad, required_mib, capacity):
     )
     dense = FullAttentionSpec(block_size=block, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
     attn = turboquant_cache_spec(
-        dense, page_size_padded=pad * 4096, quant_mode=2, uses_swa_sink=True, precision_window=128
+        dense, page_size_padded=pad * 4096, codec=QuantType.TURBOQUANT_E8, uses_swa_sink=True, precision_window=128
     )
     state = MambaSpec(
         block_size=block,
@@ -233,9 +235,9 @@ def test_qwen_e8_hybrid_planner_bytes(block, pad, required_mib, capacity):
 
 
 def test_e8_prefill_crosses_scheduler_page_and_reuses_ring(monkeypatch):
-    monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_TURBOQUANT", raising=False)
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
     window, block, history, count = 67, 1024, 1023, 5
     pages = torch.tensor([[2, 0]], dtype=torch.int32)
     common = SimpleNamespace(
@@ -246,7 +248,7 @@ def test_e8_prefill_crosses_scheduler_page_and_reuses_ring(monkeypatch):
         turboquant_num_blocks=3,
     )
     rng = torch.Generator().manual_seed(327)
-    backend = make_turboquant_backend(2, 1, 256)
+    backend = make_turboquant_backend(2, 1, 256, precision_window=window)
     codec = backend._bind_codec_constants(SimpleNamespace(), CPU)
     planner = PrecisionPlanner(window, 1, 2048, CPU, block_size=block)
     packed = make_turboquant_cache(backend, 3, 1, CPU, block_size=block)[:-2]

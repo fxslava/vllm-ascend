@@ -71,13 +71,13 @@ def _seed_cache(backend, rng):
 # The CPU E8 writer searches the full codebook. Three rows still cross a packet and a page.
 @pytest.mark.parametrize("codec,count", [("LM4", 129), ("E8", 3)])
 def test_mixed_continuation_cache_and_attention(monkeypatch, window, codec, count, mode):
-    monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_TURBOQUANT", raising=False)
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", codec)
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
     monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: False)
     notify = Mock()
     monkeypatch.setattr("vllm_ascend.attention.utils.notify_kv_cache_written", notify)
-    backend = make_turboquant_backend(2, 1, 256)
+    backend = make_turboquant_backend(2, 1, 256, precision_window=window)
     backend.plan = replace(backend.plan, continuation_mode=mode)
     backend.key_cache = backend.value_cache = None
     backend.attn_type = "decoder"

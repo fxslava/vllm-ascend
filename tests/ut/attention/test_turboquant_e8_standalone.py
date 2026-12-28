@@ -18,20 +18,19 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import turboquant_
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import e8_cache_shape
 
 
-@pytest.mark.parametrize("stages", ["none", "scatter", "decode", "scatter,decode"])
+@pytest.mark.parametrize("fallbacks", ["", "scatter", "decode", "scatter,decode", "dequantize", "all"])
 @pytest.mark.parametrize("missing", [None, "scatter", "decode", "scratch_bytes", "npu_turboquant_aic_capacity"])
-def test_standalone_graph_requires_registered_packet_ops(monkeypatch, stages, missing):
+def test_standalone_graph_requires_registered_packet_ops(monkeypatch, fallbacks, missing):
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", stages)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", fallbacks)
     monkeypatch.setattr(turboquant_ops, "load_turboquant_extension", lambda: True)
     monkeypatch.setattr(turboquant_ops, "_is_op_registered", lambda namespace, name: name != missing)
-    assert turboquant_ops.turboquant_decode_graph_supported() == (stages == "scatter,decode" and missing is None)
+    assert turboquant_ops.turboquant_decode_graph_supported() == (fallbacks in ("", "dequantize") and missing is None)
 
 
 def test_persistent_scratch_bounds_every_padded_split_plan_and_masks_dummy(monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
-    monkeypatch.setattr(turboquant_metadata, "turboquant_e8_standalone_supported", lambda config: True)
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", raising=False)
     queried = []
 
     def scratch(tokens, heads, kv_heads, block_size, max_blocks, splits, capacity):
@@ -180,8 +179,7 @@ def test_warmed_raw_encoder_cpu_fullgraph_has_no_host_tensor_reads(monkeypatch):
 @pytest.mark.parametrize("block_size", [64, 128, 256, 512, 1024])
 def test_standalone_e8_bounds_padded_table_by_packet_block_size(monkeypatch, block_size):
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
-    monkeypatch.setattr(turboquant_metadata, "turboquant_e8_standalone_supported", lambda config: True)
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", raising=False)
     monkeypatch.setattr(turboquant_metadata, "turboquant_aic_capacity", lambda *args: 28)
     widths = []
 

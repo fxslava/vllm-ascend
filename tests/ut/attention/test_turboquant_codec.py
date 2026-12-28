@@ -10,13 +10,14 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm_ascend.attention.turboquant_v1 import AscendTurboQuantBackend
 from vllm_ascend.quantization.methods.kv_cache.turboquant import codec as turboquant_codec
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
+from vllm_ascend.quantization.quant_type import QuantType
 
 HEAD_SIZE = 64
 CPU = torch.device("cpu")
 
 
 def test_e8_uses_rotation_without_int4_fallback():
-    emulator = TurboQuantEmulator(head_size=256, device=CPU, quant_mode=2)
+    emulator = TurboQuantEmulator(head_size=256, device=CPU, codec=QuantType.TURBOQUANT_E8)
     rows = torch.randn(4, 256)
     torch.testing.assert_close(emulator.inverse_rotate(emulator.rotate(rows) * emulator.inv_sqrt_len), rows)
     with pytest.raises(ValueError, match="E8 requires the packet encoder"):
@@ -154,7 +155,7 @@ def test_lloyd_max_empty_prefill_keeps_output_shapes():
 
 @pytest.mark.parametrize("fold", ["key", "value"])
 def test_codec_helpers_select_the_lm4_writer_codebook(fold):
-    emulator = TurboQuantEmulator(head_size=256, device=CPU, quant_mode=1)
+    emulator = TurboQuantEmulator(head_size=256, device=CPU, codec=QuantType.TURBOQUANT_LM4)
     x = torch.randn(3, 4, 256, generator=torch.Generator().manual_seed(18))
     rotated = emulator.rotate(x)
     codes, scales = emulator.quantize_lloyd_max(rotated, fold)

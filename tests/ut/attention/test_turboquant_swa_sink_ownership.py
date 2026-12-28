@@ -14,9 +14,10 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.hybrid_cache import (
     SWA_SINK_BLOCK_SIZE,
     TurboQuantSwaSinkSlots,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
-def _native_swa_sink_spec(quant_mode):
+def _native_swa_sink_spec(codec):
     num_kv_heads = 4
     head_size = 256
     return AscendTurboQuantAttentionSpec(
@@ -27,19 +28,21 @@ def _native_swa_sink_spec(quant_mode):
         dtype=torch.bfloat16,
         uses_swa_sink=True,
         swa_sink_checkpoint_pages=2,
-        quant_mode=quant_mode,
-        pack_factor=turboquant_layout.E8_PACK_FACTOR if quant_mode == 2 else turboquant_layout.TURBOQUANT_PACK_FACTOR,
+        codec=codec,
+        pack_factor=turboquant_layout.E8_PACK_FACTOR
+        if codec is QuantType.TURBOQUANT_E8
+        else turboquant_layout.TURBOQUANT_PACK_FACTOR,
     )
 
 
 def test_retired_mode_rejected_before_cache_allocation():
-    with pytest.raises(ValueError, match="Invalid TurboQuant quant_mode"):
+    with pytest.raises(ValueError, match="Invalid TurboQuant codec"):
         _native_swa_sink_spec(0)
 
 
-@pytest.mark.parametrize("quant_mode", [1, turboquant_layout.TURBOQUANT_E8_QUANT_MODE])
-def test_native_cache_spec_separates_exact_reserve_from_scheduler_page_size(quant_mode):
-    spec = _native_swa_sink_spec(quant_mode)
+@pytest.mark.parametrize("codec", [QuantType.TURBOQUANT_LM4, QuantType.TURBOQUANT_E8])
+def test_native_cache_spec_separates_exact_reserve_from_scheduler_page_size(codec):
+    spec = _native_swa_sink_spec(codec)
     dense_page = 2 * SWA_SINK_BLOCK_SIZE * spec.num_kv_heads * spec.head_size * torch.bfloat16.itemsize
     exact_pages = SWA_SINK_BF16_BLOCKS * 5 + spec.swa_sink_checkpoint_pages
     assert spec.swa_sink_reserve_bytes(max_num_reqs=5) == dense_page * exact_pages
@@ -72,7 +75,10 @@ def test_heterogeneous_group_with_private_reserves_and_overlaid_states():
         pass
 
     packed = replace(
-        _native_swa_sink_spec(2), precision_window=128, swa_sink_checkpoint_pages=0, page_size_padded=524288
+        _native_swa_sink_spec(QuantType.TURBOQUANT_E8),
+        precision_window=128,
+        swa_sink_checkpoint_pages=0,
+        page_size_padded=524288,
     )
     larger = replace(packed, block_size=256, page_size_padded=1048576)
     state = State(

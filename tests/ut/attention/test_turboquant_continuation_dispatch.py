@@ -121,7 +121,7 @@ def test_continuation_failure_is_not_replayed(monkeypatch):
 
 
 def test_engine_continuation_selection(monkeypatch):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     config = SimpleNamespace(additional_config={}, cache_config=SimpleNamespace(cache_dtype="auto"))
     assert resolve_plan(config).continuation_mode == "tnd"
     config.additional_config["turboquant_continuation"] = "typo"

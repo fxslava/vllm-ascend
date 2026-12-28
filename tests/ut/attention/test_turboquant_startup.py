@@ -14,14 +14,14 @@ from vllm_ascend.quantization.turboquant_launch import freeze_launch, resolve_la
 
 @pytest.fixture(autouse=True)
 def clean_launch(monkeypatch):
-    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
+    monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
 
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("method", [None, "mtp", "target_dependent_ar", "ngram"])
 def test_launch_compatibility(monkeypatch, enabled, method):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", str(int(enabled)))
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", str(int(enabled)))
     spec = None if method is None else SimpleNamespace(method=method, num_speculative_tokens=2)
     config = SimpleNamespace(additional_config={}, speculative_config=spec)
     if enabled and spec is not None:
@@ -34,7 +34,7 @@ def test_launch_compatibility(monkeypatch, enabled, method):
 
 
 def test_replace_and_round_trip(monkeypatch, tmp_path):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     model = {
         "model_type": "llama",
         "architectures": ["LlamaForCausalLM"],
@@ -54,7 +54,7 @@ def test_replace_and_round_trip(monkeypatch, tmp_path):
     launch = freeze_launch(original)
     plan = bind_plan(original)
     assert set(vars(original)) <= {field.name for field in fields(VllmConfig)}
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "0")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "0")
     copied = replace(original)
     copied.additional_config["other"] = 2
     assert original.additional_config["other"] == 1
@@ -70,11 +70,21 @@ def test_shared_input_and_changed_speculator(monkeypatch):
     shared = {"other": 1}
     first = SimpleNamespace(additional_config=shared)
     second = SimpleNamespace(additional_config=shared)
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     freeze_launch(first)
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "0")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "0")
     assert not freeze_launch(second).enabled
     assert shared == {"other": 1}
     first.speculative_config = SimpleNamespace(method="mtp")
     with pytest.raises(ValueError, match="--speculative-config"):
         freeze_launch(first)
+
+
+def test_disabled_launch_survives_worker_environment(monkeypatch):
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_TURBOQUANT", raising=False)
+    driver = SimpleNamespace(additional_config=None)
+    assert not freeze_launch(driver).enabled
+    worker = SimpleNamespace(additional_config=json.loads(json.dumps(driver.additional_config)))
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
+    assert not resolve_launch(worker).enabled
+    assert not resolve_plan(worker).gqa.enabled

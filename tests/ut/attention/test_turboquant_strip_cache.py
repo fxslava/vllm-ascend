@@ -255,7 +255,7 @@ def test_the_reference_gather_reads_a_kernel_written_cache(monkeypatch, block_si
 
 
 def test_stages_scatter_writes_through_the_kernel_and_reads_back_golden(monkeypatch):
-    """TURBOQUANT_KERNEL_STAGES=scatter: NPU writes, golden decode, no exception.
+    """VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES=reshape_and_cache,decode: NPU writes, golden decode, no exception.
 
     The host-side half of the configuration the integration ships. It drives the
     stage set from the environment, so the env parsing and the derived layout are
@@ -277,8 +277,8 @@ def test_stages_scatter_writes_through_the_kernel_and_reads_back_golden(monkeypa
             calls.append(args)
             return None
 
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter")
-    monkeypatch.setenv("TURBOQUANT_OPS_NAMESPACE", "turboquant_ops")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "reshape_and_cache,decode")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     monkeypatch.setattr(
         torch,
         "ops",

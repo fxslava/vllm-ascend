@@ -18,7 +18,7 @@ So three things have to hold, and all three are checked here without a device:
   reference strip cache below is written in PyTorch to the pre-ingress writers'
   documented nibble arithmetic, and gathering it must produce the same four
   panels as gathering the golden model's own cache.
-* ``TURBOQUANT_KERNEL_STAGES=none`` falls all the way back: no registered op is
+* ``VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES=all`` falls all the way back: no registered op is
   called and the golden model writes and reads its own layout.
 """
 
@@ -41,7 +41,6 @@ from tests.helpers.turboquant import (
 from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
-    TURBOQUANT_NAMESPACE_ENV,
     TURBOQUANT_OP_FUSED_DECODE,
     TURBOQUANT_OP_RESHAPE_AND_CACHE,
     TURBOQUANT_OP_RESHAPE_SCATTER,
@@ -62,7 +61,6 @@ BLOCK_SIZE = 16
 HEAD_SIZE = 64
 NUM_KV_HEADS = 2
 NUM_BLOCKS = 4
-NAMESPACE = "turboquant_ops"
 CPU = torch.device("cpu")
 
 INGESTION_OPS = (TURBOQUANT_OP_RESHAPE_AND_CACHE, TURBOQUANT_OP_RESHAPE_SCATTER)
@@ -186,15 +184,11 @@ def test_the_decode_stage_alone_does_not_change_the_layout(monkeypatch: pytest.M
     assert make_adapter(TurboQuantKernelStage.DECODE).value_layout() is TurboQuantValueLayout.TOKEN_MAJOR
 
 
-def test_an_unregistered_writer_leaves_the_reference_layout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stage switched on with no op behind it falls back, layout included.
-
-    This is the case a build without the extension takes, and getting it wrong
-    would have the golden reader de-interleave a cache the golden writer wrote.
-    """
+def test_an_unregistered_writer_rejects_implicit_layout_change(monkeypatch: pytest.MonkeyPatch) -> None:
     _register(monkeypatch)
-    adapter = make_adapter(*TurboQuantKernelStage)
-    assert adapter.value_layout() is TurboQuantValueLayout.TOKEN_MAJOR
+    with pytest.raises(RuntimeError, match="is not registered"):
+        make_adapter(*TurboQuantKernelStage).value_layout()
+    assert make_adapter().value_layout() is TurboQuantValueLayout.TOKEN_MAJOR
 
 
 def test_the_reference_writer_now_does_the_channel_major_rmw(emulator: TurboQuantEmulator) -> None:
@@ -331,20 +325,20 @@ def test_the_strip_reader_is_not_the_identity(monkeypatch: pytest.MonkeyPatch, e
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("none", ()),
-        ("", ()),
-        ("reshape_and_cache", (TURBOQUANT_OP_RESHAPE_AND_CACHE,)),
-        ("scatter", (TURBOQUANT_OP_RESHAPE_SCATTER,)),
-        ("decode", (TURBOQUANT_OP_FUSED_DECODE,)),
-        ("reshape_and_cache,scatter", INGESTION_OPS),
-        ("all", ALL_OPS),
+        ("all", ()),
+        ("", ALL_OPS),
+        ("reshape_and_cache", (TURBOQUANT_OP_RESHAPE_SCATTER, TURBOQUANT_OP_FUSED_DECODE)),
+        ("scatter", (TURBOQUANT_OP_RESHAPE_AND_CACHE, TURBOQUANT_OP_FUSED_DECODE)),
+        ("decode", INGESTION_OPS),
+        ("reshape_and_cache,decode", (TURBOQUANT_OP_RESHAPE_SCATTER,)),
+        ("scatter,decode", (TURBOQUANT_OP_RESHAPE_AND_CACHE,)),
     ],
 )
-def test_the_stage_env_selects_exactly_those_ops(
+def test_fallback_stages_exclude_only_the_selected_ops(
     monkeypatch: pytest.MonkeyPatch, raw: str, expected: tuple[str, ...]
 ) -> None:
     monkeypatch.setenv(TURBOQUANT_STAGES_ENV, raw)
-    monkeypatch.setenv(TURBOQUANT_NAMESPACE_ENV, NAMESPACE)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     _register(monkeypatch, *ALL_OPS)
     adapter = TurboQuantOpsAdapter()
     for op_name in ALL_OPS:
@@ -352,20 +346,21 @@ def test_the_stage_env_selects_exactly_those_ops(
 
 
 def test_an_unknown_stage_name_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     monkeypatch.setenv(TURBOQUANT_STAGES_ENV, "reshape_and_cache,nonsense")
     with pytest.raises(ValueError, match="unknown stage"):
         TurboQuantOpsConfig.from_env()
 
 
-def test_stages_none_runs_the_whole_path_golden(monkeypatch: pytest.MonkeyPatch, emulator: TurboQuantEmulator) -> None:
+def test_fallback_all_runs_the_whole_path_golden(monkeypatch: pytest.MonkeyPatch, emulator: TurboQuantEmulator) -> None:
     """Every op registered, every stage off: nothing launches and the numbers hold.
 
     This is the no-recompilation fallback guarantee. The ops exist -- as they do
-    in an ascend950 wheel -- and TURBOQUANT_KERNEL_STAGES=none still routes
+    in an ascend950 wheel -- and VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES=all still routes
     ingestion, the gather, the dequantisation and the decode through PyTorch.
     """
-    monkeypatch.setenv(TURBOQUANT_STAGES_ENV, "none")
-    monkeypatch.setenv(TURBOQUANT_NAMESPACE_ENV, NAMESPACE)
+    monkeypatch.setenv(TURBOQUANT_STAGES_ENV, "all")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
     entries = _register(monkeypatch, *ALL_OPS)
     adapter = TurboQuantOpsAdapter()
 

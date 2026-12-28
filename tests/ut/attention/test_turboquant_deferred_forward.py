@@ -24,7 +24,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     TURBOQUANT_STRIP_TOKENS,
     turboquant_decode_plan,
 )
-from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import Retention
 
 CPU = torch.device("cpu")
 BLOCK = 128
@@ -34,22 +33,16 @@ NUM_BLOCKS = 3
 
 
 def _setup(monkeypatch, codec, window, kv_heads=1):
-    monkeypatch.delenv("ENABLE_TURBOQUANT", raising=False)
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_TURBOQUANT", raising=False)
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", codec)
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
     monkeypatch.setattr("vllm_ascend.attention.turboquant.ops._stream_is_capturing", lambda: False)
     monkeypatch.setattr(turboquant_ops, "_stream_is_capturing", lambda: False)
     monkeypatch.setattr(turboquant_metadata, "_stream_is_capturing", lambda: False)
     monkeypatch.setattr("vllm_ascend.attention.utils.notify_kv_cache_written", lambda: None)
-    backend = make_turboquant_backend(2 * kv_heads, kv_heads, HEAD_SIZE)
-    policy = replace(
-        backend.plan.gqa,
-        enabled=True,
-        precision_window=window,
-        retention=Retention.PRECISION if window else Retention.FULL,
-    )
+    backend = make_turboquant_backend(2 * kv_heads, kv_heads, HEAD_SIZE, precision_window=window)
     geometry = DeferredPrefillGeometry((LAYER,), 512, backend.num_kv_heads, HEAD_SIZE)
-    backend.plan = replace(backend.plan, gqa=policy, deferred_prefill_tokens=geometry.requested_tokens)
+    backend.plan = replace(backend.plan, deferred_prefill_tokens=geometry.requested_tokens)
     backend.adapter.plan = backend.plan
     backend.attn_type = "decoder"
     backend.key_cache = backend.value_cache = None
@@ -305,7 +298,7 @@ def test_native_e8_finalization_keeps_scatter_slices_aligned(monkeypatch, window
     key.fill_(1)
     value.fill_(2)
     rings = tuple(torch.zeros(1, window, 1, HEAD_SIZE, dtype=torch.bfloat16) for _ in range(2)) if window else ()
-    backend.adapter.standalone_e8 = True
+    backend.adapter.native_e8_scatter = True
     backend.adapter._aic_capacity = 8
     scatter = OpRecorder()
     monkeypatch.setattr(e8, "scatter", scatter)
@@ -347,6 +340,7 @@ def test_deferred_enabled_capture_uses_existing_decode_buffers(monkeypatch, code
     write, decode = Mock(), Mock(return_value=output)
     if backend._uses_e8:
         backend._standalone_e8 = True
+        backend.adapter.native_e8_scatter = True
         backend.adapter.prepare_e8_encoder(CPU)
         monkeypatch.setattr(backend.adapter, "write_e8_slots", write)
         monkeypatch.setattr(e8, "decode", decode)

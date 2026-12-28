@@ -18,6 +18,7 @@ from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.dsa_v1 import AscendDSAC4Backend, AscendDSAImpl
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, turboquant_cache_spec
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2 import attn_utils
 
@@ -343,7 +344,7 @@ def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch, token
     slots = 3
     dense = FullAttentionSpec(block_size=block, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
     attn = turboquant_cache_spec(
-        dense, page_size_padded=page, quant_mode=2, uses_swa_sink=True, precision_window=window
+        dense, page_size_padded=page, codec=QuantType.TURBOQUANT_E8, uses_swa_sink=True, precision_window=window
     )
     state = MambaSpec(
         block_size=block, shapes=((4,), (5,)), dtypes=(torch.bfloat16, torch.float32), page_size_padded=page
@@ -352,7 +353,7 @@ def test_e8_worker_scales_private_rings_and_shared_state_once(monkeypatch, token
     monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: groups)
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
     worker.get_kv_cache_spec = lambda: {g.layer_names[0]: g.kv_cache_spec for g in groups}
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "E8")
     deferred_bytes = 20 * 2**20 if tokens else 0
     worker.vllm_config = SimpleNamespace(

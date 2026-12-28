@@ -12,9 +12,9 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import bind_plan,
 
 @pytest.fixture
 def engine(monkeypatch):
-    monkeypatch.setenv("ENABLE_TURBOQUANT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_ENABLE_TURBOQUANT", "1")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
-    monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "none")
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
     return SimpleNamespace(
         additional_config={},
         model_config=SimpleNamespace(dtype=torch.bfloat16, get_head_size=lambda: 256),

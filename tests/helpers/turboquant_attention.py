@@ -21,9 +21,12 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import (
     turboquant_packed_cache_shape,
     turboquant_scale_cache_shape,
 )
+from vllm_ascend.quantization.methods.kv_cache.turboquant.plan import resolve_plan
 
 
-def make_turboquant_backend(num_heads: int, num_kv_heads: int, head_size: int) -> AscendTurboQuantBackendImpl:
+def make_turboquant_backend(
+    num_heads: int, num_kv_heads: int, head_size: int, *, precision_window: int = 0
+) -> AscendTurboQuantBackendImpl:
     """Supply model configuration normally obtained from the running vLLM engine."""
 
     def init_base(backend, **kwargs):
@@ -32,6 +35,14 @@ def make_turboquant_backend(num_heads: int, num_kv_heads: int, head_size: int) -
         backend.kv_cache_dtype = torch.bfloat16
         backend.use_bnsd_kv_cache = False
 
+    plan = None
+    if precision_window:
+        config = SimpleNamespace(
+            additional_config={"swa_sink_prefill": {"enabled": True, "swa_window": precision_window}},
+            model_config=SimpleNamespace(),
+            parallel_config=SimpleNamespace(),
+        )
+        plan = resolve_plan(config)
     with patch.object(AscendAttentionBackendImpl, "__init__", init_base):
         return AscendTurboQuantBackend.get_impl_cls()(
             num_heads=num_heads,
@@ -44,6 +55,7 @@ def make_turboquant_backend(num_heads: int, num_kv_heads: int, head_size: int) -
             logits_soft_cap=None,
             attn_type="decoder",
             kv_sharing_target_layer_name=None,
+            plan=plan,
         )
 
 
@@ -67,14 +79,14 @@ def make_turboquant_metadata_builder(
         block_size=block_size,
         precision_window=precision_window,
         uses_swa_sink=True,
-        uses_e8=backend._uses_e8,
+        codec=backend.plan.ops.codec,
     )
 
     def init_builder(self, *args):
         self.max_num_blocks_per_req = -(-max_len // TURBOQUANT_KERNEL_BLOCK_SIZE)
 
     with patch.object(AscendAttentionMetadataBuilder, "__init__", init_builder):
-        return AscendTurboQuantMetadataBuilder(spec, ["attention"], config, device)
+        return AscendTurboQuantMetadataBuilder(spec, ["attention"], config, device, plan=backend.plan)
 
 
 def make_turboquant_cache(
@@ -165,7 +177,7 @@ def check_precision_serving(monkeypatch, device, histories, splits, block=128, w
     generator = torch.Generator().manual_seed(127)
     pages = torch.randperm(batch * 3, generator=generator, dtype=torch.int32).view(batch, 3)
     table = pages.to(device)
-    backend = make_turboquant_backend(heads, kv_heads, 256)
+    backend = make_turboquant_backend(heads, kv_heads, 256, precision_window=window)
     builder = make_turboquant_metadata_builder(
         backend, device, max_reqs=batch, max_len=3 * block, precision_window=window, block_size=block
     )

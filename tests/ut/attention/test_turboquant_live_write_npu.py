@@ -32,6 +32,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import turboquant_decode_plan
 from vllm_ascend.quantization.methods.kv_cache.turboquant.layout import E8_LABELS_PER_ROW, e8_cache_shape
 from vllm_ascend.quantization.methods.kv_cache.turboquant.reference_cache import decode_e8_labels
+from vllm_ascend.quantization.quant_type import QuantType
 
 HEAD_SIZE = 256
 NUM_KV_HEADS = 4
@@ -123,7 +124,7 @@ def _activations(tokens, seed):
 
 
 def _compare(actual, expected, *, writer_reference=False, poison_mask=None):
-    budget = int(writer_reference and _backend().TurboQuantOpsConfig().quant_mode == 1)
+    budget = int(writer_reference and _backend().TurboQuantOpsConfig.from_env().codec is QuantType.TURBOQUANT_LM4)
     _helpers().assert_cache_equal(actual, expected, scale_max_ulps=budget, poison_mask=poison_mask)
 
 
@@ -250,8 +251,8 @@ class TestCacheWriters:
         """The scatter-only configuration declines fused decode and reads NZ."""
         _require_ops(SCATTER_OP)
         backend = _backend()
-        monkeypatch.setenv(backend.TURBOQUANT_STAGES_ENV, "scatter")
-        monkeypatch.setenv(backend.TURBOQUANT_NAMESPACE_ENV, NAMESPACE)
+        monkeypatch.setenv(backend.TURBOQUANT_STAGES_ENV, "reshape_and_cache,decode")
+        monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "LM4")
         adapter = backend.TurboQuantOpsAdapter()
         assert adapter.value_layout() is backend.TurboQuantValueLayout.NZ_TILED
         emulator = backend.TurboQuantEmulator(head_size=HEAD_SIZE, device=DEVICE)
