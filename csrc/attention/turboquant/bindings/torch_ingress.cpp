@@ -1,7 +1,6 @@
 #include "torch_bindings_internal.h"
 
 #include <algorithm>
-#include <cstdlib>
 
 #include <acl/acl.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
@@ -111,35 +110,6 @@ inline std::int64_t aiv_core_num(const char* op) {
 inline const float* optional_pi_signs(const at::Tensor& pi_signs) {
     return pi_signs.numel() > 0 ? static_cast<const float*>(pi_signs.data_ptr()) : nullptr;
 }
-
-inline bool validate_slots() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS");
-        return value != nullptr && value[0] == '1' && value[1] == 0;
-    }();
-    return enabled;
-}
-
-inline void check_strip_slots(const at::Tensor& slot_mapping, const std::int64_t num_tokens, const char* op) {
-    if (!validate_slots()) {
-        return;
-    }
-    const at::Tensor host_slots = slot_mapping.to(at::kCPU).contiguous();
-    const auto* slots = static_cast<const std::int32_t*>(host_slots.data_ptr());
-    for (std::int64_t strip = 0; strip < num_tokens / kTokensPerStrip; ++strip) {
-        const std::int64_t base = strip * kTokensPerStrip;
-        const std::int32_t first = slots[base];
-        TORCH_CHECK(first >= 0, op, ": slot_mapping[", base, "] is ", first,
-                    "; the batch writer cannot skip a padded strip");
-        TORCH_CHECK(first % kTokensPerStrip == 0, op, ": strip ", strip, " starts at slot ", first,
-                    ", which is not ", kTokensPerStrip, "-aligned");
-        for (std::int64_t i = 1; i < kTokensPerStrip; ++i) {
-            const std::int32_t want = first + static_cast<std::int32_t>(i);
-            TORCH_CHECK(slots[base + i] == want, op, ": strip ", strip, " is not consecutive: slot_mapping[",
-                        base + i, "] is ", slots[base + i], ", expected ", want);
-        }
-    }
-}
 }
 
 void npu_turboquant_reshape_and_cache_a8(at::Tensor& key, at::Tensor& value, at::Tensor& key_cache,
@@ -175,7 +145,6 @@ void npu_turboquant_reshape_and_cache_a8(at::Tensor& key, at::Tensor& value, at:
     check_burst_aligned(value_cache, op, "value_cache");
     check_burst_aligned(scale_cache, op, "scale_cache");
     check_burst_aligned(tables, op, "tables");
-    check_strip_slots(slot_mapping, a.num_tokens, op);
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     const auto tokens_per_core =

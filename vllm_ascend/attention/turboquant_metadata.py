@@ -126,7 +126,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
         self._head_size = int(kv_cache_spec.head_size)
 
         self.plan = runtime_plan(vllm_config, plan).for_spec(kv_cache_spec)
-        self._validate_slots = self.plan.validate_slots
         self._block_size = self.plan.block_size if self.plan.ops.uses_e8 else TURBOQUANT_KERNEL_BLOCK_SIZE
         self._num_heads = int(vllm_config.model_config.get_num_attention_heads(vllm_config.parallel_config))
         self._heads_per_task = turboquant_decode_heads_per_task(self._num_heads, self._num_kv_heads)
@@ -423,8 +422,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             common_attn_metadata.slot_mapping.fill_(-1)
             if getattr(self, "_standalone_e8", False):
                 seq_lens = torch.zeros_like(seq_lens)
-        elif self._validate_slots:
-            self._validate_slot_mapping(common_attn_metadata, block_table, query_lens, seq_lens)
         context_lens, host_context_lens = self._refresh_context_lens(common_attn_metadata, seq_lens)
         tokens = int(context_lens.numel())
         self._reject_multi_token_steps(common_attn_metadata, tokens)
@@ -550,65 +547,6 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             use_reader=use_reader,
             is_prefilling=is_prefilling.tolist() if is_prefilling is not None else None,
         )
-
-    def _validate_slot_mapping(
-        self,
-        common_attn_metadata: Any,
-        block_table: torch.Tensor,
-        query_lens: torch.Tensor,
-        seq_lens: torch.Tensor,
-    ) -> None:
-        """Diagnostic only: check live writes before uploading lengths or tiling."""
-        if _stream_is_capturing():
-            raise RuntimeError("TurboQuant slot validation requires metadata construction outside graph capture")
-        num_reqs = int(common_attn_metadata.num_reqs)
-        num_tokens = int(common_attn_metadata.num_actual_tokens)
-        lengths = []
-        remaining = num_tokens
-        for length in query_lens[:num_reqs].tolist():
-            if remaining == 0:
-                break
-            if length < 0 or length > remaining:
-                raise ValueError("TurboQuant live query lengths do not cover the current request/token count")
-            lengths.append(length)
-            remaining -= length
-        num_live_reqs = len(lengths)
-        contexts = seq_lens[:num_live_reqs].tolist()
-        if remaining or len(contexts) != num_live_reqs:
-            raise ValueError("TurboQuant live query lengths do not cover the current request/token count")
-        if block_table.shape[0] < num_live_reqs or common_attn_metadata.slot_mapping.numel() < num_tokens:
-            raise ValueError("TurboQuant block table or slot mapping is shorter than the current batch")
-        slots = common_attn_metadata.slot_mapping[:num_tokens].to(device="cpu", dtype=torch.int64)
-        pages = block_table[:num_live_reqs].to(device="cpu", dtype=torch.int64)
-        start = 0
-        for request, (length, context) in enumerate(zip(lengths, contexts)):
-            if length < 0 or context < length:
-                raise ValueError(f"TurboQuant request {request} has query_len={length}, context_len={context}")
-            positions = torch.arange(context - length, context, dtype=torch.int64)
-            logical_pages = positions // self._block_size
-            if length and int(logical_pages[-1]) >= pages.shape[1]:
-                raise ValueError(f"TurboQuant request {request} exceeds its block-table row")
-            physical_pages = pages[request, logical_pages]
-            if bool((physical_pages < 0).any()):
-                raise ValueError(f"TurboQuant request {request} has an unmapped live block-table entry")
-            expected = physical_pages * self._block_size + positions % self._block_size
-            actual = slots[start : start + length]
-            mismatch = torch.nonzero(actual != expected, as_tuple=False).flatten()
-            if mismatch.numel():
-                row = int(mismatch[0])
-                raise ValueError(
-                    f"TurboQuant slot_mapping mismatch: request={request}, token_row={start + row}, "
-                    f"position={int(positions[row])}, actual_slot={int(actual[row])}, "
-                    f"expected_slot={int(expected[row])}, physical_page={int(physical_pages[row])}, "
-                    f"kernel_block_size={self._block_size}"
-                )
-            start += length
-        unique_slots, counts = torch.unique(slots, return_counts=True)
-        duplicate_slots = unique_slots[counts > 1]
-        if duplicate_slots.numel():
-            slot = int(duplicate_slots[0])
-            rows = torch.nonzero(slots == slot, as_tuple=False).flatten().tolist()
-            raise ValueError(f"TurboQuant live writes alias physical slot {slot} at token rows {rows}")
 
     def _reject_multi_token_steps(self, common_attn_metadata: Any, tokens: int) -> None:
         per_req = int(getattr(common_attn_metadata, "decode_token_per_req", 1) or 1)

@@ -31,7 +31,6 @@ def test_persistent_scratch_bounds_every_padded_split_plan_and_masks_dummy(monke
     monkeypatch.delenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", raising=False)
     monkeypatch.setenv("TURBOQUANT_QUANT_MODE", "E8")
     monkeypatch.setenv("TURBOQUANT_KERNEL_STAGES", "scatter,decode")
-    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS", "0")
     monkeypatch.setattr(turboquant_metadata, "turboquant_e8_standalone_supported", lambda config: True)
     queried = []
 

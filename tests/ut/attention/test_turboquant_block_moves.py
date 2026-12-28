@@ -92,13 +92,11 @@ def _slot_validation_inputs():
     return builder, metadata, table, queries, contexts
 
 
-@pytest.mark.parametrize("validate_slots", [False, True])
-def test_dummy_metadata_invalidates_previous_request_slots_before_upload(validate_slots):
+def test_dummy_metadata_invalidates_previous_request_slots_before_upload():
     builder, metadata, table, queries, contexts = _slot_validation_inputs()
     metadata.offload_dummy = True
     previous_slots = metadata.slot_mapping
     builder._prefill_kernel_enabled = False
-    builder._validate_slots = validate_slots
 
     def upload(*args):
         assert previous_slots.tolist() == [-1] * previous_slots.numel()
@@ -107,7 +105,6 @@ def test_dummy_metadata_invalidates_previous_request_slots_before_upload(validat
     builder._refresh_context_lens = upload
     builder._refresh_tiling = upload
     builder._tiling = builder._workspace = builder._query_rot = object()
-    builder._validate_slot_mapping = lambda *args: pytest.fail("dummy requests do not own physical slots")
     extra = builder._build_backend_metadata(
         metadata,
         block_table=table,
@@ -129,84 +126,3 @@ def test_dummy_metadata_invalidates_previous_request_slots_before_upload(validat
     )
     for actual, original in zip(cache, before):
         assert torch.equal(actual, original), "dummy execution overwrote the previous request's cache"
-
-
-def test_slot_validation_accepts_only_live_request_rows():
-    builder, metadata, table, queries, contexts = _slot_validation_inputs()
-    builder._validate_slot_mapping(metadata, table, queries, contexts)
-
-
-def test_slot_validation_ignores_a_trailing_fia_padding_request():
-    builder, metadata, table, queries, contexts = _slot_validation_inputs()
-    metadata.num_reqs = 3
-    table = torch.cat((table, torch.zeros_like(table[:1])))
-    builder._validate_slot_mapping(metadata, table, queries, contexts)
-
-
-def test_slot_validation_refreshes_when_the_same_buffer_is_reused():
-    builder, metadata, table, queries, contexts = _slot_validation_inputs()
-    builder._validate_slot_mapping(metadata, table, queries, contexts)
-    metadata.slot_mapping[2] = 769
-    with pytest.raises(ValueError, match=r"request=1, token_row=2, position=1, actual_slot=769, expected_slot=641"):
-        builder._validate_slot_mapping(metadata, table, queries, contexts)
-
-
-@pytest.mark.parametrize("actual_slot", [-1, 0, 1153])
-def test_slot_validation_rejects_skipped_or_misaddressed_live_tokens(actual_slot):
-    builder, metadata, table, queries, contexts = _slot_validation_inputs()
-    metadata.slot_mapping[1] = actual_slot
-    with pytest.raises(ValueError, match=r"token_row=1.*expected_slot=1152"):
-        builder._validate_slot_mapping(metadata, table, queries, contexts)
-
-
-def test_slot_validation_runs_before_context_and_tiling_uploads():
-    builder, metadata, table, queries, contexts = _slot_validation_inputs()
-    metadata.slot_mapping[2] = 769
-    builder._validate_slots = True
-    builder._refresh_context_lens = lambda *args: pytest.fail("invalid slots reached the context upload")
-    builder._refresh_tiling = lambda *args: pytest.fail("invalid slots reached the tiling upload")
-    with pytest.raises(ValueError, match="slot_mapping mismatch"):
-        builder._build_backend_metadata(
-            metadata,
-            block_table=table,
-            query_lens=queries,
-            seq_lens=contexts,
-            num_decodes=0,
-            num_prefills=2,
-        )
-
-
-@pytest.mark.parametrize(
-    ("invalid", "message"),
-    [
-        ("lengths", "live query lengths"),
-        ("slots", "shorter than the current batch"),
-        ("context", "query_len=2, context_len=1"),
-        ("row_capacity", "exceeds its block-table row"),
-        ("unmapped", "unmapped live block-table entry"),
-    ],
-)
-def test_slot_validation_refuses_incomplete_or_inconsistent_metadata(invalid, message):
-    builder, metadata, table, queries, contexts = _slot_validation_inputs()
-    if invalid == "lengths":
-        metadata.num_actual_tokens += 1
-    elif invalid == "slots":
-        metadata.slot_mapping = metadata.slot_mapping[:4]
-    elif invalid == "context":
-        contexts[0] = 1
-    elif invalid == "row_capacity":
-        contexts[0] = 4 * BLOCK_SIZE
-    else:
-        table[0, 1] = -1
-    with pytest.raises(ValueError, match=message):
-        builder._validate_slot_mapping(metadata, table, queries, contexts)
-
-
-def test_slot_validation_refuses_two_live_requests_writing_the_same_slot():
-    builder, metadata, _, _, _ = _slot_validation_inputs()
-    metadata.num_actual_tokens = 2
-    metadata.slot_mapping = torch.tensor([256, 256], dtype=torch.int32)
-    table = torch.tensor([[2], [2]], dtype=torch.int32)
-    lengths = torch.ones(2, dtype=torch.int32)
-    with pytest.raises(ValueError, match=r"alias physical slot 256 at token rows \[0, 1\]"):
-        builder._validate_slot_mapping(metadata, table, lengths, lengths)

@@ -193,7 +193,6 @@ the reference rotation, gather, or dequantization operators.
 | Prefill without a cache hit | Attention uses the original K/V tensors and NPU fused inference attention; cache ingestion still has the planner cost above. |
 | Cache-hit or mixed prefill | The cache is gathered/dequantized with PyTorch operators on its device before NPU fused inference attention. Query row indices and query lengths share one pinned upload cached across layers. Dense cache reconstruction and its block-table validation still happen per layer. |
 | Reference cache writer | Boolean validity checks and conversion of the maximum slot to a Python integer read device scalars on the host. Boolean indexing can add dynamic-shape synchronization. |
-| Optional slot validation | `VLLM_ASCEND_TURBOQUANT_VALIDATE_SLOTS=1` makes the C++ batch writer copy slots to CPU for validation. Leave it disabled for throughput measurements. |
 | First decode | The C++ basis pool and mode tables have blocking uploads on their first use, then are cached by device and geometry. Warm up before measuring. |
 
 `TURBOQUANT_KERNEL_STAGES` defaults to `none`. For a kernel measurement,
