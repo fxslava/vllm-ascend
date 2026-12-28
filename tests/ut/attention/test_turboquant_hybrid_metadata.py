@@ -269,3 +269,16 @@ def test_hybrid_requires_authoritative_nonoverlapping_scheduler_rows(make_builde
     table[1, 1] = table[0, 1]
     with pytest.raises(ValueError, match="aliases a live history block"):
         _build(builder, [385, 385], [1, 1], [0, 1], block_table=table)
+
+
+def test_poisoned_hybrid_descriptors_cover_all_live_and_padded_fields(make_builder):
+    builder = make_builder()
+    for pattern in (0x35353535, 0x52525252):
+        for host in builder._hybrid_metadata._host:
+            for tensor in host.tensors():
+                tensor.fill_(pattern)
+        fields = _build(builder, [1, 385], [1, 1], [1, 0], padded_tokens=4)
+        for name in (HISTORY_TABLE, HISTORY_LENS, WINDOW_TABLE, WINDOW_LENS, QUERY_ROWS, DEMOTION_ROWS):
+            assert not (fields[name] == pattern).any()
+        assert fields[QUERY_ROWS][0].tolist() == [3, -1, -1, 0, 1, 0, 1, 384]
+        assert fields[QUERY_ROWS][-1].tolist() == [-1, -1, -1, -1, 0, 0, 0, -1]

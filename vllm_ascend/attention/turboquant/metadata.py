@@ -209,9 +209,10 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
                 self._max_num_reqs, self._num_heads, self._head_size, 1
             )
             query_rot_floats = turboquant_decode_query_rot_floats(self._max_num_reqs, self._num_heads, self._head_size)
-        self._context_lens = torch.zeros(self._max_num_reqs, dtype=torch.int32, device=device)
+        # Each step publishes only the refreshed prefix, including explicit padding.
+        self._context_lens = torch.empty(self._max_num_reqs, dtype=torch.int32, device=device)
         slot_dtype = torch.int64 if self._standalone_e8 else torch.int32
-        self._decode_slot_mapping = torch.full((self._max_num_reqs,), -1, dtype=slot_dtype, device=device)
+        self._decode_slot_mapping = torch.empty((self._max_num_reqs,), dtype=slot_dtype, device=device)
         if self._standalone_e8:
             if not self._uses_swa_sink:
                 self._e8_decode_table = torch.empty(
@@ -235,30 +236,30 @@ class AscendTurboQuantMetadataBuilder(AscendAttentionMetadataBuilder):
             self._precision_stats = torch.empty(
                 (self._max_num_reqs, self._num_heads, 2), dtype=torch.float32, device=device
             )
-        self._tiling = torch.zeros(
+        # Tiling uploads and kernel scratch producers write the active extent on every launch.
+        self._tiling = torch.empty(
             tiling_words,
             dtype=torch.int32,
             device=device,
         )
-        self._workspace = torch.zeros(
+        self._workspace = torch.empty(
             workspace_floats,
             dtype=torch.uint8 if self._standalone_e8 else torch.float32,
             device=device,
         )
-        self._query_rot = torch.zeros(
+        self._query_rot = torch.empty(
             query_rot_floats,
             dtype=torch.float32,
             device=device,
         )
         self._staging_slots = TURBOQUANT_STAGING_SLOTS
         self._staging_step = 0
-        staging = [torch.zeros(self._max_num_reqs, dtype=torch.int32, device="cpu") for _ in range(self._staging_slots)]
-        try:
-            staging = [slot.pin_memory() for slot in staging]
-            self._staging_pinned = True
-        except (RuntimeError, NotImplementedError):
-            self._staging_pinned = False
-        self._context_lens_host_ring = staging
+        # Allocate the DMA sources directly. Never downgrade an NPU allocation failure to a blocking copy.
+        self._staging_pinned = device.type != "cpu"
+        self._context_lens_host_ring = [
+            torch.empty(self._max_num_reqs, dtype=torch.int32, device="cpu", pin_memory=self._staging_pinned)
+            for _ in range(self._staging_slots)
+        ]
         self._context_lens_upload_events: list[Any | None] = [None] * self._staging_slots
 
     def build(self, common_prefix_len: int, common_attn_metadata: Any, fast_build: bool = False) -> AscendMetadata:

@@ -121,8 +121,10 @@ def turboquant_scales_to_nz_tiled(scale_cache: torch.Tensor) -> torch.Tensor:
     lanes = TURBOQUANT_PACK_FACTOR * num_kv_heads
 
     records = scale_cache.permute(1, 3, 0, 2).reshape(num_blocks * block_size, lanes)
-    out = scale_cache.new_zeros((num_blocks * block_size, slot_floats))
+    out = scale_cache.new_empty((num_blocks * block_size, slot_floats))
     out[:, :lanes] = records
+    if lanes < slot_floats:
+        out[:, lanes:].zero_()
     return out
 
 

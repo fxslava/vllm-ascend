@@ -245,6 +245,22 @@ def test_e8_metadata_reuses_host_plan_and_int64_offsets(monkeypatch):
         )
 
 
+def test_reader_offsets_clear_padding_after_six_tiles():
+    batch = e8.prepare_batch(
+        torch.tensor([[2, 0, 1]], dtype=torch.int32),
+        torch.tensor([321]),
+        torch.tensor([1]),
+        num_tokens=1,
+        num_blocks=3,
+        block_size=128,
+        num_kv_heads=1,
+        device=torch.device("cpu"),
+        use_reader=True,
+    )
+    offsets = batch.requests[0].reader_offsets
+    assert offsets.tolist() == [[4 * 4352, 5 * 4352, 0, 4352, 2 * 4352, 3 * 4352, 0, 0]]
+
+
 def test_e8_metadata_skips_sequence_parallel_dummy_row(monkeypatch):
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", "2")
     monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "all")
@@ -312,6 +328,9 @@ def test_e8_host_packed_forward_fused_and_ragged_reference(monkeypatch, gqa, hea
         )
 
     def mock_reader(query, key, value, offsets, out, *args):
+        group = (calls.call_count - 1) % ((gqa + 5) // 6)
+        count = min(6, gqa - group * 6)
+        assert torch.equal(query[count:], torch.zeros_like(query[count:]))
         tiles, last_rows, scale = args[-3:]
         ids = offsets[:tiles] // 4352
         args = [turboquant_reference_cache.decode_e8_labels(*e8.unpack_packets(cache[ids])) for cache in (key, value)]
@@ -326,6 +345,7 @@ def test_e8_host_packed_forward_fused_and_ragged_reference(monkeypatch, gqa, hea
     metadata.turboquant_e8_batch = prepare(False)
     expected = backend.forward(layer, query, None, None, planes, metadata, output=torch.empty_like(query))
     metadata.turboquant_e8_batch = prepare(True)
+    metadata.turboquant_e8_batch.reader_buffers.query.fill_(91)
     with (
         patch.object(torch.Tensor, "cpu", side_effect=AssertionError("unexpected CPU copy")),
         patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected scalar read")),

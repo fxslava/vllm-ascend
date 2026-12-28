@@ -26,6 +26,7 @@ from tests.helpers.turboquant import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.turboquant.ops import TurboQuantOpsAdapter
 from vllm_ascend.attention.turboquant_v1 import LM4AttentionImpl
+from vllm_ascend.quantization.methods.kv_cache.turboquant import e8
 from vllm_ascend.quantization.methods.kv_cache.turboquant.codec import TurboQuantEmulator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.gqa import (
     LM4_DECODE_UNPACK,
@@ -803,21 +804,64 @@ def test_c5_the_upload_is_asynchronous_only_out_of_pinned_staging() -> None:
         )
 
 
-def test_c5_the_real_staging_is_pinned_when_the_host_can_pin() -> None:
-    """The allocation itself, which no device-free fixture can run.
+def test_c5_the_real_staging_is_pinned_when_the_host_can_pin(monkeypatch):
+    """Exercise the real constructor with meta device buffers and a simulated pinned allocator."""
+    allocate = torch.empty
+    pins = []
 
-    ``__init__`` needs a ``VllmConfig`` and a device, so this reads the source
-    instead: it must pin, and it must record whether pinning succeeded, because
-    the copy's blocking-ness is derived from that rather than assumed.
-    """
-    import inspect
+    def allocate_host(*args, **kwargs):
+        if kwargs.pop("pin_memory", False):
+            assert kwargs["device"] == "cpu"
+            if len(pins) == TURBOQUANT_STAGING_SLOTS:
+                raise torch.OutOfMemoryError("pinned staging")
+            pins.append(allocate(*args, **kwargs))
+            return pins[-1]
+        return allocate(*args, **kwargs)
 
-    from vllm_ascend.attention.turboquant.metadata import AscendTurboQuantMetadataBuilder
+    monkeypatch.setattr(torch, "empty", allocate_host)
+    assert not _builder()._staging_pinned
 
-    source = inspect.getsource(AscendTurboQuantMetadataBuilder.__init__)
-    assert "pin_memory()" in source
-    assert "_staging_pinned = True" in source
-    assert "_staging_pinned = False" in source, "a host with no pinned allocator must still work"
+    def device_builder():
+        return make_metadata_builder(
+            MAX_NUM_REQS, NUM_HEADS, NUM_KV_HEADS, HEAD_SIZE, BLOCK_SIZE, MAX_BLOCKS, device="meta", aic_capacity=32
+        )
+
+    builder = device_builder()
+    assert builder._staging_pinned
+    assert len(pins) == TURBOQUANT_STAGING_SLOTS
+    assert all(a is b for a, b in zip(builder._context_lens_host_ring, pins))
+    with pytest.raises(torch.OutOfMemoryError, match="pinned staging"):
+        device_builder()
+
+
+@pytest.mark.parametrize("codec", ["LM4", "E8"])
+def test_poisoned_staging_publishes_only_refreshed_rows(monkeypatch, codec):
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_QUANT_MODE", codec)
+    monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "scatter,decode")
+    if codec == "E8":
+        monkeypatch.setattr(e8, "scratch_bytes", lambda *args: 1024)
+        monkeypatch.setenv("VLLM_ASCEND_TURBOQUANT_FALLBACK_STAGES", "")
+    builder = _builder()
+    builder._native_decode_enabled = False  # No native tiling in the host metadata test.
+    common = types.SimpleNamespace(
+        num_reqs=1,
+        num_actual_tokens=1,
+        slot_mapping=torch.tensor([77, 132]),
+        attn_state=AscendAttentionState.DecodeOnly,
+    )
+    for count in (1, 2, 1, 2):
+        for buf in [*builder._context_lens_host_ring, builder._context_lens, builder._decode_slot_mapping]:
+            buf.fill_(0x52525252)
+        fields = builder._build_backend_metadata(
+            common,
+            block_table=torch.ones(count, MAX_BLOCKS, dtype=torch.int32),
+            query_lens=torch.ones(count, dtype=torch.int32),
+            seq_lens=torch.tensor([78, 1][:count]),
+            num_decodes=1,
+            num_prefills=0,
+        )
+        assert fields["turboquant_slot_mapping"].tolist() == [77, -1][:count]
+        assert fields["turboquant_context_lens"].tolist() == [78, 0][:count]
 
 
 def test_p0_the_validate_env_cannot_reintroduce_a_reference_replay_or_a_dump(

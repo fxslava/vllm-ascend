@@ -217,7 +217,8 @@ def prepare_batch(
             padding = -uploaded_words % 4
             if padding:
                 chunks.append(torch.zeros(padding, dtype=torch.int64, device="cpu"))
-            reader_offsets = torch.zeros((num_kv_heads, offset_width), dtype=torch.int64, device="cpu")
+            reader_offsets = torch.empty((num_kv_heads, offset_width), dtype=torch.int64, device="cpu")
+            reader_offsets[:, tiles:].zero_()
             reader_offsets[:, :tiles] = packet_ids.T * E8_PACKET_BYTES
             chunks.append(reader_offsets.flatten())
             uploaded_words += padding + reader_offsets.numel()

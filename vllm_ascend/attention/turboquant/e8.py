@@ -250,7 +250,7 @@ class E8AttentionImpl(AscendTurboQuantBackendImpl):
             for group_start in range(0, group_size, group_step):
                 count = min(group_step, group_size - group_start)
                 start = head * group_size + group_start
-                buffers.query.zero_()
+                buffers.query[count:].zero_()
                 buffers.query[:count].copy_(query[0, start : start + count])
                 turboquant_e8.reader(
                     buffers.query,

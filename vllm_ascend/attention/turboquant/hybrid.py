@@ -181,8 +181,12 @@ class TurboQuantHybridMetadataBuffers:
         host.history_lens.zero_()
         host.window_table.fill_(-1)
         host.window_lens.zero_()
-        host.queries.fill_(-1)
-        host.queries[:, _CONTEXT_LEN:_WRITE_SLOT].zero_()
+        # Live rows receive all scalar fields in _plan_chunks. Unused page columns remain invalid.
+        host.queries[:num_tokens, :_WINDOW_PAGES].fill_(-1)
+        padding = host.queries[num_tokens:]
+        padding[:, :_CONTEXT_LEN].fill_(-1)
+        padding[:, _CONTEXT_LEN:_WRITE_SLOT].zero_()
+        padding[:, _WRITE_SLOT].fill_(-1)
         host.demotions.fill_(-1)
         host.demotion_slots.fill_(-1)
 
